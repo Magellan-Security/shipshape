@@ -1,0 +1,723 @@
+//! A small read-only GitHub API client.
+//!
+//! Shipshape only sends GET requests to the REST API and queries (never
+//! mutations) to the GraphQL API. Failures are returned as values, not errors,
+//! so the collector can record what it could not see and carry on.
+
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::thread::sleep;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Result};
+use serde_json::{json, Value};
+
+const API_VERSION: &str = "2022-11-28";
+/// Never wait longer than this for a rate limit to clear.
+const MAX_WAIT_SECS: u64 = 90;
+/// Tries per request, the first one included.
+const ATTEMPTS: u64 = 4;
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// On a terminal the progress counter is a `\r` line that a message must break out of;
+/// in a log (CI) each progress line already ends with a newline.
+fn line_break() -> &'static str {
+    if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        "\n"
+    } else {
+        ""
+    }
+}
+
+/// `HH:MM` (UTC) of an epoch time, clamped so a hostile reset header cannot overflow.
+fn utc_hhmm(epoch: u64) -> String {
+    let at = crate::dates::iso(epoch.min(253_402_300_799) as i64); // 9999-12-31T23:59:59Z
+    at.get(11..16).unwrap_or(&at).to_string()
+}
+
+/// How long to wait before retrying a response, when a retry could help.
+///
+/// A plain 403 (such as "Resource not accessible by integration") is a
+/// permission gap and is never retried. A secondary rate limit, or a 429
+/// without timing headers, gets the one minute GitHub's documentation asks for.
+fn retry_wait(status: u16, message: &str, retry_after: Option<u64>, remaining: Option<i64>, reset: Option<u64>, now: u64) -> Option<u64> {
+    match status {
+        500 | 502 | 503 | 504 => Some(2),
+        403 | 429 => {
+            if let Some(s) = retry_after {
+                Some(s)
+            } else if remaining == Some(0) {
+                reset.map(|r| r.saturating_sub(now).saturating_add(1))
+            } else if message.to_lowercase().contains("secondary rate limit") || status == 429 {
+                Some(60)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The outcome of one API call.
+#[derive(Debug, Clone)]
+pub struct Resp {
+    pub status: u16,
+    pub data: Value,
+    pub message: String,
+    /// The `X-Accepted-OAuth-Scopes` header: which scopes would have allowed the call.
+    pub needed_scopes: String,
+    /// The `X-Accepted-GitHub-Permissions` header, normalised by [`normalise_permissions`]:
+    /// which fine-grained permissions would have allowed the call.
+    pub needed_permissions: String,
+    /// True when a list was cut off at the caller's limit.
+    pub truncated: bool,
+    next: Option<String>,
+}
+
+impl Resp {
+    pub fn ok(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    fn failed(message: String) -> Self {
+        Resp {
+            status: 0,
+            data: Value::Null,
+            message,
+            needed_scopes: String::new(),
+            needed_permissions: String::new(),
+            truncated: false,
+            next: None,
+        }
+    }
+}
+
+/// `scheme://host[:port]` of an https URL, lowercased. None for anything else,
+/// including a URL that carries credentials.
+fn origin(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let hostlike =
+        !authority.is_empty() && authority.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'));
+    hostlike.then(|| format!("https://{}", authority.to_ascii_lowercase()))
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::origin;
+
+    #[test]
+    fn pagination_stays_on_the_api_origin() {
+        let api = origin("https://ghe.example.com/api/v3");
+        assert_eq!(api, origin("https://GHE.example.com/api/v3/orgs/x/repos?page=2"));
+        assert_ne!(api, origin("https://ghe.example.com.evil.test/api/v3/orgs"));
+        assert_ne!(api, origin("https://ghe.example.com@evil.test/api/v3"));
+        assert_eq!(origin("http://ghe.example.com/api/v3"), None);
+        assert_eq!(origin("https://user:pw@ghe.example.com/"), None);
+    }
+}
+
+/// Find a token in the environment, then from the `gh` CLI. Tokens are never
+/// accepted as command-line arguments, which leak into process listings. Returns the
+/// token and where it came from: the environment variable's name, or `gh`.
+///
+/// For another host (GitHub Enterprise Server), `GH_TOKEN` and `GITHUB_TOKEN`
+/// are ignored and the `gh` lookup is scoped to that host, so a github.com
+/// token is not sent to another server by accident.
+pub fn discover_token(api_url: &str) -> Option<(String, &'static str)> {
+    let names: &[&str] = if is_dotcom(api_url) {
+        &["SHIPSHAPE_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"]
+    } else {
+        &["SHIPSHAPE_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
+    };
+    for name in names {
+        if let Ok(v) = std::env::var(name) {
+            if !v.trim().is_empty() {
+                return Some((v.trim().to_string(), name));
+            }
+        }
+    }
+    let mut cmd = Command::new("gh");
+    cmd.args(["auth", "token"]);
+    if !is_dotcom(api_url) {
+        cmd.args(["--hostname", gh_host(api_url)]);
+    }
+    let out = cmd.output().ok()?;
+    let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !token.is_empty()).then_some((token, "gh"))
+}
+
+/// The host part of an API root, e.g. `api.github.com` or `ghe.example.com`.
+pub(crate) fn api_host(api_url: &str) -> &str {
+    api_url.trim_start_matches("https://").split('/').next().unwrap_or("")
+}
+
+/// The host the GitHub CLI knows this API root by, for `--hostname`: the API host for
+/// GitHub Enterprise Server, and `octocorp.ghe.com` for a GHE.com (data residency) API root
+/// `api.octocorp.ghe.com`.
+pub(crate) fn gh_host(api_url: &str) -> &str {
+    let host = api_host(api_url);
+    match host.strip_prefix("api.") {
+        Some(rest) if rest.to_ascii_lowercase().ends_with(".ghe.com") => rest,
+        _ => host,
+    }
+}
+
+/// Whether this API root is github.com's; [`discover_token`] and the token messages agree on it.
+pub fn is_dotcom(api_url: &str) -> bool {
+    api_host(api_url) == "api.github.com"
+}
+
+/// Where [`discover_token`] looks for a token for this API root, in words for the
+/// no-token and 401 messages.
+pub fn token_sources(api_url: &str) -> String {
+    if is_dotcom(api_url) {
+        return "SHIPSHAPE_TOKEN, GH_TOKEN or GITHUB_TOKEN, or run `gh auth login`".to_string();
+    }
+    format!(
+        "SHIPSHAPE_TOKEN, GH_ENTERPRISE_TOKEN or GITHUB_ENTERPRISE_TOKEN, or run `gh auth login --hostname {}` (GH_TOKEN and GITHUB_TOKEN are only used for github.com)",
+        gh_host(api_url)
+    )
+}
+
+pub struct GitHub {
+    agent: ureq::Agent,
+    api_url: String,
+    token: String,
+    /// Where the token came from (see [`discover_token`]); empty when not known.
+    token_source: &'static str,
+    calls: AtomicUsize,
+    scopes: Mutex<Option<String>>,
+    quiet: bool,
+    /// Epoch seconds until which every worker holds off, after one was asked to wait.
+    paused_until: AtomicU64,
+    /// Epoch seconds until which the REST budget is used up; calls are not sent.
+    rest_exhausted_until: AtomicU64,
+    /// The same for GraphQL, which has its own budget.
+    graphql_exhausted_until: AtomicU64,
+    /// Whether the "rate limit is used up" message was printed.
+    told_exhausted: AtomicBool,
+}
+
+impl GitHub {
+    pub fn new(token: String, api_url: &str) -> Result<Self> {
+        let api_url = api_url.trim_end_matches('/').to_string();
+        if !api_url.starts_with("https://") {
+            bail!("the API URL must use https");
+        }
+        // Redirects are followed, but ureq never forwards the Authorization
+        // header on a redirect, and plain-http hops are refused.
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(30)))
+            .http_status_as_error(false)
+            .https_only(true)
+            .user_agent(concat!("shipshape/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .into();
+        Ok(GitHub {
+            agent,
+            api_url,
+            token,
+            token_source: "",
+            calls: AtomicUsize::new(0),
+            scopes: Mutex::new(None),
+            quiet: false,
+            paused_until: AtomicU64::new(0),
+            rest_exhausted_until: AtomicU64::new(0),
+            graphql_exhausted_until: AtomicU64::new(0),
+            told_exhausted: AtomicBool::new(false),
+        })
+    }
+
+    /// A client whose rate limits are used up, so it sends nothing and every
+    /// call is refused. For tests of what the collector asks for.
+    #[cfg(test)]
+    pub(crate) fn offline() -> Self {
+        let gh = GitHub::new("t".into(), "https://api.github.com").unwrap().quiet(true);
+        gh.rest_exhausted_until.store(u64::MAX, Ordering::Relaxed);
+        gh.graphql_exhausted_until.store(u64::MAX, Ordering::Relaxed);
+        gh
+    }
+
+    /// Record where the token came from, which tells the workflow's `GITHUB_TOKEN` from a
+    /// GitHub App's token; see [`token_kind`].
+    pub fn token_source(mut self, source: &'static str) -> Self {
+        self.token_source = source;
+        self
+    }
+
+    /// Keep rate-limit notices off stderr.
+    pub fn quiet(mut self, quiet: bool) -> Self {
+        self.quiet = quiet;
+        self
+    }
+
+    pub fn api_url(&self) -> &str {
+        &self.api_url
+    }
+
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::Relaxed)
+    }
+
+    /// The OAuth scopes of the token (classic tokens only).
+    pub fn scopes(&self) -> Option<String> {
+        self.scopes.lock().unwrap().clone()
+    }
+
+    /// What kind of token this is, from its prefix and where it came from; see [`token_kind`].
+    pub fn token_kind(&self) -> Option<&'static str> {
+        token_kind(&self.token, std::env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true"), self.token_source)
+    }
+
+    fn graphql_url(&self) -> String {
+        match self.api_url.strip_suffix("/v3") {
+            Some(base) => format!("{base}/graphql"), // GitHub Enterprise Server
+            None => format!("{}/graphql", self.api_url),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}/{}", self.api_url, path.trim_start_matches('/'))
+    }
+
+    fn send_once(&self, url: &str, body: Option<&str>) -> (Resp, Option<u64>) {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let auth = format!("Bearer {}", self.token);
+        let result = match body {
+            None => self
+                .agent
+                .get(url)
+                .header("Authorization", &auth)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", API_VERSION)
+                .call(),
+            Some(b) => self
+                .agent
+                .post(url)
+                .header("Authorization", &auth)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", API_VERSION)
+                .header("Content-Type", "application/json")
+                .send(b),
+        };
+        let mut resp = match result {
+            Ok(r) => r,
+            Err(e) => return (Resp::failed(format!("network error: {e}")), Some(1)),
+        };
+        let status = resp.status().as_u16();
+        let header = |name: &str| -> Option<String> { resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string) };
+        let link = header("link");
+        let scopes = header("x-oauth-scopes");
+        let needed = header("x-accepted-oauth-scopes").unwrap_or_default();
+        let permissions = header("x-accepted-github-permissions").map(|h| normalise_permissions(&h)).unwrap_or_default();
+        let remaining = header("x-ratelimit-remaining").and_then(|v| v.parse::<i64>().ok());
+        let reset = header("x-ratelimit-reset").and_then(|v| v.parse::<u64>().ok());
+        let retry_after = header("retry-after").and_then(|v| v.parse::<u64>().ok());
+
+        if let Some(s) = scopes {
+            *self.scopes.lock().unwrap() = Some(s);
+        }
+
+        // A body that cannot be read or parsed must not pass for an empty answer.
+        let (data, unreadable) = match resp.body_mut().read_to_string() {
+            Ok(text) if text.is_empty() => (Value::Null, None),
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(v) => (v, None),
+                Err(_) => (Value::Null, Some("the response was not valid JSON")),
+            },
+            Err(_) => (Value::Null, Some("the response body could not be read")),
+        };
+        if let Some(why) = unreadable.filter(|_| (200..300).contains(&status)) {
+            return (Resp::failed(why.into()), None);
+        }
+        let ok = (200..300).contains(&status);
+        let message = if ok { String::new() } else { data.get("message").and_then(Value::as_str).unwrap_or("request failed").to_string() };
+
+        let wait = retry_wait(status, &message, retry_after, remaining, reset, now_secs());
+        let next = link.as_deref().and_then(next_link);
+        (Resp { status, data, message, needed_scopes: needed, needed_permissions: permissions, truncated: false, next }, wait)
+    }
+
+    /// The answer for a call on a budget that is used up, without sending it.
+    fn exhausted(budget: &AtomicU64, now: u64) -> Option<Resp> {
+        let until = budget.load(Ordering::Relaxed);
+        (until > now).then(|| Resp {
+            status: 403,
+            data: Value::Null,
+            // No countdown in the text, so the same refused area groups into one Coverage line.
+            message: format!("API rate limit exceeded until {} UTC (request not sent)", utc_hhmm(until)),
+            needed_scopes: String::new(),
+            needed_permissions: String::new(),
+            truncated: false,
+            next: None,
+        })
+    }
+
+    fn send(&self, url: &str, body: Option<&str>) -> Resp {
+        // REST and GraphQL are limited separately; only queries carry a body.
+        let budget = if body.is_some() { &self.graphql_exhausted_until } else { &self.rest_exhausted_until };
+        let mut last = Resp::failed("request not sent".into());
+        for attempt in 0..ATTEMPTS {
+            // Hold off while another worker has been asked to wait.
+            loop {
+                let (now, until) = (now_secs(), self.paused_until.load(Ordering::Relaxed));
+                if now >= until {
+                    break;
+                }
+                sleep(Duration::from_secs(until - now));
+            }
+            if let Some(resp) = Self::exhausted(budget, now_secs()) {
+                return resp;
+            }
+            let (resp, wait) = self.send_once(url, body);
+            let now = now_secs();
+            match wait {
+                None => return resp,
+                Some(secs) if secs > MAX_WAIT_SECS => {
+                    let until = now.saturating_add(secs);
+                    budget.fetch_max(until, Ordering::Relaxed);
+                    let until = budget.load(Ordering::Relaxed);
+                    if !self.quiet && !self.told_exhausted.swap(true, Ordering::Relaxed) {
+                        eprintln!(
+                            "{}  GitHub's rate limit is used up until {} UTC; the remaining requests are listed under Coverage.",
+                            line_break(),
+                            utc_hhmm(until)
+                        );
+                    }
+                    let mut resp = resp;
+                    resp.message = format!("{} (rate limited until {} UTC)", resp.message, utc_hhmm(until));
+                    return resp;
+                }
+                Some(secs) => {
+                    // Every worker pauses, not only the one that was told to.
+                    let until = now.saturating_add(secs);
+                    let before = self.paused_until.fetch_max(until, Ordering::Relaxed);
+                    if attempt == ATTEMPTS - 1 {
+                        // No retry follows, so do not sleep for one.
+                        return resp;
+                    }
+                    last = resp;
+                    if secs > 5 && before < until && !self.quiet {
+                        eprintln!("{}  GitHub asked us to slow down; waiting {secs}s before retrying", line_break());
+                    }
+                    sleep(Duration::from_secs(secs.max(1) + attempt));
+                }
+            }
+        }
+        last
+    }
+
+    /// GET one REST path, e.g. `orgs/acme/members?role=admin`.
+    pub fn get(&self, path: &str) -> Resp {
+        self.send(&self.url(path), None)
+    }
+
+    /// GET every page of a list endpoint. `key` unwraps `{"key": [...]}` bodies.
+    /// On success `data` is one JSON array.
+    pub fn paginate(&self, path: &str, key: Option<&str>, limit: usize) -> Resp {
+        let sep = if path.contains('?') { '&' } else { '?' };
+        let mut url = Some(self.url(&format!("{path}{sep}per_page=100")));
+        let mut items: Vec<Value> = Vec::new();
+        let mut first: Option<Resp> = None;
+        let mut truncated = false;
+        while let Some(u) = url.take() {
+            if origin(&u).is_none() || origin(&u) != origin(&self.api_url) {
+                // Never follow a pagination link to another host.
+                return Resp::failed("pagination link pointed outside the API host".into());
+            }
+            let resp = self.send(&u, None);
+            if !resp.ok() {
+                // A partial list would read as a complete one, so fail the whole call.
+                return resp;
+            }
+            let page = match key {
+                Some(k) => resp.data.get(k).cloned().unwrap_or(Value::Null),
+                None => resp.data.clone(),
+            };
+            url = resp.next.clone();
+            if first.is_none() {
+                first = Some(resp);
+            }
+            match page {
+                Value::Array(mut a) => items.append(&mut a),
+                // Not a list: do not hand back a short list as if it were complete.
+                _ => return Resp::failed("the response was not the list that was asked for".into()),
+            }
+            if items.len() >= limit && url.is_some() {
+                truncated = true;
+                break;
+            }
+        }
+        let mut out = first.unwrap_or_else(|| Resp::failed("no response".into()));
+        out.truncated = truncated;
+        out.data = Value::Array(items);
+        out.next = None;
+        out
+    }
+
+    /// Run one GraphQL query. Mutations are refused.
+    pub fn graphql(&self, query: &str, variables: Value) -> Resp {
+        if !query.trim_start().starts_with("query") {
+            return Resp::failed("shipshape only sends GraphQL queries".into());
+        }
+        let body = json!({ "query": query, "variables": variables }).to_string();
+        let mut resp = self.send(&self.graphql_url(), Some(&body));
+        if resp.ok() {
+            let errors = resp.data.get("errors").and_then(Value::as_array).cloned().unwrap_or_default();
+            let has_data = resp.data.get("data").map(|d| !d.is_null()).unwrap_or(false);
+            // Errors beside partial data mean some fields came back null for a
+            // reason other than "not there": treat the whole answer as unread.
+            if !errors.is_empty() || !has_data {
+                resp.status = 422;
+                resp.message =
+                    errors.first().and_then(|e| e.get("message")).and_then(Value::as_str).unwrap_or("GraphQL returned no data").to_string();
+            }
+        }
+        resp
+    }
+}
+
+/// What kind of token this is, from the prefix GitHub gives each kind. Only the kind is
+/// kept, never the token. None for a token without a known prefix.
+///
+/// `actions` is an installation token read from `GITHUB_TOKEN` or `GH_TOKEN` (or their
+/// Enterprise Server names) inside a GitHub Actions run, which is where a workflow passes
+/// its own `GITHUB_TOKEN`. It is still only a likelihood: a GitHub App's installation token
+/// has the same prefix, and the advice for `actions` says so. An installation token from
+/// `SHIPSHAPE_TOKEN`, where the README tells CI to put a dedicated token, or from the
+/// GitHub CLI is taken to be an App's.
+pub fn token_kind(token: &str, in_actions: bool, source: &str) -> Option<&'static str> {
+    const KINDS: [(&str, &str); 5] =
+        [("ghp_", "classic"), ("github_pat_", "fine-grained"), ("gho_", "oauth"), ("ghu_", "app-user"), ("ghs_", "installation")];
+    const WORKFLOW_VARS: [&str; 4] = ["GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"];
+    let kind = KINDS.iter().find(|(prefix, _)| token.starts_with(prefix)).map(|(_, kind)| *kind)?;
+    Some(if kind == "installation" && in_actions && WORKFLOW_VARS.contains(&source) { "actions" } else { kind })
+}
+
+/// One fine-grained permission: GitHub's name for it (`organization_administration`) and
+/// the access it needs (`read`, `write` or `admin`).
+pub type Permission = (String, String);
+
+/// Parse an `X-Accepted-GitHub-Permissions` value. Each set of permissions would do on its
+/// own; sets are separated by `;`, the permissions in a set by `,`, each as `name=access`
+/// (<https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api>).
+/// The header is not trusted: a set with anything malformed in it is left out whole, since
+/// part of a set would understate what is needed.
+pub fn parse_permissions(header: &str) -> Vec<Vec<Permission>> {
+    if header.len() > 2048 {
+        return Vec::new();
+    }
+    let name_ok = |n: &str| !n.is_empty() && n.len() <= 64 && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    let mut sets: Vec<Vec<Permission>> = Vec::new();
+    for set in header.split(';') {
+        let parsed: Option<Vec<Permission>> = set
+            .split(',')
+            .map(|p| {
+                let (name, access) = p.split_once('=')?;
+                let (name, access) = (name.trim().to_ascii_lowercase(), access.trim().to_ascii_lowercase());
+                (name_ok(&name) && matches!(access.as_str(), "read" | "write" | "admin")).then_some((name, access))
+            })
+            .collect();
+        if let Some(set) = parsed.filter(|s| !s.is_empty()) {
+            if !sets.contains(&set) {
+                sets.push(set);
+            }
+        }
+    }
+    sets.truncate(8);
+    sets
+}
+
+/// The header as Shipshape keeps it: only what [`parse_permissions`] accepted, written back
+/// as `a=read,b=read; c=read`. Empty when nothing was usable.
+pub fn normalise_permissions(header: &str) -> String {
+    parse_permissions(header)
+        .iter()
+        .map(|set| set.iter().map(|(name, access)| format!("{name}={access}")).collect::<Vec<_>>().join(","))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Pull the `rel="next"` URL out of a `Link` header.
+fn next_link(link: &str) -> Option<String> {
+    link.split(',').find_map(|part| {
+        let (url, rel) = part.split_once(';')?;
+        if rel.contains("rel=\"next\"") {
+            Some(url.trim().trim_start_matches('<').trim_end_matches('>').to_string())
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::{gh_host, is_dotcom, token_sources};
+
+    #[test]
+    fn the_cli_host_drops_api_for_ghe_com_only() {
+        assert_eq!(gh_host("https://ghe.example.com/api/v3"), "ghe.example.com");
+        assert_eq!(gh_host("https://api.octocorp.ghe.com"), "octocorp.ghe.com");
+        assert_eq!(gh_host("https://api.example.com/api/v3"), "api.example.com");
+        assert!(token_sources("https://api.octocorp.ghe.com").contains("--hostname octocorp.ghe.com"));
+    }
+
+    #[test]
+    fn github_com_is_recognised_by_host_not_by_the_whole_url() {
+        // The no-token wording used to compare the whole URL, so these got the GHES wording
+        // with the github.com variable list.
+        for url in ["https://api.github.com", "https://api.github.com/", "https://api.github.com/x"] {
+            assert!(is_dotcom(url), "{url}");
+            assert!(token_sources(url).contains("GH_TOKEN or GITHUB_TOKEN"), "{url}");
+        }
+        assert!(!is_dotcom("https://ghe.example.com/api/v3"));
+        assert!(!is_dotcom("https://api.github.com.evil.example/api/v3"));
+    }
+
+    #[test]
+    fn token_advice_names_what_is_read_for_the_host() {
+        // Q6: a GitHub Enterprise Server user was told to check GH_TOKEN, which is never read there.
+        let dotcom = token_sources("https://api.github.com");
+        assert!(dotcom.contains("GH_TOKEN or GITHUB_TOKEN") && dotcom.contains("`gh auth login`"), "{dotcom}");
+        let ghes = token_sources("https://ghe.example.com/api/v3");
+        assert!(ghes.contains("GH_ENTERPRISE_TOKEN") && ghes.contains("GITHUB_ENTERPRISE_TOKEN"), "{ghes}");
+        assert!(ghes.contains("`gh auth login --hostname ghe.example.com`"), "{ghes}");
+        assert!(ghes.contains("only used for github.com"), "{ghes}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_next_link() {
+        let h = "<https://api.github.com/x?page=2>; rel=\"next\", <https://api.github.com/x?page=9>; rel=\"last\"";
+        assert_eq!(next_link(h).as_deref(), Some("https://api.github.com/x?page=2"));
+        assert_eq!(next_link("<https://api.github.com/x?page=1>; rel=\"prev\""), None);
+    }
+
+    #[test]
+    fn refuses_http_and_mutations() {
+        assert!(GitHub::new("t".into(), "http://example.com").is_err());
+        let gh = GitHub::new("t".into(), "https://api.github.com").unwrap();
+        assert_eq!(gh.graphql("mutation { x }", json!({})).status, 0);
+        assert_eq!(gh.calls(), 0);
+        let ghes = GitHub::new("t".into(), "https://ghe.example.com/api/v3/").unwrap();
+        assert_eq!(ghes.graphql_url(), "https://ghe.example.com/api/graphql");
+    }
+
+    #[test]
+    fn retry_wait_policy() {
+        let now = 1_800_000_000;
+        assert_eq!(retry_wait(403, "You have exceeded a secondary rate limit", None, Some(4000), None, now), Some(60));
+        assert_eq!(retry_wait(429, "", None, None, None, now), Some(60));
+        assert_eq!(retry_wait(403, "Resource not accessible by integration", None, Some(4000), None, now), None);
+        assert_eq!(retry_wait(403, "API rate limit exceeded", None, Some(0), Some(now + 30), now), Some(31));
+        assert_eq!(retry_wait(403, "x", Some(7), None, None, now), Some(7));
+        assert_eq!(retry_wait(502, "", None, None, None, now), Some(2));
+        assert_eq!(retry_wait(404, "Not Found", None, None, None, now), None);
+        // A reset already in the past still waits a second rather than underflowing.
+        assert_eq!(retry_wait(403, "API rate limit exceeded", None, Some(0), Some(now - 5), now), Some(1));
+        // Primary limit used up but no reset header: nothing to wait for.
+        assert_eq!(retry_wait(403, "API rate limit exceeded", None, Some(0), None, now), None);
+    }
+
+    #[test]
+    fn exhausted_budget_short_circuits_without_a_call() {
+        let gh = GitHub::new("t".into(), "https://api.github.com").unwrap();
+        gh.rest_exhausted_until.store(now_secs() + 600, Ordering::Relaxed);
+        let r = gh.get("orgs/x");
+        assert_eq!(gh.calls(), 0);
+        assert_eq!(r.status, 403);
+        assert!(r.message.contains("rate limit"), "{}", r.message);
+        assert!(!r.ok());
+        let p = gh.paginate("orgs/x/repos", None, 100);
+        assert_eq!((p.status, gh.calls()), (403, 0));
+
+        // GraphQL has its own budget and its own flag.
+        let gq = GitHub::new("t".into(), "https://api.github.com").unwrap();
+        gq.graphql_exhausted_until.store(now_secs() + 600, Ordering::Relaxed);
+        let r = gq.graphql("query { viewer { login } }", json!({}));
+        assert_eq!(gq.calls(), 0);
+        assert_eq!(r.status, 403);
+        assert!(r.message.contains("rate limit"), "{}", r.message);
+        // The GraphQL flag says nothing about REST, and vice versa.
+        assert!(GitHub::exhausted(&gq.rest_exhausted_until, now_secs()).is_none());
+        assert!(GitHub::exhausted(&gh.graphql_exhausted_until, now_secs()).is_none());
+    }
+
+    #[test]
+    fn refused_message_is_stable_and_survives_hostile_resets() {
+        // The same refusal a few seconds apart reads the same, so Coverage groups it.
+        let until = 1_800_000_000 + 600;
+        let budget = AtomicU64::new(until);
+        let a = GitHub::exhausted(&budget, until - 600).unwrap().message;
+        let b = GitHub::exhausted(&budget, until - 595).unwrap().message;
+        assert_eq!(a, b);
+        assert!(a.contains("rate limit") && a.contains(" UTC"), "{a}");
+        // A reset header of u64::MAX neither overflows nor panics.
+        assert_eq!(utc_hhmm(u64::MAX), "23:59");
+        let budget = AtomicU64::new(u64::MAX);
+        assert!(GitHub::exhausted(&budget, now_secs()).is_some());
+        assert_eq!(retry_wait(403, "x", None, Some(0), Some(u64::MAX), 0), Some(u64::MAX));
+    }
+
+    #[test]
+    fn accepted_permissions_header_is_parsed_strictly() {
+        let p = |n: &str, a: &str| (n.to_string(), a.to_string());
+        assert_eq!(parse_permissions("members=read"), vec![vec![p("members", "read")]]);
+        // Alternatives with `;`, several permissions in one set with `,`, spaces tolerated.
+        assert_eq!(
+            parse_permissions("pull_requests=read,contents=read; issues=read, contents=read"),
+            vec![vec![p("pull_requests", "read"), p("contents", "read")], vec![p("issues", "read"), p("contents", "read")]]
+        );
+        assert_eq!(
+            parse_permissions("repository_projects=write; organization_projects=admin"),
+            vec![vec![p("repository_projects", "write")], vec![p("organization_projects", "admin")]]
+        );
+        // A malformed set is dropped whole; the well-formed alternative stays.
+        assert_eq!(parse_permissions("contents=read,metadata; members=read"), vec![vec![p("members", "read")]]);
+        for bad in ["", ";", "members", "=read", "members=", "members=owner", "mem<b>ers=read", "members=read=write", "x y=read"] {
+            assert!(parse_permissions(bad).is_empty(), "{bad:?}");
+        }
+        assert!(parse_permissions(&"a=read,".repeat(1000)).is_empty());
+        // Stored in one normal form, so hostile text never reaches the snapshot.
+        assert_eq!(
+            normalise_permissions(" Members=READ ;contents=read ,metadata=read;junk<script>"),
+            "members=read; contents=read,metadata=read"
+        );
+        assert_eq!(normalise_permissions("members=read; members=read"), "members=read");
+        assert_eq!(normalise_permissions("nonsense"), "");
+    }
+
+    #[test]
+    fn token_kind_comes_from_the_prefix() {
+        assert_eq!(token_kind("ghp_abc", false, "GH_TOKEN"), Some("classic"));
+        assert_eq!(token_kind("github_pat_abc", true, "GITHUB_TOKEN"), Some("fine-grained"));
+        assert_eq!(token_kind("gho_abc", false, "gh"), Some("oauth"));
+        assert_eq!(token_kind("ghu_abc", false, "SHIPSHAPE_TOKEN"), Some("app-user"));
+        assert_eq!(token_kind("ghs_abc", false, "GITHUB_TOKEN"), Some("installation"));
+        // An installation token passed in GITHUB_TOKEN or GH_TOKEN inside an Actions run:
+        // most likely the workflow's own token.
+        assert_eq!(token_kind("ghs_abc", true, "GITHUB_TOKEN"), Some("actions"));
+        assert_eq!(token_kind("ghs_abc", true, "GH_TOKEN"), Some("actions"));
+        // A GitHub App's installation token minted in a workflow and passed the way the
+        // README says (SHIPSHAPE_TOKEN), or one from the GitHub CLI: the App's.
+        assert_eq!(token_kind("ghs_abc", true, "SHIPSHAPE_TOKEN"), Some("installation"));
+        assert_eq!(token_kind("ghs_abc", true, "gh"), Some("installation"));
+        assert_eq!(token_kind("ghs_abc", true, ""), Some("installation"));
+        assert_eq!(token_kind("0123456789abcdef", false, "GH_TOKEN"), None);
+    }
+
+    #[test]
+    fn quiet_builder_sets_the_flag() {
+        assert!(!GitHub::new("t".into(), "https://api.github.com").unwrap().quiet);
+        assert!(GitHub::new("t".into(), "https://api.github.com").unwrap().quiet(true).quiet);
+    }
+}

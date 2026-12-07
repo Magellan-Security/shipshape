@@ -1,0 +1,1343 @@
+//! The checks, and how their results roll up into a score.
+//!
+//! A check is a pure function of a `Snapshot`. It never calls the network.
+
+mod access;
+mod actions;
+mod code;
+pub(crate) mod integrations;
+pub mod repos;
+
+pub(crate) use access::{role_kind, RoleKind};
+
+use std::collections::HashMap;
+
+use serde::Serialize;
+
+use crate::dates;
+use crate::model::{Gap, Repo, Snapshot};
+use crate::workflows::{analyze, json_style, Analysis};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Critical,
+    High,
+    Medium,
+    Low,
+    Info,
+}
+
+impl Severity {
+    pub const ALL: [Severity; 5] = [Severity::Critical, Severity::High, Severity::Medium, Severity::Low, Severity::Info];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Severity::Critical => "Critical",
+            Severity::High => "High",
+            Severity::Medium => "Medium",
+            Severity::Low => "Low",
+            Severity::Info => "Info",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Severity::Critical => "critical",
+            Severity::High => "high",
+            Severity::Medium => "medium",
+            Severity::Low => "low",
+            Severity::Info => "info",
+        }
+    }
+
+    /// How much a check of this severity counts toward the score.
+    pub fn weight(self) -> f64 {
+        match self {
+            Severity::Critical => 10.0,
+            Severity::High => 6.0,
+            Severity::Medium => 3.0,
+            Severity::Low => 1.0,
+            Severity::Info => 0.0,
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Severity> {
+        Severity::ALL.into_iter().find(|v| v.key() == s.to_ascii_lowercase())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+pub enum Category {
+    Access,
+    Organization,
+    Branches,
+    CodeSecurity,
+    Actions,
+    Integrations,
+    Hygiene,
+}
+
+impl Category {
+    pub const ALL: [Category; 7] = [
+        Category::Access,
+        Category::Organization,
+        Category::Branches,
+        Category::CodeSecurity,
+        Category::Actions,
+        Category::Integrations,
+        Category::Hygiene,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Category::Access => "Identity & access",
+            Category::Organization => "Organization settings",
+            Category::Branches => "Branch protection",
+            Category::CodeSecurity => "Code security",
+            Category::Actions => "Actions & CI/CD",
+            Category::Integrations => "Apps, keys & webhooks",
+            Category::Hygiene => "Repository hygiene",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Category::Access => "access",
+            Category::Organization => "organization",
+            Category::Branches => "branches",
+            Category::CodeSecurity => "code-security",
+            Category::Actions => "actions",
+            Category::Integrations => "integrations",
+            Category::Hygiene => "hygiene",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Fail,
+    Pass,
+    /// The data needed was not readable with this token.
+    Unknown,
+    /// Nothing in the organization for this check to look at.
+    NotApplicable,
+}
+
+impl Status {
+    pub fn key(self) -> &'static str {
+        match self {
+            Status::Fail => "fail",
+            Status::Pass => "pass",
+            Status::Unknown => "unknown",
+            Status::NotApplicable => "na",
+        }
+    }
+}
+
+/// One affected thing: a repository, a person, an app.
+#[derive(Debug, Clone, Serialize)]
+pub struct Item {
+    pub name: String,
+    pub url: String,
+    pub detail: String,
+    /// Repository this item belongs to, when there is one (drives the per-repository view).
+    pub repo: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub status: Status,
+    pub items: Vec<Item>,
+    /// How many things were looked at (the denominator for partial credit).
+    pub assessed: usize,
+    /// How many things could not be assessed.
+    pub unknown: usize,
+    pub note: String,
+    /// One failing item fails the whole check: no partial credit in the score.
+    pub all_or_nothing: bool,
+    /// `assessed` counts repositories.
+    pub per_repo: bool,
+}
+
+impl Outcome {
+    pub fn pass() -> Self {
+        Outcome {
+            status: Status::Pass,
+            items: vec![],
+            assessed: 1,
+            unknown: 0,
+            note: String::new(),
+            all_or_nothing: false,
+            per_repo: false,
+        }
+    }
+
+    /// An organization-wide setting that is wrong.
+    pub fn fail(detail: impl Into<String>) -> Self {
+        Outcome {
+            status: Status::Fail,
+            items: vec![],
+            assessed: 1,
+            unknown: 0,
+            note: detail.into(),
+            all_or_nothing: false,
+            per_repo: false,
+        }
+    }
+
+    pub fn unknown(note: impl Into<String>) -> Self {
+        Outcome {
+            status: Status::Unknown,
+            items: vec![],
+            assessed: 0,
+            unknown: 1,
+            note: note.into(),
+            all_or_nothing: false,
+            per_repo: false,
+        }
+    }
+
+    /// From a list of failing items out of `assessed` things looked at.
+    pub fn from_items(items: Vec<Item>, assessed: usize, unknown: usize, empty_note: &str) -> Self {
+        let status = if !items.is_empty() {
+            Status::Fail
+        } else if assessed > 0 {
+            Status::Pass
+        } else if unknown > 0 {
+            Status::Unknown
+        } else {
+            Status::NotApplicable
+        };
+        let note = match status {
+            Status::NotApplicable => empty_note.to_string(),
+            Status::Unknown => "The data for this check could not be read with this token. See Coverage.".to_string(),
+            _ => String::new(),
+        };
+        Outcome { status, items, assessed, unknown, note, all_or_nothing: false, per_repo: false }
+    }
+
+    pub fn from_setting(value: Option<bool>, bad_when: bool, detail: &str) -> Self {
+        match value {
+            Some(v) if v == bad_when => Outcome::fail(detail),
+            Some(_) => Outcome::pass(),
+            None => Outcome::unknown("GitHub did not return this setting. It is shown to organization owners."),
+        }
+    }
+}
+
+/// What a per-repository check decided about one repository.
+pub enum V {
+    Pass,
+    Fail(String),
+    Unknown,
+    /// Not relevant to this repository.
+    Skip,
+}
+
+pub struct Ctx<'a> {
+    pub snap: &'a Snapshot,
+    /// Days since the epoch at collection time.
+    pub today: i64,
+    pub org_login: String,
+    analyses: HashMap<String, Vec<(String, Analysis)>>,
+}
+
+impl<'a> Ctx<'a> {
+    pub fn new(snap: &'a Snapshot) -> Self {
+        let analyses = snap
+            .repos
+            .iter()
+            // A JSON-style workflow cannot be read line by line: leave the
+            // repository's workflows unassessed rather than misread one.
+            .filter(|r| r.workflows.iter().flatten().all(|f| !json_style(&f.text)))
+            .filter_map(|r| r.workflows.as_ref().map(|w| (r.name.clone(), w.iter().map(|f| (f.path.clone(), analyze(&f.text))).collect())))
+            .collect();
+        Ctx {
+            snap,
+            today: dates::parse_days(&snap.collected_at).unwrap_or_else(|| dates::now_secs() / 86_400),
+            org_login: snap.org.get("login").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            analyses,
+        }
+    }
+
+    /// Workflow analyses for a repository; None when its files could not be read.
+    pub fn workflows(&self, repo: &Repo) -> Option<&Vec<(String, Analysis)>> {
+        self.analyses.get(&repo.name)
+    }
+
+    /// The organization's GitHub plan (`free`, `team`, `enterprise`), when GitHub returned it.
+    pub fn plan(&self) -> Option<&str> {
+        self.snap.org.get("plan").and_then(|v| v.as_str())
+    }
+
+    pub fn org_bool(&self, key: &str) -> Option<bool> {
+        self.snap.org.get(key).and_then(|v| v.as_bool())
+    }
+
+    pub fn age(&self, ts: &str) -> Option<i64> {
+        dates::age_days(ts, self.today)
+    }
+
+    /// Run a verdict function over every active repository.
+    pub fn each_repo(&self, empty_note: &str, f: impl Fn(&Repo) -> V) -> Outcome {
+        let mut items = Vec::new();
+        let (mut assessed, mut unknown) = (0, 0);
+        for r in self.snap.repos.iter().filter(|r| r.active()) {
+            match f(r) {
+                V::Pass => assessed += 1,
+                V::Fail(detail) => {
+                    assessed += 1;
+                    items.push(repo_item(r, detail));
+                }
+                V::Unknown => unknown += 1,
+                V::Skip => {}
+            }
+        }
+        let mut out = Outcome::from_items(items, assessed, unknown, empty_note);
+        out.per_repo = true;
+        out
+    }
+}
+
+pub fn repo_item(r: &Repo, detail: impl Into<String>) -> Item {
+    Item { name: r.name.clone(), url: r.html_url.clone(), detail: detail.into(), repo: r.name.clone() }
+}
+
+pub fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// What a fix needs that this organization does not have.
+#[derive(Debug, Clone, Serialize)]
+pub struct Upgrade {
+    /// Short label, e.g. "Needs GitHub Enterprise Cloud".
+    pub needs: String,
+    pub detail: String,
+}
+
+enum Needs {
+    /// A plan at least this high: `team` or `enterprise`.
+    Plan(&'static str),
+    SecretProtection,
+    CodeSecurity,
+    /// Environment protection: Team for a branch restriction on a private
+    /// repository, Enterprise Cloud for required reviewers.
+    Environments,
+}
+
+/// Fixes that depend on the plan or on a paid product: (check, what it needs,
+/// only where a private repository is affected, what to do meanwhile).
+const REQUIREMENTS: &[(&str, Needs, bool, &str)] = &[
+    ("BP-001", Needs::Plan("team"), true, "Branch protection and rulesets on private repositories need GitHub Team or higher. Until then, limit who has write access to these repositories."),
+    ("BP-009", Needs::Plan("team"), true, "Code owners on private repositories need GitHub Team or higher."),
+    ("SEC-004", Needs::SecretProtection, true, "At no cost today: an owner or security manager can run the free secret risk assessment (organization → Security and quality → Assessments) to see how many secrets are already in these repositories."),
+    ("SEC-005", Needs::SecretProtection, true, ""),
+    ("SEC-008", Needs::CodeSecurity, true, "A workflow that runs another scanner and fails the build on findings works on any plan, but this finding stays open because its results cannot be uploaded to GitHub code scanning."),
+    ("ORG-005", Needs::SecretProtection, false, "Dependabot alerts are free everywhere and can be made the default now. The GitHub recommended configuration also turns on code scanning, which is billed as GitHub Code Security on private repositories; a custom configuration can leave it off."),
+    ("IAM-008", Needs::Plan("enterprise"), false, "Limiting these invitations to owners needs GitHub Enterprise Cloud. On this plan, review outside collaborators by hand (see the People section)."),
+    ("ORG-001", Needs::Plan("enterprise"), false, "Letting members create private repositories but not public ones needs GitHub Enterprise Cloud. On this plan the alternative is to turn member repository creation off."),
+    ("ORG-006", Needs::Plan("enterprise"), false, "Private Pages sites need GitHub Enterprise Cloud. On this plan every Pages site is public, so the alternative is to stop members creating Pages sites."),
+    ("ACT-012", Needs::Environments, true, ""),
+    ("BP-010", Needs::Plan("team"), true, "Required code owner review on private repositories needs GitHub Team or higher."),
+];
+
+/// Legacy plan names (`business`, `business_plus`) are left out on purpose:
+/// what they include is not documented, so nothing is claimed about them.
+fn plan_rank(plan: &str) -> Option<u8> {
+    match plan {
+        "free" => Some(0),
+        "team" => Some(1),
+        "enterprise" => Some(2),
+        _ => None,
+    }
+}
+
+/// A classic token with the `repo` scope, which is shown private repositories.
+fn classic_repo_scope(snap: &Snapshot) -> bool {
+    snap.viewer.scopes.as_deref().is_some_and(|s| !s.trim().is_empty() && s.split(',').any(|x| x.trim() == "repo"))
+}
+
+/// The organization's private repository count and how many non-public
+/// repositories the token listed, when the token saw fewer than exist.
+fn private_repos_hidden(snap: &Snapshot) -> Option<(u64, usize)> {
+    let total = private_count(snap)?;
+    let seen = snap.repos.iter().filter(|r| !r.is_public()).count();
+    (total > seen as u64).then_some((total, seen))
+}
+
+/// The message on a Coverage row for data a snapshot does not hold although no
+/// error was recorded for it: the case of a snapshot written by an older
+/// Shipshape, before the data was collected.
+pub const NOT_IN_SNAPSHOT: &str = "Not in this snapshot, and no error was recorded for it. The snapshot was most likely written by an older version of Shipshape that did not read this.";
+
+/// The Coverage area for repositories the token could not see, or may not have seen.
+const AREA_PRIVATE: &str = "Private repositories";
+
+/// The message on the "Private repositories" row when nothing says repositories are hidden
+/// and nothing confirms that they are not. Which tokens are given the count is only partly
+/// documented, so no scope or permission is named.
+const NO_PRIVATE_COUNT: &str =
+    "GitHub did not give this token the organization's private repository count, so Shipshape cannot confirm that it saw every repository.";
+
+/// The same for a snapshot written before Shipshape kept the count, whatever the token was given.
+pub const NO_PRIVATE_COUNT_IN_SNAPSHOT: &str = "This snapshot does not hold the organization's private repository count, most likely because it was written by an older version of Shipshape, so Shipshape cannot confirm that it lists every repository.";
+
+/// Whether a Coverage row only says the repository list could not be confirmed. Status 0
+/// tells it from the rows that say repositories are, or are likely to be, hidden.
+pub fn is_unconfirmed_list(gap: &Gap) -> bool {
+    gap.area == AREA_PRIVATE && gap.status == 0
+}
+
+/// Whether a Coverage row says private repositories are, or are likely to be, hidden.
+fn private_gap(snap: &Snapshot) -> bool {
+    snap.gaps.iter().any(|g| g.area == AREA_PRIVATE && !is_unconfirmed_list(g))
+}
+
+/// The organization's private repository count, when GitHub gave it.
+fn private_count(snap: &Snapshot) -> Option<u64> {
+    snap.org.get("total_private_repos").and_then(|v| v.as_u64())
+}
+
+/// The likely cause of data missing with no recorded gap, as the notes word it.
+pub(crate) const OLDER_SHIPSHAPE: &str = "most likely written by an older version of Shipshape";
+
+/// Coverage areas, named as the collector names them, for data an older snapshot may lack.
+pub(crate) const AREA_RENOVATE: &str = "Renovate configuration";
+pub(crate) const AREA_FORK_PRIVATE: &str = "Fork pull request settings";
+pub(crate) const AREA_FORK_APPROVAL: &str = "Fork pull request approval policy";
+pub(crate) const AREA_BYPASS: &str = "Ruleset bypass lists";
+pub(crate) const AREA_ORG_FORK_PRIVATE: &str = "Organization fork pull request settings (private repositories)";
+pub(crate) const AREA_ORG_FORK_APPROVAL: &str = "Organization fork pull request approval policy";
+pub(crate) const AREA_ORG_RUNNERS: &str = "Organization self-hosted runners";
+pub(crate) const AREA_RUNNER_GROUPS: &str = "Organization runner groups";
+/// Repository lists of `selected` runner groups. One gap per group, named in the message.
+pub(crate) const AREA_RUNNER_GROUP_REPOS: &str = "Runner group repository access";
+/// The list of organization roles. Who holds each one is read under `AREA_ORG_ROLE_ASSIGNMENTS`.
+pub(crate) const AREA_ORG_ROLES: &str = "Organization roles";
+pub(crate) const AREA_ORG_ROLE_ASSIGNMENTS: &str = "Organization role assignments";
+pub(crate) const AREA_SELECTED_ACTIONS: &str = "Allowed actions list";
+pub(crate) const AREA_ORG_SELECTED_ACTIONS: &str = "Organization allowed actions list";
+
+/// The gap the collector recorded for an area and repository (empty for the
+/// organization), leaving out the "not in this snapshot" rows added here.
+pub(crate) fn recorded_gap<'a>(snap: &'a Snapshot, area: &str, repo: &str) -> Option<&'a Gap> {
+    snap.gaps.iter().find(|g| g.area == area && g.repo == repo && g.message != NOT_IN_SNAPSHOT)
+}
+
+/// The areas of an active repository's data that a check needs, that the
+/// snapshot does not hold, and that no recorded gap explains.
+pub(crate) fn not_in_snapshot(snap: &Snapshot, r: &Repo) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if !r.active() {
+        return out;
+    }
+    let actions = actions::actions_enabled(r);
+    // SEC-011 only needs Renovate where there is no Dependabot configuration.
+    let renovate = !(r.empty || r.fork || r.archived) && r.files.as_ref().is_some_and(|f| !f.dependabot_yml && f.renovate.is_none());
+    let bypass = r.ruleset_bypass.is_none() && repos::effective(r).is_some_and(|e| e.ruleset_bypass_unread);
+    for (area, missing) in [
+        (AREA_RENOVATE, renovate),
+        (AREA_FORK_PRIVATE, actions && !r.is_public() && r.fork_pr_private.is_none()),
+        (AREA_FORK_APPROVAL, actions && r.is_public() && r.fork_pr_approval.is_none()),
+        (AREA_BYPASS, bypass),
+        (AREA_SELECTED_ACTIONS, actions && actions::allows_selected(r.actions_permissions.as_ref()) && r.selected_actions.is_none()),
+    ] {
+        if missing && recorded_gap(snap, area, &r.name).is_none() {
+            out.push(area);
+        }
+    }
+    out
+}
+
+/// The same for the organization-level data.
+pub(crate) fn org_not_in_snapshot(snap: &Snapshot) -> Vec<&'static str> {
+    // With Actions off for every repository, the Actions settings are not needed.
+    let actions = !actions::org_actions_off(snap);
+    // ACT-016 needs the runner groups only when there are organization runners to place in them.
+    let groups = actions && snap.runner_groups.is_none() && snap.org_runners.as_ref().is_some_and(|r| !r.is_empty());
+    [
+        (AREA_ORG_FORK_PRIVATE, actions && snap.org_fork_pr_private.is_none()),
+        (AREA_ORG_FORK_APPROVAL, actions && snap.org_fork_pr_approval.is_none()),
+        (
+            AREA_ORG_SELECTED_ACTIONS,
+            actions && actions::allows_selected(snap.org_actions_permissions.as_ref()) && snap.org_selected_actions.is_none(),
+        ),
+        (AREA_RUNNER_GROUPS, groups),
+        (AREA_ORG_ROLES, snap.org_roles.is_none()),
+    ]
+    .into_iter()
+    .filter(|(area, missing)| *missing && recorded_gap(snap, area, "").is_none())
+    .map(|(area, _)| area)
+    .collect()
+}
+
+/// Says how many of an outcome's unknowns are repositories whose data is not
+/// in the snapshot. When every unknown is one, the generic "could not be read
+/// with this token" note is wrong, so it is replaced.
+pub(crate) fn add_not_in_snapshot_note(out: &mut Outcome, n: usize, what: &str) {
+    if n == 0 {
+        return;
+    }
+    let (has, them) = if n == 1 { ("has", "it") } else { ("have", "them") };
+    // Said once per note: an earlier sentence may already give the cause.
+    let cause = if out.note.contains(OLDER_SHIPSHAPE) { " either".to_string() } else { format!(", which was {OLDER_SHIPSHAPE}") };
+    let text = format!(
+        "{} {has} no {what} in this snapshot{cause}. Scan again to assess {them} (see Coverage).",
+        plural(n, "repository", "repositories")
+    );
+    if out.status == Status::Unknown && out.assessed == 0 && out.unknown == n {
+        out.note = text;
+    } else {
+        out.note = format!("{} {text}", out.note).trim().to_string();
+    }
+}
+
+/// What this run knows about private or internal repositories it could not see.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hidden {
+    /// The organization's own count says this many were not listed.
+    Count(u64),
+    /// A "Private repositories" gap (a classic token without `repo`, say) and no count.
+    Unknown,
+    /// Nothing says repositories are hidden, but without the organization's count nothing
+    /// confirms that the list is complete.
+    Unverified,
+}
+
+impl Hidden {
+    /// One plain sentence for the terminal and the job summary. Counts only, no names.
+    /// `Unverified` also covers older snapshots, so its sentence does not blame the token.
+    pub fn sentence(self) -> String {
+        match self {
+            Hidden::Count(1) => {
+                "1 private or internal repository was not visible to this token, so it is missing from these results.".into()
+            }
+            Hidden::Count(n) => {
+                format!("{n} private or internal repositories were not visible to this token, so they are missing from these results.")
+            }
+            Hidden::Unknown => {
+                "Private or internal repositories may not have been visible to this token; any that exist are missing from these results."
+                    .into()
+            }
+            Hidden::Unverified => {
+                "The organization's private repository count was not available, so Shipshape cannot confirm that it saw every repository."
+                    .into()
+            }
+        }
+    }
+}
+
+/// Whether this run can tell that it saw every repository in the organization: GitHub
+/// gave the organization's private repository count and the token listed that many.
+/// Without the count, a repository missing from the list may still be there.
+pub fn all_repos_visible(snap: &Snapshot) -> bool {
+    private_count(snap).is_some() && hidden_repos(snap).is_none()
+}
+
+/// Whether some of the organization's repositories were, or may have been, hidden from this token.
+/// Unknown is not a pass: a "Private repositories" gap counts even without a count,
+/// and so does a classic token without `repo`. With no such sign and no count, the list is
+/// unverified, except in two cases: a `--repo` run only covers the repositories it names,
+/// and an organization owner has access to every repository, all of which a classic token
+/// with `repo` lists (GitHub gives such a token the count only if it also has `admin:org`).
+pub fn hidden_repos(snap: &Snapshot) -> Option<Hidden> {
+    if let Some((total, seen)) = private_repos_hidden(snap) {
+        return Some(Hidden::Count(total - seen as u64));
+    }
+    let no_repo_scope = snap.viewer.scopes.as_deref().is_some_and(|s| !s.trim().is_empty()) && !classic_repo_scope(snap);
+    if no_repo_scope || private_gap(snap) {
+        return Some(Hidden::Unknown);
+    }
+    let owner_sees_all = snap.viewer.role.as_deref() == Some("admin") && classic_repo_scope(snap);
+    (private_count(snap).is_none() && snap.scoped_to.is_empty() && !owner_sees_all).then_some(Hidden::Unverified)
+}
+
+/// The demo as a token that cannot see its private repositories collects it: only the
+/// public repository listed, alerts narrowed to it. `classic`: a classic token without
+/// `repo`, with the collector's gap and no count; otherwise a fine-grained token, and the
+/// organization's count says 5 are missing. Derived gaps are added, as `scan` adds them.
+#[cfg(test)]
+pub(crate) fn hidden_private_demo(classic: bool) -> Snapshot {
+    let mut snap = crate::demo::snapshot();
+    let private = snap.repos.iter().filter(|r| !r.is_public()).count() as u64;
+    snap.repos.retain(|r| r.is_public());
+    let visible: Vec<String> = snap.repos.iter().map(|r| r.name.clone()).collect();
+    for alerts in [&mut snap.dependabot_alerts, &mut snap.secret_alerts, &mut snap.code_alerts].into_iter().flatten() {
+        alerts.retain(|a| visible.contains(&a.repo));
+    }
+    if classic {
+        snap.org.as_object_mut().expect("org is an object").remove("total_private_repos");
+        snap.viewer.scopes = Some("admin:org_hook, read:org, public_repo".into());
+        snap.gaps.push(Gap {
+            area: "Private repositories".into(),
+            repo: String::new(),
+            status: 403,
+            message: "The token does not have the `repo` scope.".into(),
+            needed_scopes: "repo".into(),
+            ..Default::default()
+        });
+    } else {
+        snap.viewer.scopes = None;
+        snap.org["total_private_repos"] = serde_json::json!(private);
+    }
+    add_derived_gaps(&mut snap);
+    snap
+}
+
+/// Gaps the checks will run into that the snapshot does not record: a snapshot
+/// from `report` may hold JSON-style workflow files or come from an older
+/// Shipshape, and a fine-grained token can be shown fewer private repositories
+/// than the organization has, or not be told how many there are.
+pub fn derived_gaps(snap: &Snapshot) -> Vec<Gap> {
+    let has_gap = |area: &str, repo: &str| snap.gaps.iter().any(|g| g.area == area && g.repo == repo);
+    let mut out = Vec::new();
+    let missing = |area: &str, repo: &str| Gap {
+        area: area.into(),
+        repo: repo.into(),
+        status: 0,
+        message: NOT_IN_SNAPSHOT.into(),
+        needed_scopes: String::new(),
+        ..Default::default()
+    };
+    for r in snap.repos.iter() {
+        out.extend(not_in_snapshot(snap, r).into_iter().filter(|a| !has_gap(a, &r.name)).map(|a| missing(a, &r.name)));
+    }
+    out.extend(org_not_in_snapshot(snap).into_iter().filter(|a| !has_gap(a, "")).map(|a| missing(a, "")));
+    for r in snap.repos.iter().filter(|r| r.active()) {
+        let Some(files) = &r.workflows else { continue };
+        let n = files.iter().filter(|f| json_style(&f.text)).count();
+        if n > 0 && !has_gap("Workflow files", &r.name) {
+            out.push(Gap {
+                area: "Workflow files".into(),
+                repo: r.name.clone(),
+                status: 200,
+                message: format!(
+                    "{n} workflow file(s) were too large, not text or written as JSON, so this repository's workflows were not analysed."
+                ),
+                needed_scopes: String::new(),
+                ..Default::default()
+            });
+        }
+    }
+    if let Some((total, seen)) = private_repos_hidden(snap) {
+        if !has_gap(AREA_PRIVATE, "") {
+            out.push(Gap {
+                area: AREA_PRIVATE.into(),
+                repo: String::new(),
+                status: 403,
+                message: format!("The organization has {total} private or internal repositories, but this token could see {seen}. The rest are missing from this report: the token may be limited to public repositories or not granted these ones, or the account running the scan may not have access to them."),
+                needed_scopes: String::new(),
+                ..Default::default()
+            });
+        }
+    }
+    if hidden_repos(snap) == Some(Hidden::Unverified) && !has_gap(AREA_PRIVATE, "") {
+        // A scan records null when GitHub left the count out (see `collect::trim_org`).
+        let asked = snap.org.get("total_private_repos").is_some();
+        let message = if asked { NO_PRIVATE_COUNT } else { NO_PRIVATE_COUNT_IN_SNAPSHOT };
+        out.push(Gap { area: AREA_PRIVATE.into(), status: 0, message: message.into(), ..Default::default() });
+    }
+    out
+}
+
+/// Add `derived_gaps` to the snapshot, sorted as the collector sorts them.
+/// A second call adds nothing.
+pub fn add_derived_gaps(snap: &mut Snapshot) {
+    let extra = derived_gaps(snap);
+    snap.gaps.extend(extra);
+    snap.gaps.sort_by(|a, b| (&a.area, &a.repo).cmp(&(&b.area, &b.repo)));
+}
+
+/// Whether fixing a failing check needs more than the organization has.
+/// Nothing is claimed when the plan is unknown or the API is not github.com's
+/// (plans and billing work differently on GitHub Enterprise Server).
+fn upgrade(c: &Ctx, id: &str, o: &Outcome) -> Option<Upgrade> {
+    if o.status != Status::Fail || c.snap.api_url.trim_end_matches('/') != "https://api.github.com" {
+        return None;
+    }
+    let (_, needs, private_only, meanwhile) = REQUIREMENTS.iter().find(|(check, ..)| *check == id)?;
+    let is_private = |i: &Item| c.snap.repos.iter().any(|r| r.name == i.repo && !r.is_public());
+    let private = o.items.iter().filter(|i| is_private(i)).count();
+    let public = o.items.iter().filter(|i| !i.repo.is_empty() && !is_private(i)).count();
+    if *private_only && private == 0 {
+        return None;
+    }
+    // ORG-005 only depends on a paid product when a secret scanning default is
+    // what is missing for private and internal repositories; on public ones it is free.
+    if id == "ORG-005" && !access::new_repo_gaps(c).is_ok_and(|g| g.private.iter().any(|k| k.starts_with("secret_scanning"))) {
+        return None;
+    }
+    // With only public repositories, the defaults this check asks for cost nothing,
+    // but only when private ones are known to be absent, not merely unseen.
+    let none_private = match private_count(c.snap) {
+        Some(n) => n == 0,
+        None => classic_repo_scope(c.snap), // a classic token with `repo` lists private repositories
+    };
+    let private_unseen = private_gap(c.snap) || private_repos_hidden(c.snap).is_some();
+    if id == "ORG-005" && !c.snap.repos.is_empty() && none_private && !private_unseen && c.snap.repos.iter().all(|r| r.is_public()) {
+        return None;
+    }
+    let plan = c.plan()?;
+    let rank = plan_rank(plan)?;
+    let on_plan = format!("This organization is on the `{plan}` plan.");
+    // On a list with both kinds, say which part is free to fix.
+    let split = if *private_only && public > 0 {
+        format!(
+            " This applies to the {} listed; the {} can be fixed now at no cost.",
+            plural(private, "private repository", "private repositories"),
+            plural(public, "public repository", "public repositories")
+        )
+    } else {
+        String::new()
+    };
+    // The free secret risk assessment is itself only offered on Team and Enterprise.
+    let meanwhile = if id == "SEC-004" && rank == 0 { "" } else { *meanwhile };
+    let done = |needs: String, text: String| {
+        let parts = [on_plan.as_str(), text.as_str(), split.trim(), meanwhile];
+        Some(Upgrade { needs, detail: parts.iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join(" ") })
+    };
+    match needs {
+        Needs::Plan(min) if rank < plan_rank(min)? => {
+            let name = if *min == "team" { "GitHub Team" } else { "GitHub Enterprise Cloud" };
+            done(format!("Needs {name}"), String::new())
+        }
+        Needs::Plan(_) => None,
+        Needs::Environments if rank == 0 => done(
+            "Needs GitHub Team".into(),
+            "Environments, their secrets and branch restrictions on private repositories need GitHub Team; required reviewers there need GitHub Enterprise Cloud.".into(),
+        ),
+        Needs::Environments if rank == 1 => done(
+            "Required reviewers need GitHub Enterprise Cloud".into(),
+            "Required reviewers on a private repository's environment need GitHub Enterprise Cloud. Restricting the environment to selected branches works on this plan and clears this finding.".into(),
+        ),
+        Needs::Environments => None,
+        Needs::SecretProtection | Needs::CodeSecurity => {
+            let (product, key, used) = match needs {
+                Needs::SecretProtection => ("GitHub Secret Protection", "secret_scanning", c.snap.secret_protection.as_ref()),
+                _ => ("GitHub Code Security", "code_security", c.snap.code_security.as_ref()),
+            };
+            // The billing figures are the main signal; a private repository
+            // with the feature switched on is proof even without them.
+            let seen_on = c.snap.repos.iter().any(|r| !r.is_public() && r.security.as_ref().is_some_and(|s| s[key]["status"].as_str() == Some("enabled")));
+            match used {
+                Some(u) if u.repositories > 0 => done(
+                    format!("Billed add-on: {product} (already in use here)"),
+                    format!(
+                        "{product} is already active on {} ({} billed), so an owner can turn it on for the others; their active committers are billed as well.",
+                        plural(u.repositories as usize, "private repository", "private repositories"),
+                        plural(u.committers as usize, "active committer", "active committers"),
+                    ),
+                ),
+                _ if seen_on => done(
+                    format!("Billed add-on: {product} (already in use here)"),
+                    format!("{product} is already switched on for at least one private repository, so an owner can turn it on for the others; their active committers are billed as well."),
+                ),
+                _ if rank == 0 => done(
+                    format!("Needs GitHub Team and {product}"),
+                    format!("{product} cannot be added on the Free plan, so on private repositories this needs GitHub Team or Enterprise first."),
+                ),
+                Some(_) => done(
+                    format!("Needs {product} (paid, not active here)"),
+                    format!("{product} is a paid add-on billed per active committer, and it is not active on any private repository here. There is no separate purchase step on metered billing: billing starts when an owner enables it."),
+                ),
+                None => done(
+                    format!("Needs {product} (paid)"),
+                    format!("{product} is a paid add-on billed per active committer. Whether it is already in use here could not be read."),
+                ),
+            }
+        }
+    }
+}
+
+pub struct Check {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub severity: Severity,
+    pub category: Category,
+    /// Why it matters.
+    pub why: &'static str,
+    /// What to do about it.
+    pub fix: &'static str,
+    pub refs: &'static [&'static str],
+    pub run: fn(&Ctx) -> Outcome,
+}
+
+pub fn all() -> Vec<Check> {
+    let mut v = Vec::new();
+    v.extend(access::checks());
+    v.extend(repos::checks());
+    v.extend(code::checks());
+    v.extend(actions::checks());
+    v.extend(integrations::checks());
+    v
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Finding {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub severity: Severity,
+    pub category: Category,
+    pub category_label: &'static str,
+    pub why: &'static str,
+    pub fix: &'static str,
+    pub refs: &'static [&'static str],
+    pub status: Status,
+    pub items: Vec<Item>,
+    pub assessed: usize,
+    pub unknown: usize,
+    pub note: String,
+    /// Set when the fix needs a plan or paid product the organization does not have.
+    pub upgrade: Option<Upgrade>,
+    #[serde(skip)]
+    pub all_or_nothing: bool,
+    #[serde(skip)]
+    pub per_repo: bool,
+}
+
+impl Finding {
+    /// Share of the assessed things that passed, 0.0 to 1.0.
+    pub fn pass_fraction(&self) -> f64 {
+        match self.status {
+            Status::Pass => 1.0,
+            Status::Fail if self.items.is_empty() || self.assessed == 0 || self.all_or_nothing => 0.0,
+            Status::Fail => 1.0 - (self.items.len().min(self.assessed) as f64 / self.assessed as f64),
+            _ => 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Audit {
+    pub findings: Vec<Finding>,
+    /// 0 to 100.
+    /// None when nothing could be assessed: no data is not a perfect score.
+    pub score: Option<u32>,
+    pub grade: Option<char>,
+    /// Share of the checks, by weight, that could be assessed (0 to 100).
+    /// Below `MIN_ASSESSED` there is no score: too little was seen to give one.
+    pub assessed_percent: u32,
+}
+
+/// A score needs at least this share of the checks' weight to have been assessed.
+pub const MIN_ASSESSED: u32 = 50;
+
+impl Audit {
+    pub fn failed(&self) -> impl Iterator<Item = &Finding> {
+        self.findings.iter().filter(|f| f.status == Status::Fail)
+    }
+
+    pub fn count(&self, status: Status) -> usize {
+        self.findings.iter().filter(|f| f.status == status).count()
+    }
+
+    /// Checks with a result that could not read all of what they look at
+    /// (`unknown` above zero, status not Unknown). --fail-on-unknown counts them.
+    pub fn partly_assessed(&self) -> usize {
+        self.findings.iter().filter(|f| f.status != Status::Unknown && f.unknown > 0).count()
+    }
+
+    pub fn failed_at(&self, sev: Severity) -> usize {
+        self.failed().filter(|f| f.severity == sev).count()
+    }
+
+    /// The most severe failing level, if anything failed.
+    pub fn worst(&self) -> Option<Severity> {
+        self.failed().map(|f| f.severity).min()
+    }
+}
+
+pub fn run(snap: &Snapshot) -> Audit {
+    let ctx = Ctx::new(snap);
+    let mut findings: Vec<Finding> = all()
+        .into_iter()
+        .map(|c| {
+            let mut o = (c.run)(&ctx);
+            // Nothing wrong in what was read, but part was unread. With half or
+            // more unread that is not a pass; otherwise say so on the finding.
+            if o.status == Status::Pass && o.unknown > 0 {
+                let gap = format!("{} of {} could not be assessed (see Coverage).", o.unknown, o.assessed + o.unknown);
+                if o.unknown >= o.assessed {
+                    o.status = Status::Unknown;
+                    o.note =
+                        format!("Nothing was found in what could be read, but {gap} That is too little to call this clear. {}", o.note)
+                            .trim()
+                            .to_string();
+                } else {
+                    o.note = format!("{} {gap}", o.note).trim().to_string();
+                }
+            }
+            let upgrade = upgrade(&ctx, c.id, &o);
+            Finding {
+                id: c.id,
+                title: c.title,
+                severity: c.severity,
+                category: c.category,
+                category_label: c.category.label(),
+                why: c.why,
+                fix: c.fix,
+                refs: c.refs,
+                status: o.status,
+                items: o.items,
+                assessed: o.assessed,
+                unknown: o.unknown,
+                upgrade,
+                note: o.note,
+                all_or_nothing: o.all_or_nothing,
+                per_repo: o.per_repo,
+            }
+        })
+        .collect();
+    let rank = |s: Status| match s {
+        Status::Fail => 0,
+        Status::Unknown => 1,
+        Status::Pass => 2,
+        Status::NotApplicable => 3,
+    };
+    findings.sort_by(|a, b| (rank(a.status), a.severity, a.id).cmp(&(rank(b.status), b.severity, b.id)));
+    let (score, grade, assessed_percent) = score(&findings);
+    Audit { findings, score, grade, assessed_percent }
+}
+
+/// Weighted share of assessed checks that pass. Checks that could not be
+/// assessed, or do not apply, are left out of both sides of the fraction.
+///
+/// 100 is kept for "nothing failing in what was assessed"; any failing weighted
+/// check caps the score at 99. Without the cap, partial credit on a large
+/// organization (one repository of forty failing a high check) rounds back up
+/// to 100.
+pub fn score(findings: &[Finding]) -> (Option<u32>, Option<char>, u32) {
+    let (mut earned, mut possible, mut unread) = (0.0, 0.0, 0.0);
+    for f in findings {
+        match f.status {
+            Status::Pass | Status::Fail => {
+                possible += f.severity.weight();
+                earned += f.severity.weight() * f.pass_fraction();
+            }
+            Status::Unknown => unread += f.severity.weight(),
+            Status::NotApplicable => {}
+        }
+    }
+    let assessed_percent = if possible + unread == 0.0 { 0 } else { (100.0 * possible / (possible + unread)).round() as u32 };
+    // A handful of passing checks beside a wall of unread ones is not a result.
+    if possible == 0.0 || assessed_percent < MIN_ASSESSED {
+        return (None, None, assessed_percent);
+    }
+    let mut score = (100.0 * earned / possible).round() as u32;
+    // Only a failing check with weight earns less than it could; info failures never cap.
+    if earned + 1e-9 < possible {
+        score = score.min(99);
+    }
+    let grade = match score {
+        90..=u32::MAX => 'A',
+        80..=89 => 'B',
+        70..=79 => 'C',
+        60..=69 => 'D',
+        _ => 'F',
+    };
+    (Some(score), Some(grade), assessed_percent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn check_ids_are_unique_and_documented() {
+        let checks = all();
+        let ids: HashSet<_> = checks.iter().map(|c| c.id).collect();
+        assert_eq!(ids.len(), checks.len(), "duplicate check id");
+        for c in &checks {
+            assert!(!c.why.is_empty() && !c.fix.is_empty(), "{} needs why and fix text", c.id);
+            assert!(c.refs.iter().all(|r| r.starts_with("https://")), "{} has a non-https reference", c.id);
+        }
+    }
+
+    #[test]
+    fn readme_check_count_matches_the_registry() {
+        const README: &str = include_str!("../../README.md");
+        let n = all().len().to_string();
+        // Every "runs N checks" in the README, by its number.
+        let stated: Vec<&str> = README
+            .split("runs ")
+            .skip(1)
+            .filter_map(|rest| rest.split_once(" checks").map(|(num, _)| num))
+            .filter(|num| !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()))
+            .collect();
+        assert!(
+            !stated.is_empty() && stated.iter().all(|s| *s == n),
+            "README.md should say \"runs {n} checks\" ({n} checks are registered in checks::all()), \
+             but it says {:?}. Update the number in README.md.",
+            stated.iter().map(|s| format!("runs {s} checks")).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn empty_snapshot_does_not_panic_and_claims_nothing() {
+        let audit = run(&Snapshot::default());
+        assert_eq!(audit.count(Status::Fail), 0, "{:?}", audit.failed().map(|f| f.id).collect::<Vec<_>>());
+        assert_eq!(audit.score, None, "nothing assessed must not read as a perfect score");
+    }
+
+    /// A hand-built finding: `failing` affected repositories out of `assessed`.
+    fn f(sev: Severity, status: Status, failing: usize, assessed: usize, aon: bool) -> Finding {
+        Finding {
+            id: "T-1",
+            title: "",
+            severity: sev,
+            category: Category::Hygiene,
+            category_label: "",
+            why: "",
+            fix: "",
+            refs: &[],
+            status,
+            items: (0..failing)
+                .map(|i| Item { name: format!("r{i}"), url: String::new(), detail: String::new(), repo: format!("r{i}") })
+                .collect(),
+            assessed,
+            unknown: 0,
+            note: String::new(),
+            upgrade: None,
+            all_or_nothing: aon,
+            per_repo: true,
+        }
+    }
+
+    fn passing_highs(n: usize) -> Vec<Finding> {
+        (0..n).map(|_| f(Severity::High, Status::Pass, 0, 40, false)).collect()
+    }
+
+    #[test]
+    fn score_is_100_when_everything_passes() {
+        let v = vec![f(Severity::High, Status::Pass, 0, 9, false), f(Severity::Low, Status::Pass, 0, 9, false)];
+        assert_eq!(score(&v), (Some(100), Some('A'), 100));
+    }
+
+    #[test]
+    fn score_is_below_100_with_a_failing_low_check() {
+        let mut v = passing_highs(40);
+        v.push(f(Severity::Low, Status::Fail, 1, 1, true));
+        // Without the cap: 100 * 240 / 241 = 99.59 rounds to 100.
+        assert_eq!(score(&v), (Some(99), Some('A'), 100));
+    }
+
+    #[test]
+    fn partial_credit_that_rounds_to_100_is_capped_at_99() {
+        let mut v = passing_highs(20);
+        v.push(f(Severity::High, Status::Fail, 1, 40, false));
+        // Without the cap: 100 * (126 - 0.15) / 126 rounds to 100.
+        assert_eq!(score(&v), (Some(99), Some('A'), 100));
+    }
+
+    #[test]
+    fn a_failing_info_check_does_not_cap_the_score() {
+        let mut v = passing_highs(3);
+        v.push(f(Severity::Info, Status::Fail, 2, 5, false));
+        v.push(f(Severity::Info, Status::Fail, 1, 1, true));
+        assert_eq!(score(&v), (Some(100), Some('A'), 100));
+    }
+
+    #[test]
+    fn unknown_and_not_applicable_are_left_out_of_the_score() {
+        let mut v = vec![f(Severity::High, Status::Pass, 0, 9, false), f(Severity::Low, Status::Pass, 0, 9, false)];
+        v.push(f(Severity::Medium, Status::NotApplicable, 0, 0, false));
+        v.push(f(Severity::Critical, Status::NotApplicable, 0, 0, false));
+        assert_eq!(score(&v), (Some(100), Some('A'), 100));
+        // 7 assessed, 3 unread: 70% assessed, still a score, still 100.
+        v.push(f(Severity::Medium, Status::Unknown, 0, 0, false));
+        assert_eq!(score(&v), (Some(100), Some('A'), 70));
+    }
+
+    #[test]
+    fn too_little_assessed_gives_no_score() {
+        let v = vec![f(Severity::Low, Status::Pass, 0, 1, false), f(Severity::Critical, Status::Unknown, 0, 0, false)];
+        let (s, g, pct) = score(&v);
+        assert!(pct < MIN_ASSESSED);
+        assert_eq!((s, g, pct), (None, None, 9));
+    }
+
+    #[test]
+    fn failing_one_more_check_never_raises_the_score() {
+        let base = vec![
+            f(Severity::Critical, Status::Pass, 0, 10, false),
+            f(Severity::High, Status::Fail, 3, 10, false),
+            f(Severity::High, Status::Pass, 0, 10, false),
+            f(Severity::Medium, Status::Pass, 0, 10, false),
+            f(Severity::Medium, Status::Fail, 1, 1, true),
+            f(Severity::Low, Status::Pass, 0, 10, false),
+            f(Severity::Info, Status::Pass, 0, 10, false),
+            f(Severity::High, Status::Unknown, 0, 0, false),
+            f(Severity::Low, Status::NotApplicable, 0, 0, false),
+        ];
+        let before = score(&base).0.unwrap();
+        for i in 0..base.len() {
+            if base[i].status != Status::Pass {
+                continue;
+            }
+            let mut v = base.clone();
+            v[i] = f(v[i].severity, Status::Fail, 1, 1, true);
+            let after = score(&v).0.unwrap();
+            assert!(after <= before, "failing finding {i} raised the score from {before} to {after}");
+        }
+    }
+
+    #[test]
+    fn more_items_than_assessed_is_clamped() {
+        let x = f(Severity::High, Status::Fail, 12, 5, false);
+        assert_eq!(x.pass_fraction(), 0.0);
+        let v = vec![x, f(Severity::High, Status::Pass, 0, 5, false)];
+        assert_eq!(score(&v), (Some(50), Some('F'), 100));
+    }
+
+    #[test]
+    fn one_failing_repository_on_the_demo_reads_99() {
+        let mut a = run(&crate::demo::snapshot());
+        for x in &mut a.findings {
+            x.status = Status::Pass;
+            x.items.clear();
+        }
+        let act = a.findings.iter_mut().find(|x| x.id == "ACT-001").expect("ACT-001 exists");
+        assert_eq!(act.severity, Severity::High);
+        act.status = Status::Fail;
+        act.assessed = 20;
+        act.all_or_nothing = false;
+        act.items = vec![Item { name: "r0".into(), url: String::new(), detail: String::new(), repo: "r0".into() }];
+        assert_eq!(score(&a.findings).0, Some(99));
+    }
+
+    fn infra_with_json_workflow() -> Snapshot {
+        let mut snap = crate::demo::snapshot();
+        assert_eq!(snap.repos[2].name, "infra");
+        snap.repos[2].workflows =
+            Some(vec![crate::model::WorkflowFile { path: ".github/workflows/x.yml".into(), text: "{\"on\":\"push\"}".into() }]);
+        snap
+    }
+
+    #[test]
+    fn json_workflow_in_a_snapshot_gets_a_coverage_row() {
+        let snap = infra_with_json_workflow();
+        let gaps = derived_gaps(&snap);
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        let g = &gaps[0];
+        assert_eq!((g.area.as_str(), g.repo.as_str(), g.status), ("Workflow files", "infra", 200));
+        assert_eq!(
+            g.message,
+            "1 workflow file(s) were too large, not text or written as JSON, so this repository's workflows were not analysed."
+        );
+        assert!(g.needed_scopes.is_empty());
+
+        let mut once = snap.clone();
+        add_derived_gaps(&mut once);
+        assert_eq!(once.gaps.len(), snap.gaps.len() + 1);
+        assert!(derived_gaps(&once).is_empty());
+        let before = once.gaps.len();
+        add_derived_gaps(&mut once);
+        assert_eq!(once.gaps.len(), before, "a second call must add nothing");
+
+        // The collector already recorded it: no second row.
+        let mut collected = snap.clone();
+        collected.gaps.push(Gap {
+            area: "Workflow files".into(),
+            repo: "infra".into(),
+            status: 200,
+            message: "x".into(),
+            needed_scopes: String::new(),
+            ..Default::default()
+        });
+        assert!(derived_gaps(&collected).is_empty());
+
+        // A row for another repository does not hide this one, even under an empty name.
+        let mut unnamed = collected.clone();
+        unnamed.repos[2].name = String::new();
+        let gaps = derived_gaps(&unnamed);
+        assert_eq!(gaps.iter().map(|g| g.repo.as_str()).collect::<Vec<_>>(), [""], "{gaps:?}");
+
+        // Not active: its workflows are not checked, so nothing to explain.
+        let mut shallow = snap.clone();
+        shallow.repos[2].deep = false;
+        assert!(derived_gaps(&shallow).is_empty());
+    }
+
+    /// The demo with every repository public and a fine-grained token (no scopes).
+    fn public_demo(total_private: Option<u64>) -> Snapshot {
+        let mut snap = crate::demo::snapshot();
+        let approval = snap.repos.iter().find_map(|r| r.fork_pr_approval.clone());
+        for r in &mut snap.repos {
+            r.visibility = "public".into();
+            // As read for a public repository.
+            r.fork_pr_approval = r.fork_pr_approval.take().or(approval.clone());
+        }
+        snap.viewer.scopes = None;
+        if let Some(n) = total_private {
+            snap.org["total_private_repos"] = serde_json::json!(n);
+        }
+        snap
+    }
+
+    #[test]
+    fn hidden_private_repositories_get_a_coverage_row() {
+        let gaps = derived_gaps(&public_demo(Some(3)));
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert_eq!((gaps[0].area.as_str(), gaps[0].repo.as_str(), gaps[0].status), ("Private repositories", "", 403));
+        assert!(gaps[0].message.contains("The organization has 3 private or internal repositories"), "{}", gaps[0].message);
+        assert!(gaps[0].message.contains("this token could see 0"), "{}", gaps[0].message);
+        assert!(gaps[0].needed_scopes.is_empty());
+        assert!(derived_gaps(&public_demo(Some(0))).is_empty());
+
+        // As many non-public repositories listed as the organization has: nothing hidden.
+        let mut all_seen = crate::demo::snapshot();
+        let private = all_seen.repos.iter().filter(|r| !r.is_public()).count() as u64;
+        all_seen.org["total_private_repos"] = serde_json::json!(private);
+        assert!(derived_gaps(&all_seen).is_empty());
+
+        // A classic token without `repo` already has the collector's row.
+        let mut classic = public_demo(Some(3));
+        classic.gaps.push(Gap {
+            area: "Private repositories".into(),
+            repo: String::new(),
+            status: 403,
+            message: "x".into(),
+            needed_scopes: "repo".into(),
+            ..Default::default()
+        });
+        assert!(derived_gaps(&classic).is_empty());
+    }
+
+    /// The demo as a scan with `scopes` and `role` collects it when GitHub leaves out the count.
+    fn without_count(scopes: Option<&str>, role: Option<&str>) -> Snapshot {
+        let mut snap = crate::demo::snapshot();
+        snap.org["total_private_repos"] = serde_json::Value::Null;
+        snap.viewer.scopes = scopes.map(str::to_string);
+        snap.viewer.role = role.map(str::to_string);
+        snap
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_confirmed_is_unverified() {
+        let unverified = Some(Hidden::Unverified);
+        // No count: a fine-grained or App token, of a member, an owner or no one.
+        for role in [None, Some("member"), Some("admin")] {
+            assert_eq!(hidden_repos(&without_count(None, role)), unverified, "{role:?}");
+            assert_eq!(hidden_repos(&without_count(Some(""), role)), unverified, "{role:?}");
+        }
+        // A classic token with `repo` lists what its user can see: everything for an owner only.
+        assert_eq!(hidden_repos(&without_count(Some("read:org, repo"), Some("admin"))), None);
+        assert_eq!(hidden_repos(&without_count(Some("read:org, repo"), Some("member"))), unverified);
+        assert_eq!(hidden_repos(&without_count(Some("repo"), None)), unverified);
+        // The other signals come first.
+        assert_eq!(hidden_repos(&without_count(Some("read:org"), Some("admin"))), Some(Hidden::Unknown));
+        let mut refused = without_count(None, None);
+        refused.gaps.push(Gap { area: AREA_PRIVATE.into(), status: 403, ..Default::default() });
+        assert_eq!(hidden_repos(&refused), Some(Hidden::Unknown));
+        // --repo: only the named repositories matter, and they were found.
+        let mut scoped = without_count(None, Some("member"));
+        scoped.scoped_to = vec!["api".into()];
+        assert_eq!(hidden_repos(&scoped), None);
+        assert!(derived_gaps(&scoped).is_empty());
+        // The count, matched or too high.
+        let mut counted = without_count(None, Some("member"));
+        counted.org["total_private_repos"] = serde_json::json!(5);
+        assert_eq!(hidden_repos(&counted), None);
+        assert!(all_repos_visible(&counted));
+        counted.org["total_private_repos"] = serde_json::json!(6);
+        assert_eq!(hidden_repos(&counted), Some(Hidden::Count(1)));
+        // An organization with no private repository: confirmed only when GitHub says so.
+        assert_eq!(hidden_repos(&public_demo(Some(0))), None);
+        assert_eq!(hidden_repos(&public_demo(None)), unverified);
+        // GitHub Enterprise Server is no different.
+        let mut ghes = without_count(None, Some("member"));
+        ghes.api_url = "https://ghe.example.com/api/v3".into();
+        assert_eq!(hidden_repos(&ghes), unverified);
+        assert!(!all_repos_visible(&ghes));
+        // The demo is an owner's classic token.
+        assert_eq!(hidden_repos(&crate::demo::snapshot()), None);
+    }
+
+    #[test]
+    fn an_unverified_list_gets_one_coverage_row_that_stays_unverified() {
+        let mut snap = without_count(None, Some("member"));
+        add_derived_gaps(&mut snap);
+        let rows = |s: &Snapshot| s.gaps.iter().filter(|g| g.area == AREA_PRIVATE).cloned().collect::<Vec<_>>();
+        let row = rows(&snap);
+        assert_eq!(row.len(), 1, "{row:?}");
+        assert_eq!((row[0].repo.as_str(), row[0].status, row[0].message.as_str()), ("", 0, NO_PRIVATE_COUNT));
+        assert!(row[0].needed_scopes.is_empty() && row[0].needed_permissions.is_empty());
+        // The row is not itself a sign that repositories are hidden, also from a saved snapshot.
+        let mut saved: Snapshot = serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
+        add_derived_gaps(&mut saved);
+        assert_eq!(rows(&saved).len(), 1);
+        assert_eq!(hidden_repos(&saved), Some(Hidden::Unverified));
+        // Nor does it change a check's result.
+        let results =
+            |s: &Snapshot| run(s).findings.iter().map(|f| (f.id, f.status, f.note.clone(), f.upgrade.is_some())).collect::<Vec<_>>();
+        for mut s in [without_count(None, Some("member")), public_demo(None), without_count(Some("repo"), Some("member"))] {
+            let before = results(&s);
+            add_derived_gaps(&mut s);
+            assert_eq!(hidden_repos(&s), Some(Hidden::Unverified));
+            assert_eq!(results(&s), before);
+        }
+        // No scope or permission is named for it.
+        let named = |s: &Snapshot| crate::advice::summary_line(s);
+        assert_eq!(named(&snap), named(&without_count(None, Some("member"))));
+        snap.gaps.retain(is_unconfirmed_list);
+        assert_eq!(named(&snap), None);
+    }
+
+    #[test]
+    fn a_snapshot_without_the_count_does_not_blame_the_token() {
+        // Written before Shipshape kept the count: the field is absent, not null.
+        let mut old = without_count(None, Some("admin"));
+        old.org.as_object_mut().unwrap().remove("total_private_repos");
+        assert_eq!(hidden_repos(&old), Some(Hidden::Unverified));
+        let gaps = derived_gaps(&old);
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert_eq!((gaps[0].area.as_str(), gaps[0].status), (AREA_PRIVATE, 0));
+        assert_eq!(gaps[0].message, NO_PRIVATE_COUNT_IN_SNAPSHOT);
+        assert!(!gaps[0].message.contains("token"));
+        assert!(!Hidden::Unverified.sentence().contains("token"));
+    }
+
+    #[test]
+    fn org005_keeps_its_plan_note_when_private_repos_may_exist() {
+        let org005 = |snap: &Snapshot| run(snap).findings.into_iter().find(|f| f.id == "ORG-005").expect("ORG-005 runs");
+        let base = org005(&crate::demo::snapshot());
+        assert_eq!(base.status, Status::Fail);
+        assert!(base.upgrade.is_some(), "the demo's ORG-005 needs a paid product");
+
+        assert!(org005(&public_demo(Some(3))).upgrade.is_some(), "3 private repositories exist but are not listed");
+        assert!(org005(&public_demo(Some(0))).upgrade.is_none(), "no private repositories: the defaults are free");
+        assert!(org005(&public_demo(None)).upgrade.is_some(), "not shown that private repositories are absent");
+        let mut classic = public_demo(None);
+        classic.viewer.scopes = Some("read:org, repo".into());
+        assert!(org005(&classic).upgrade.is_none(), "a classic token with `repo` lists private repositories");
+    }
+
+    #[test]
+    fn add_derived_gaps_sorts_by_area_then_repo() {
+        let mut snap = infra_with_json_workflow();
+        snap.repos[1].workflows = snap.repos[2].workflows.clone();
+        snap.gaps.push(Gap {
+            area: "Workflow files".into(),
+            repo: "web-app".into(),
+            status: 200,
+            message: "x".into(),
+            needed_scopes: String::new(),
+            ..Default::default()
+        });
+        snap.org["total_private_repos"] = serde_json::json!(99);
+        add_derived_gaps(&mut snap);
+        let keys: Vec<(String, String)> = snap.gaps.iter().map(|g| (g.area.clone(), g.repo.clone())).collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted);
+        for want in [("Workflow files", "api"), ("Workflow files", "infra"), ("Private repositories", "")] {
+            assert_eq!(keys.iter().filter(|(a, r)| a == want.0 && r == want.1).count(), 1, "{want:?} in {keys:?}");
+        }
+        let before = snap.gaps.len();
+        add_derived_gaps(&mut snap);
+        assert_eq!(snap.gaps.len(), before);
+    }
+}

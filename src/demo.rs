@@ -1,0 +1,539 @@
+//! A fictional organization that trips nearly every check.
+//!
+//! It powers `shipshape demo`, the screenshots in the README and the tests.
+//! Nothing here describes a real organization.
+
+use serde_json::json;
+
+use crate::model::Snapshot;
+
+const SHA: &str = "11bd71901bbe5b1630ceea73d27597364c9af683";
+
+const WF_PR_TARGET: &str = r#"name: Preview
+on:
+  pull_request_target:
+    types: [opened, synchronize]
+permissions: write-all
+jobs:
+  preview:
+    runs-on: [self-hosted, linux]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          allow-unsafe-pr-checkout: true
+      - uses: some-vendor/deploy-preview@v2
+      - run: |
+          echo "Building ${{ github.event.pull_request.title }}"
+          npm ci && npm run build
+"#;
+
+const WF_CI_UNPINNED: &str = r#"name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: docker://ghcr.io/example/linter:latest
+      - run: pnpm install && pnpm test
+"#;
+
+fn wf_pinned() -> String {
+    format!(
+        "name: CI\non: [push, pull_request]\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{SHA} # v4.2.2\n      - run: make test\n"
+    )
+}
+
+pub fn snapshot() -> Snapshot {
+    let hub = "https://github.com/acme-demo";
+    let secure = json!({
+        "secret_scanning": {"status": "enabled"},
+        "secret_scanning_push_protection": {"status": "enabled"},
+        "dependabot_security_updates": {"status": "enabled"}
+    });
+    let strict_actions = json!({"enabled": true, "allowed_actions": "selected"});
+    let read_token = json!({"default_workflow_permissions": "read", "can_approve_pull_request_reviews": false});
+    let loose_actions = json!({"enabled": true, "allowed_actions": "all"});
+    let write_token = json!({"default_workflow_permissions": "write", "can_approve_pull_request_reviews": true});
+
+    let value = json!({
+        "schema": 1,
+        "tool_version": env!("CARGO_PKG_VERSION"),
+        "collected_at": "2026-11-01T12:00:00Z",
+        "api_url": "https://api.github.com",
+        "viewer": {"login": "robin-demo", "role": "admin", "scopes": "admin:org_hook, read:org, repo"},
+        "org": {
+            "login": "acme-demo",
+            "plan": "team",
+            "name": "Acme Demo (fictional)",
+            "html_url": hub,
+            "two_factor_requirement_enabled": false,
+            "default_repository_permission": "write",
+            "members_can_invite_outside_collaborators": true,
+            "members_can_create_public_repositories": true,
+            "members_can_change_repo_visibility": true,
+            "members_can_delete_repositories": true,
+            "members_can_fork_private_repositories": true,
+            "members_can_create_public_pages": true,
+            "dependabot_alerts_enabled_for_new_repositories": false,
+            "secret_scanning_enabled_for_new_repositories": false,
+            "secret_scanning_push_protection_enabled_for_new_repositories": false
+        },
+        "members": [
+            {"login": "robin-demo", "html_url": "https://github.com/robin-demo", "role": "admin"},
+            {"login": "sam-demo", "html_url": "https://github.com/sam-demo", "role": "admin"},
+            {"login": "lee-demo", "html_url": "https://github.com/lee-demo", "role": "admin"},
+            {"login": "kai-demo", "html_url": "https://github.com/kai-demo", "role": "admin"},
+            {"login": "noor-demo", "html_url": "https://github.com/noor-demo", "role": "member"}
+        ],
+        "org_roles": [
+            {"name": "All-repository admin", "base_role": "admin", "source": "Predefined",
+             "users": [
+                {"login": "noor-demo", "assignment": "direct"},
+                {"login": "lee-demo", "assignment": "indirect", "inherited_from": ["platform"]}
+             ],
+             "teams": [{"slug": "platform", "assignment": "direct"}]},
+            {"name": "CI/CD admin", "base_role": "", "source": "Predefined", "users": [], "teams": []},
+            {"name": "All-repository maintain", "base_role": "maintain", "source": "Predefined", "users": [], "teams": [{"slug": "docs", "assignment": "direct"}]},
+            {"name": "All-repository write", "base_role": "write", "source": "Predefined", "users": [], "teams": []}
+        ],
+        "two_factor_disabled": ["sam-demo"],
+        "two_factor_insecure": ["lee-demo"],
+        "outside_collaborators": [{"login": "contractor-demo", "html_url": "https://github.com/contractor-demo"}],
+        "outside_two_factor_disabled": ["contractor-demo"],
+        "secret_protection": {"repositories": 1, "committers": 4},
+        "code_security": {"repositories": 0, "committers": 0},
+        "invitations": [{"invitee": "former-intern@example.com", "role": "direct_member", "created_at": "2026-07-20T09:00:00Z", "inviter": "robin-demo"}],
+        "installations": [
+            {"app_slug": "ci-helper", "app_id": 1001, "repository_selection": "all", "created_at": "2024-02-11T10:00:00Z", "updated_at": "2026-01-05T10:00:00Z",
+             "permissions": {"administration": "write", "contents": "write", "workflows": "write", "metadata": "read"}},
+            {"app_slug": "autofix-bot", "app_id": 1002, "repository_selection": "all", "created_at": "2025-06-01T10:00:00Z", "updated_at": "2026-06-01T10:00:00Z",
+             "permissions": {"contents": "write", "pull_requests": "write", "metadata": "read"}},
+            {"app_slug": "compliance-reader", "app_id": 1003, "repository_selection": "selected", "created_at": "2025-01-15T10:00:00Z", "updated_at": "2026-03-01T10:00:00Z",
+             "permissions": {"members": "read", "metadata": "read", "administration": "read"}}
+        ],
+        "org_hooks": [
+            {"id": 1, "active": true, "events": ["push", "pull_request"], "target": "https://chatops.example.com", "insecure_ssl": true, "has_secret": true, "last_status": 200}
+        ],
+        "org_actions_permissions": {"enabled_repositories": "all", "allowed_actions": "all"},
+        "org_actions_workflow": {"default_workflow_permissions": "write", "can_approve_pull_request_reviews": true},
+        "org_runners": [{"name": "build-01", "os": "linux", "status": "online", "runner_group_id": 2, "ephemeral": false}],
+        "runner_groups": [
+            {"id": 1, "name": "Default", "visibility": "all", "default": true, "inherited": false, "allows_public_repositories": false, "restricted_to_workflows": false},
+            {"id": 2, "name": "build-farm", "visibility": "all", "default": false, "inherited": false, "allows_public_repositories": true, "restricted_to_workflows": false}
+        ],
+        "org_fork_pr_private": {"run_workflows_from_fork_pull_requests": true, "send_write_tokens_to_workflows": false, "send_secrets_and_variables": true, "require_approval_for_fork_pr_workflows": false}, "org_fork_pr_approval": {"approval_policy": "first_time_contributors_new_to_github"},
+        "code_security_defaults": [],
+        "dependabot_alerts": [
+            {"repo": "api", "severity": "critical", "title": "examplelib: remote code execution in template rendering", "created_at": "2026-03-02T10:00:00Z", "html_url": format!("{hub}/api/security/dependabot/1")},
+            {"repo": "api", "severity": "high", "title": "samplehttp: request smuggling", "created_at": "2026-09-12T10:00:00Z", "html_url": format!("{hub}/api/security/dependabot/2")},
+            {"repo": "api", "severity": "medium", "title": "tinyyaml: denial of service", "created_at": "2026-10-01T10:00:00Z", "html_url": format!("{hub}/api/security/dependabot/3")}
+        ],
+        "secret_alerts": [
+            {"repo": "web-app", "title": "Amazon AWS Access Key ID", "created_at": "2026-05-04T10:00:00Z", "html_url": format!("{hub}/web-app/security/secret-scanning/1")},
+            {"repo": "web-app", "title": "Stripe API Key", "created_at": "2026-10-20T10:00:00Z", "html_url": format!("{hub}/web-app/security/secret-scanning/2")}
+        ],
+        "code_alerts": [
+            {"repo": "web-app", "severity": "high", "title": "Database query built from user-controlled sources", "created_at": "2026-08-15T10:00:00Z", "html_url": format!("{hub}/web-app/security/code-scanning/1")}
+        ],
+        "gaps": [
+            {"area": "Organization Actions secrets", "repo": "", "status": 403, "message": "You must be an org admin or have the actions secrets fine-grained permission.", "needed_scopes": "admin:org"}
+        ],
+        "repos": [
+            {
+                "name": "web-app", "full_name": "acme-demo/web-app", "html_url": format!("{hub}/web-app"), "visibility": "public",
+                "default_branch": "main", "description": "Customer-facing web application", "language": "TypeScript",
+                "created_at": "2023-01-10T10:00:00Z", "pushed_at": "2026-10-30T10:00:00Z", "deep": true, "viewer_admin": true,
+                "security": {"secret_scanning": {"status": "enabled"}, "secret_scanning_push_protection": {"status": "disabled"}, "dependabot_security_updates": {"status": "disabled"}},
+                "protection_state": "protected",
+                "protection": {
+                    "required_pull_request_reviews": {"required_approving_review_count": 0, "dismiss_stale_reviews": false},
+                    "enforce_admins": {"enabled": false}, "allow_force_pushes": {"enabled": true}, "allow_deletions": {"enabled": true}
+                },
+                "rules": [],
+                "deploy_keys": [
+                    {"id": 11, "title": "old-ci-server", "read_only": false, "created_at": "2023-02-01T10:00:00Z", "last_used": null},
+                    {"id": 12, "title": "docs-mirror", "read_only": true, "created_at": "2026-04-01T10:00:00Z", "last_used": "2026-10-29T10:00:00Z"}
+                ],
+                "hooks": [
+                    {"id": 21, "active": true, "events": ["push"], "target": "http://jenkins.internal.example:8080", "insecure_ssl": false, "has_secret": false, "last_status": 502}
+                ],
+                "outside_collaborators": [{"login": "contractor-demo", "role": "admin"}],
+                "vulnerability_alerts": true, "private_vulnerability_reporting": false, "code_scanning_default_setup": "not-configured",
+                "actions_permissions": loose_actions, "actions_workflow": write_token,
+                "secrets": [
+                    {"name": "AWS_SECRET_ACCESS_KEY", "created_at": "2023-03-01T10:00:00Z", "updated_at": "2023-03-01T10:00:00Z"},
+                    {"name": "SENTRY_TOKEN", "created_at": "2026-06-01T10:00:00Z", "updated_at": "2026-06-01T10:00:00Z"}
+                ],
+                "runners": [{"name": "preview-runner", "os": "linux", "status": "online"}],
+                "environments": [{"name": "production", "required_reviewers": false, "wait_timer": false, "branch_policy": false, "admins_can_bypass": true}],
+                "workflows": [{"path": ".github/workflows/preview.yml", "text": WF_PR_TARGET}, {"path": ".github/workflows/ci.yml", "text": WF_CI_UNPINNED}],
+                "files": {"codeowners": false, "security_md": false, "dependabot_yml": false, "renovate": false}, "fork_pr_approval": {"approval_policy": "first_time_contributors_new_to_github"}
+            },
+            {
+                "name": "api", "full_name": "acme-demo/api", "html_url": format!("{hub}/api"), "visibility": "private",
+                "default_branch": "main", "description": "Core API", "language": "Go",
+                "created_at": "2023-01-12T10:00:00Z", "pushed_at": "2026-10-31T10:00:00Z", "deep": true, "viewer_admin": true,
+                "security": {"secret_scanning": {"status": "disabled"}, "secret_scanning_push_protection": {"status": "disabled"}, "dependabot_security_updates": {"status": "disabled"}},
+                "protection_state": "unprotected", "rules": [],
+                "deploy_keys": [], "hooks": [], "outside_collaborators": [],
+                "vulnerability_alerts": false, "code_scanning_default_setup": "unavailable",
+                "actions_permissions": loose_actions, "actions_workflow": write_token,
+                "secrets": [], "runners": [], "environments": [],
+                "workflows": [{"path": ".github/workflows/ci.yml", "text": WF_CI_UNPINNED}],
+                "files": {"codeowners": false, "security_md": false, "dependabot_yml": true, "renovate": false}, "fork_pr_private": {"run_workflows_from_fork_pull_requests": true, "send_write_tokens_to_workflows": true, "send_secrets_and_variables": true, "require_approval_for_fork_pr_workflows": false}
+            },
+            {
+                "name": "infra", "full_name": "acme-demo/infra", "html_url": format!("{hub}/infra"), "visibility": "private",
+                "default_branch": "main", "description": "Terraform for production", "language": "HCL",
+                "created_at": "2023-05-01T10:00:00Z", "pushed_at": "2026-09-15T10:00:00Z", "deep": true, "viewer_admin": true,
+                "security": secure,
+                "protection_state": "protected",
+                "protection": {"enforce_admins": {"enabled": true}, "allow_force_pushes": {"enabled": false}, "allow_deletions": {"enabled": false}},
+                "rules": [],
+                "deploy_keys": [], "hooks": [], "outside_collaborators": [],
+                "vulnerability_alerts": true, "code_scanning_default_setup": "unavailable",
+                "actions_permissions": strict_actions, "actions_workflow": read_token,
+                "selected_actions": {"github_owned_allowed": true, "verified_allowed": false, "patterns_allowed": ["example-vendor/*"]},
+                "secrets": [], "runners": [],
+                "environments": [{"name": "production", "required_reviewers": true, "wait_timer": false, "branch_policy": true, "admins_can_bypass": false}],
+                "workflows": [{"path": ".github/workflows/ci.yml", "text": wf_pinned()}],
+                "files": {"codeowners": true, "security_md": false, "dependabot_yml": true, "renovate": false}, "fork_pr_private": {"run_workflows_from_fork_pull_requests": false, "send_write_tokens_to_workflows": false, "send_secrets_and_variables": false, "require_approval_for_fork_pr_workflows": false}
+            },
+            {
+                "name": "billing", "full_name": "acme-demo/billing", "html_url": format!("{hub}/billing"), "visibility": "private",
+                "default_branch": "main", "description": "Billing service", "language": "Python",
+                "created_at": "2024-02-01T10:00:00Z", "pushed_at": "2026-10-28T10:00:00Z", "deep": true, "viewer_admin": true,
+                "security": secure,
+                "protection_state": "unprotected",
+                "rules": [
+                    {"type": "pull_request", "ruleset_id": 4101, "parameters": {"required_approving_review_count": 1, "dismiss_stale_reviews_on_push": false}},
+                    {"type": "required_status_checks", "ruleset_id": 4101, "parameters": {"required_status_checks": [{"context": "ci"}]}},
+                    {"type": "non_fast_forward", "ruleset_id": 4101}, {"type": "deletion", "ruleset_id": 4101}
+                ],
+                "ruleset_bypass": [{"id": 4101, "name": "protect-main", "source_type": "Repository", "actors": [{"actor_type": "RepositoryRole", "actor_id": 5, "bypass_mode": "always"}, {"actor_type": "Integration", "actor_id": 1001, "bypass_mode": "pull_request"}]}],
+                "deploy_keys": [], "hooks": [], "outside_collaborators": [],
+                "vulnerability_alerts": true, "code_scanning_default_setup": "unavailable",
+                "actions_permissions": strict_actions, "actions_workflow": read_token,
+                // An allow-list in name only: `*` lets every action through but the one excluded.
+                "selected_actions": {"github_owned_allowed": true, "verified_allowed": false, "patterns_allowed": ["*", "!untrusted-demo/*"]},
+                "secrets": [{"name": "PAYMENTS_SANDBOX_KEY", "created_at": "2026-09-01T10:00:00Z", "updated_at": "2026-09-01T10:00:00Z"}],
+                "runners": [], "environments": [],
+                "workflows": [{"path": ".github/workflows/ci.yml", "text": wf_pinned()}],
+                "files": {"codeowners": true, "security_md": false, "dependabot_yml": true, "renovate": false}, "fork_pr_private": {"run_workflows_from_fork_pull_requests": true, "send_write_tokens_to_workflows": false, "send_secrets_and_variables": false, "require_approval_for_fork_pr_workflows": true}
+            },
+            {
+                "name": "legacy-importer", "full_name": "acme-demo/legacy-importer", "html_url": format!("{hub}/legacy-importer"), "visibility": "private",
+                "default_branch": "master", "description": "One-off data import from the old system", "language": "Ruby",
+                "created_at": "2023-02-01T10:00:00Z", "pushed_at": "2024-01-20T10:00:00Z", "deep": true, "viewer_admin": true,
+                "security": {"secret_scanning": {"status": "disabled"}, "secret_scanning_push_protection": {"status": "disabled"}, "dependabot_security_updates": {"status": "disabled"}},
+                "protection_state": "unprotected", "rules": [],
+                "deploy_keys": [], "hooks": [], "outside_collaborators": [],
+                "vulnerability_alerts": false, "code_scanning_default_setup": "unavailable",
+                "actions_permissions": loose_actions, "actions_workflow": write_token,
+                "secrets": [], "runners": [], "environments": [], "workflows": [],
+                "files": {"codeowners": false, "security_md": false, "dependabot_yml": false, "renovate": false}, "fork_pr_private": {"run_workflows_from_fork_pull_requests": false, "send_write_tokens_to_workflows": false, "send_secrets_and_variables": false, "require_approval_for_fork_pr_workflows": false}
+            },
+            {
+                "name": "old-marketing-site", "full_name": "acme-demo/old-marketing-site", "html_url": format!("{hub}/old-marketing-site"), "visibility": "private",
+                "archived": true, "default_branch": "main", "description": "Replaced in 2024", "language": "HTML",
+                "created_at": "2022-06-01T10:00:00Z", "pushed_at": "2024-03-01T10:00:00Z", "deep": false
+            }
+        ]
+    });
+    serde_json::from_value(value).expect("the demo snapshot matches the model")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checks::{self, Status};
+    use crate::report;
+
+    /// Checks the demo does not fail: one owner and four owners cannot both be true,
+    /// and organization secrets are left unreadable to show a "could not be assessed" check.
+    const NOT_IN_DEMO: &[&str] = &["IAM-004", "ACT-010"];
+
+    #[test]
+    fn demo_fails_every_check_it_can() {
+        let audit = checks::run(&snapshot());
+        let not_failing: Vec<_> =
+            audit.findings.iter().filter(|f| f.status != Status::Fail && !NOT_IN_DEMO.contains(&f.id)).map(|f| (f.id, f.status)).collect();
+        assert!(not_failing.is_empty(), "the demo should trip these checks: {not_failing:?}");
+        assert!(audit.score.unwrap() < 60, "score {:?}", audit.score);
+    }
+
+    #[test]
+    fn failing_checks_name_what_is_affected() {
+        let audit = checks::run(&snapshot());
+        for f in audit.failed() {
+            assert!(!f.items.is_empty() || !f.note.is_empty(), "{} fails without saying why", f.id);
+        }
+        let bp1 = audit.findings.iter().find(|f| f.id == "BP-001").unwrap();
+        let names: Vec<_> = bp1.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["api", "legacy-importer"], "rulesets protect billing; classic protection covers web-app and infra");
+    }
+
+    #[test]
+    fn a_fixed_organization_passes() {
+        let mut snap = snapshot();
+        snap.org["two_factor_requirement_enabled"] = json!(true);
+        snap.org["default_repository_permission"] = json!("read");
+        snap.two_factor_disabled = Some(vec![]);
+        snap.outside_two_factor_disabled = Some(vec![]);
+        snap.secret_alerts = Some(vec![]);
+        let audit = checks::run(&snap);
+        for id in ["IAM-001", "IAM-002", "IAM-006", "SEC-001"] {
+            assert_eq!(audit.findings.iter().find(|f| f.id == id).unwrap().status, Status::Pass, "{id}");
+        }
+        assert!(audit.score > checks::run(&snapshot()).score);
+    }
+
+    #[test]
+    fn no_alerts_from_a_scanner_that_is_off_is_not_a_pass() {
+        let mut snap = snapshot();
+        snap.secret_alerts = Some(vec![]);
+        for r in &mut snap.repos {
+            r.security = Some(json!({"secret_scanning": {"status": "disabled"}}));
+        }
+        let audit = checks::run(&snap);
+        let sec1 = audit.findings.iter().find(|f| f.id == "SEC-001").unwrap();
+        assert_eq!(sec1.status, Status::NotApplicable);
+        assert!(sec1.note.contains("SEC-004"));
+    }
+
+    #[test]
+    fn pdf_variant_expands_findings_and_drops_controls() {
+        let snap = snapshot();
+        let audit = checks::run(&snap);
+        let pdf = report::render(&snap, &audit, &report::Meta { for_pdf: true, ..Default::default() });
+        assert!(pdf.contains(r#"data-status="fail" data-repos="web-app" open>"#));
+        assert!(!pdf.contains("Save as PDF"));
+        let screen = report::render(&snap, &audit, &report::Meta { pdf: Some("report.pdf".into()), ..Default::default() });
+        assert!(screen.contains(r#"href="report.pdf" download="shipshape-acme-demo-2026-11-01.pdf""#));
+        assert!(!screen.contains(r#"id="print""#));
+    }
+
+    #[test]
+    fn unreadable_data_is_unknown_not_a_pass() {
+        let mut snap = snapshot();
+        snap.two_factor_disabled = None;
+        snap.org_secrets = None;
+        snap.org_fork_pr_private = None;
+        snap.org_fork_pr_approval = None;
+        snap.runner_groups = None;
+        for r in &mut snap.repos {
+            r.security = None;
+            r.workflows = None;
+            r.fork_pr_private = None;
+            r.fork_pr_approval = None;
+        }
+        let audit = checks::run(&snap);
+        for id in ["IAM-002", "ACT-010", "SEC-004", "ACT-004", "ACT-014", "ACT-015", "ACT-016"] {
+            assert_eq!(audit.findings.iter().find(|f| f.id == id).unwrap().status, Status::Unknown, "{id}");
+        }
+    }
+
+    #[test]
+    fn report_is_self_contained_and_escapes_hostile_names() {
+        let mut snap = snapshot();
+        snap.repos[1].name = r#"api"><script>alert(1)</script>"#.into();
+        snap.repos[1].html_url = "javascript:alert(1)".into();
+        snap.org["name"] = json!("<img src=x onerror=alert(1)>");
+        let audit = checks::run(&snap);
+        let html =
+            report::render(&snap, &audit, &report::Meta { api_calls: Some(42), pdf: Some("report.pdf".into()), ..Default::default() });
+        assert_eq!(html.matches("<script>").count(), 1, "only the report's own script");
+        assert!(!html.contains("<img src=x"));
+        assert!(!html.contains("href=\"javascript:"));
+        assert!(html.contains("Content-Security-Policy"));
+        // Nothing is fetched: no external stylesheets, scripts, images or fonts.
+        for needle in ["<link", "src=\"http", "@import", "url(http"] {
+            assert!(!html.contains(needle), "report references the network: {needle}");
+        }
+        for f in &audit.findings {
+            assert!(html.contains(&format!("id=\"f-{}\"", f.id)), "{} missing from the report", f.id);
+        }
+    }
+
+    fn screen_report(snap: &Snapshot) -> (checks::Audit, String) {
+        let audit = checks::run(snap);
+        let html = report::render(snap, &audit, &report::Meta::default());
+        (audit, html)
+    }
+
+    #[test]
+    fn every_affected_row_names_its_repository() {
+        let (audit, html) = screen_report(&snapshot());
+        let all: usize = audit.findings.iter().map(|f| f.items.len()).sum();
+        assert!(all > 0);
+        assert_eq!(html.matches("<tr data-repo=").count(), all, "each Affected row carries data-repo");
+        // The repository filter can narrow findings that mix repositories with organization-level rows.
+        assert!(html.contains("<tr data-repo=\"web-app\">"));
+        let with_items = audit.findings.iter().filter(|f| !f.items.is_empty()).count();
+        assert_eq!(html.matches(r#"<p class="muted others hidden"></p>"#).count(), with_items, "one count line per Affected table");
+    }
+
+    #[test]
+    fn search_text_leaves_out_headings_and_references() {
+        let (_, html) = screen_report(&snapshot());
+        let start = html.find("id=\"f-ACT-001\"").expect("ACT-001 rendered");
+        let tag = &html[start..start + html[start..].find('>').unwrap()];
+        let value = tag.split("data-text=\"").nth(1).expect("data-text on the finding").split('"').next().unwrap();
+        assert!(value.starts_with("act-001 "), "{value}");
+        for boilerplate in ["how to fix it", "why it matters", "docs.github.com", "reference"] {
+            assert!(!value.contains(boilerplate), "data-text contains {boilerplate:?}: {value}");
+        }
+        assert!(!value.contains('`'));
+        assert_eq!(value, value.to_lowercase());
+    }
+
+    #[test]
+    fn hostile_repository_names_stay_escaped_in_row_markers() {
+        let mut snap = snapshot();
+        snap.repos[1].name = r#"api"><script>alert(1)</script>"#.into();
+        let (_, html) = screen_report(&snap);
+        assert_eq!(html.matches("<script>").count(), 1, "only the report's own script");
+        assert!(html.contains(r#"data-repo="api&quot;&gt;&lt;script&gt;"#));
+        // The finding's search text (not just the Affected name cell) carries the escaped name.
+        let in_search_text = html
+            .split(" data-text=\"")
+            .skip(1)
+            .map(|rest| rest.split('"').next().unwrap())
+            .any(|value| value.contains("api&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(in_search_text, "a data-text value holds the escaped hostile name");
+    }
+
+    /// The demo as an older Shipshape wrote it: without the fork pull request
+    /// settings, Renovate, ruleset bypass lists, ruleset ids, lists of allowed actions, runner groups and
+    /// the runners' groups, read by an owner whose token has `admin:org`, with no gaps recorded.
+    fn older_snapshot() -> Snapshot {
+        let mut snap = snapshot();
+        snap.org_roles = None;
+        snap.org_fork_pr_private = None;
+        snap.org_fork_pr_approval = None;
+        snap.runner_groups = None;
+        for r in snap.org_runners.iter_mut().flatten() {
+            r.runner_group_id = None;
+            r.ephemeral = None;
+        }
+        for r in &mut snap.repos {
+            r.ruleset_bypass = None;
+            r.selected_actions = None;
+            r.fork_pr_private = None;
+            r.fork_pr_approval = None;
+            if let Some(f) = r.files.as_mut() {
+                f.renovate = None;
+            }
+            for rule in r.rules.iter_mut().flatten() {
+                rule.as_object_mut().unwrap().remove("ruleset_id");
+            }
+        }
+        snap.viewer.scopes = Some("admin:org, admin:org_hook, read:org, repo".into());
+        snap.viewer.role = Some("admin".into());
+        snap.gaps.clear();
+        snap
+    }
+
+    #[test]
+    fn older_snapshot_unknowns_are_listed_under_coverage_without_blaming_the_token() {
+        let mut snap = older_snapshot();
+        checks::add_derived_gaps(&mut snap);
+        let rows: Vec<(&str, &str)> = snap.gaps.iter().map(|g| (g.area.as_str(), g.repo.as_str())).collect();
+        for want in [
+            ("Renovate configuration", "web-app"),
+            ("Renovate configuration", "legacy-importer"),
+            ("Fork pull request approval policy", "web-app"),
+            ("Fork pull request settings", "api"),
+            ("Fork pull request settings", "billing"),
+            ("Ruleset bypass lists", "billing"),
+            ("Allowed actions list", "infra"),
+            ("Allowed actions list", "billing"),
+            ("Organization fork pull request settings (private repositories)", ""),
+            ("Organization fork pull request approval policy", ""),
+            ("Organization runner groups", ""),
+            ("Organization roles", ""),
+        ] {
+            assert!(rows.contains(&want), "{want:?} missing from Coverage: {rows:?}");
+        }
+        assert!(snap.gaps.iter().all(|g| g.message.contains("older version of Shipshape")), "{:?}", snap.gaps);
+        assert!(checks::derived_gaps(&snap).is_empty(), "a second pass adds nothing");
+
+        let audit = checks::run(&snap);
+        let get = |id: &str| audit.findings.iter().find(|f| f.id == id).unwrap();
+        let act7 = get("ACT-007");
+        assert_eq!((act7.assessed, act7.unknown), (3, 2), "{}", act7.note);
+        assert!(!act7.note.contains("could not be read with this token"), "{}", act7.note);
+        assert!(act7.note.contains("2 repositories have no list of allowed actions in this snapshot"), "{}", act7.note);
+        for id in ["ACT-014", "ACT-015", "ACT-016", "IAM-010"] {
+            let f = get(id);
+            assert_eq!(f.status, Status::Unknown, "{id}");
+            assert!(!f.note.contains("admin:org"), "{id} blames a scope the token has: {}", f.note);
+            assert!(!f.note.contains("could not be read with this token"), "{id}: {}", f.note);
+            assert_eq!(f.note.matches("older version of Shipshape").count(), 1, "{id} gives the cause once: {}", f.note);
+            assert!(!f.note.contains("own setting was used"), "{id}: {}", f.note);
+        }
+        let sec11 = get("SEC-011");
+        assert_eq!(sec11.unknown, 2);
+        assert!(!sec11.note.contains("could not be read with this token"), "SEC-011 blames the token: {}", sec11.note);
+        assert!(sec11.note.contains("no Renovate configuration in this snapshot"), "{}", sec11.note);
+        let bp5 = get("BP-005");
+        assert_eq!(bp5.unknown, 1);
+        assert!(!bp5.note.contains("only to people who can edit it"), "{}", bp5.note);
+        assert!(bp5.note.contains("not in this snapshot"), "{}", bp5.note);
+
+        let html = report::render(&snap, &audit, &report::Meta::default());
+        assert!(!html.contains("GitHub refused no request outright"));
+        assert!(html.contains("scan again with this version of Shipshape"));
+
+        // A gap the collector recorded keeps its own row and its scope advice.
+        let mut refused = older_snapshot();
+        refused.viewer.scopes = Some("read:org, repo".into());
+        refused.gaps.push(crate::model::Gap {
+            area: "Organization fork pull request settings (private repositories)".into(),
+            repo: String::new(),
+            status: 403,
+            message: "Must have admin rights".into(),
+            needed_scopes: "admin:org".into(),
+            ..Default::default()
+        });
+        assert!(!checks::derived_gaps(&refused).iter().any(|g| g.area.starts_with("Organization fork pull request settings")));
+        let f = checks::run(&refused).findings.into_iter().find(|f| f.id == "ACT-014").unwrap();
+        assert!(f.note.contains("could not be read (it needs the `admin:org` scope)"), "{}", f.note);
+    }
+
+    #[test]
+    fn act015_scope_text_does_not_count_the_organization_default_as_a_repository() {
+        let mut snap = snapshot();
+        snap.org_fork_pr_approval = Some(json!({"approval_policy": "first_time_contributors"}));
+        let f = checks::run(&snap).findings.into_iter().find(|f| f.id == "ACT-015").unwrap();
+        assert_eq!(report::scope_text(&f), "1 repository");
+
+        snap.org_fork_pr_approval = None;
+        snap.gaps.push(crate::model::Gap {
+            area: "Organization fork pull request approval policy".into(),
+            repo: String::new(),
+            status: 403,
+            message: "Must have admin rights".into(),
+            needed_scopes: "admin:org".into(),
+            ..Default::default()
+        });
+        let f = checks::run(&snap).findings.into_iter().find(|f| f.id == "ACT-015").unwrap();
+        assert_eq!(report::scope_text(&f), "1 repository · 1 not assessed");
+        assert!(f.note.contains("The organization's default could not be read"), "{}", f.note);
+    }
+
+    #[test]
+    fn ruleset_names_cannot_break_code_spans_or_carry_control_characters() {
+        let mut snap = snapshot();
+        let billing = snap.repos.iter_mut().find(|r| r.name == "billing").unwrap();
+        billing.ruleset_bypass.as_mut().unwrap()[0].name = "x`y\n\u{1b}[31mRED\u{1b}]8;;http://evil\u{7}link\u{202e}".into();
+        let f = checks::run(&snap).findings.into_iter().find(|f| f.id == "BP-005").unwrap();
+        let detail = &f.items.iter().find(|i| i.name == "billing").unwrap().detail;
+        assert_eq!(detail.matches('`').count(), 4, "{detail:?}");
+        assert!(detail.chars().all(|c| crate::terminal_safe(&c)), "{detail:?}");
+        assert!(detail.contains("ruleset `x y  [31mRED ]8;;http://evil link`: repository admins can always bypass it"), "{detail:?}");
+    }
+}

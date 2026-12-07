@@ -1,0 +1,10 @@
+target/
+shipshape-reports/
+snapshot*.json
+*.snapshot.json
+.DS_Store
+
+# Local notes and agent settings
+.claude/
+CLAUDE.local.md
+whereweleftoff.txt

@@ -1,0 +1,366 @@
+# Shipshape
+
+[![CI](https://github.com/Magellan-Security/shipshape/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Magellan-Security/shipshape/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange)](Cargo.toml)
+[![Read-only: never writes to GitHub](https://img.shields.io/badge/GitHub%20access-read--only-2f4be0)](#how-it-is-built)
+
+A read-only security audit of a GitHub organization. One command, one binary, one
+self-contained HTML report that opens in your browser.
+
+## Quick start
+
+You need [Rust](https://rustup.rs) 1.85 or newer, a C compiler, and the
+[GitHub CLI](https://cli.github.com) to sign in (or [a token](#authentication)).
+
+```
+cargo install --locked --git https://github.com/Magellan-Security/shipshape
+shipshape demo           # a fictional organization, no sign-in needed
+gh auth login            # skip if `gh auth status` shows you signed in
+shipshape scan your-org  # your organization's login, as in github.com/your-org
+```
+
+If `cargo` or `shipshape` is not found, open a new terminal or run
+`export PATH="$HOME/.cargo/bin:$PATH"`.
+
+The report opens in your browser and is saved in `shipshape-reports/` in the current folder. It
+lists your organization's weak points, so do not commit it. The default `gh auth login` is enough
+to start, and the report is most complete for an organization owner. Whatever could not be read is
+listed under Coverage with how to include it.
+
+![The Shipshape report for a fictional organization](docs/report.png)
+
+Shipshape reads your organization's settings, people, repositories, workflows, apps, keys and
+webhooks through the GitHub API, runs 61 checks, and tells you what to fix first and how. It
+never writes to GitHub.
+
+It is built by [Magellan Security](https://www.magellansec.com) for the teams we work with:
+startups whose GitHub organization grew faster than anyone had time to configure it.
+
+## What it checks
+
+| Area | Examples |
+|---|---|
+| Identity & access | Two-factor requirement and stragglers, base permission, owner count, non-owners with organization-wide admin through organization roles, outside collaborators with admin, stale invitations |
+| Organization settings | Who can create public repositories, change visibility, delete or fork; security defaults for new repositories |
+| Branch protection | Unprotected default branches, missing reviews, force pushes, admin bypass (classic rules and ruleset bypass lists), code owner review not required (classic protection and rulesets together) |
+| Code security | Open secret, Dependabot and code scanning alerts; scanners that are switched off; push protection; security policy; no automated dependency updates (Dependabot or Renovate) |
+| Actions & CI/CD | Permissive organization-wide Actions defaults, `pull_request_target` checkouts, script injection, unpinned third-party actions, writable default tokens, self-hosted runners on public repositories, runner groups that let public repositories use organization runners, secrets or write tokens sent to fork pull requests, workflows from first-time contributors running without approval, old secrets, unprotected production environments |
+| Apps, keys & webhooks | Apps with administrative write access, write deploy keys, unused keys, webhooks without TLS verification or a secret |
+| Repository hygiene | Dormant repositories, public repositories to confirm |
+
+The full list is in [docs/checks.md](docs/checks.md), or run `shipshape checks`.
+
+## Install
+
+Shipshape is a single Rust binary. Installing it needs [Rust](https://rustup.rs) 1.85 or newer
+and a C compiler:
+
+```
+cargo install --locked --git https://github.com/Magellan-Security/shipshape
+```
+
+That builds the latest commit on `main`; add `--rev` with a full commit SHA to build that commit
+instead. Run it again to update. Or build from a clone:
+
+```
+git clone https://github.com/Magellan-Security/shipshape
+cd shipshape
+cargo install --locked --path .
+```
+
+## Use
+
+```
+shipshape scan your-org                 # audit, write the report, open it
+shipshape scan your-org --no-open       # just write the files
+shipshape scan your-org --no-pdf        # skip report.pdf
+shipshape scan your-org --repo api      # one repository (repeatable)
+shipshape scan your-org --fail-on high  # exit 2 if a high or critical check fails (for CI)
+shipshape scan your-org --fail-on-unknown  # exit 3 if anything could not be assessed or confirmed
+shipshape scan your-org --baseline last/findings.json --fail-on-new high  # exit 2 only for what is new or worse
+shipshape scan your-org --accept shipshape-accept.json --fail-on high  # risks you accepted do not trip the gate
+shipshape scan your-org --summary-md "$GITHUB_STEP_SUMMARY"  # job summary in GitHub Actions
+shipshape demo                          # see the report for a fictional organization
+```
+
+Each run writes a directory under `shipshape-reports/`, named after the organization and the
+time the data was collected (`--out DIR` picks another):
+
+- `report.html`: the report. One file, nothing loaded from the network.
+- `report.pdf`: the same report laid out for A4 pages, with every failing check expanded and
+  page numbers. The report's **Save as PDF** button downloads it. Shipshape makes it with a
+  Chrome, Chromium, Edge or Brave already on the machine (offline, in a throwaway profile; set
+  `SHIPSHAPE_BROWSER` to the browser program, or on macOS its `.app`, to choose one). If that
+  path is not a file, Shipshape says so and looks in the usual places. Without a browser, the
+  button opens the print dialog instead, which prints the whole report the same way: filters
+  set on screen are cleared for the printout and put back afterwards.
+- `findings.json`: the same results for scripts and trend tracking. Its `format` field (now
+  `1`) changes when the layout does. `gaps` lists what could not be read (the Coverage
+  section), and `hidden_repositories` is set when the token could not see every private
+  repository (`count` is null when GitHub did not say how many) or, with `"verified": false`,
+  when Shipshape could not confirm that it saw them all. With `--baseline` it also has
+  a `baseline` section listing what is new, worse, fixed and could not be confirmed, and with
+  `--accept` an `acceptance` section listing what the accept file covers, what expired and any
+  warnings.
+- `findings.csv`: one row per failing item for spreadsheets and trackers; cells that a
+  spreadsheet would run as a formula are prefixed with `'`. With `--accept`, the `accepted`
+  column is `yes` or `expired`, and the reason and date come from the matching entry, expired
+  or not.
+- `snapshot.json` (with `--save-snapshot`): the raw data the checks ran on. Re-run the checks
+  on it later with `shipshape report snapshot.json`, without calling GitHub. That writes to a
+  new `<org>-<collected>-report-<now>` directory (with `-2`, `-3`, ... added if a run in the
+  same second took that name), so the scan's own files and earlier reports stay as they were.
+  Data that a snapshot from an older Shipshape lacks is listed under Coverage, and the checks
+  that need it are marked not assessed.
+
+The report describes your organization's weak points. A new directory is created owner-only
+(`0700`) and the files are written `0600`; an existing `--out` directory keeps its own mode.
+Treat the files like any other security assessment.
+
+Exit codes: `0` success, `1` an error (no token, unknown organization, unreadable file, a
+`--baseline` for another organization), `2` a check at or above `--fail-on` failed or something
+at or above `--fail-on-new` is new or worse, `3` `--fail-on-unknown` and something was not
+assessed: a check, part of a check, or private repositories the token could not see or may not have seen (with both,
+`2` wins; the line printed with it says which), `64` a usage error such as a mistyped flag, a `--baseline` file
+that cannot be read or is not a Shipshape findings.json, or an `--accept` file that is not valid. When the `CI`
+environment variable is `true`, the report is not opened in a browser.
+
+With `--repo`, the other repositories are listed but not inspected, and the report says the
+score covers only the named ones.
+
+### Comparing with an earlier run
+
+`--baseline` takes the `findings.json` of an earlier run on the same organization, and the report,
+the terminal summary and the new `findings.json` say what changed. An affected repository, person
+or setting is **new** when it fails now and did not fail in the baseline (a check that could not be
+assessed then counts as not seen), and **worse** when its severity rose or it has more open alerts.
+It is **fixed** when it no longer fails, and **could not be confirmed** when this run could not tell:
+the check or repository was not assessed this time, the repository is missing and this run cannot
+tell that it saw every repository (GitHub did not give the organization's private repository count,
+or the token listed fewer), or the check is gone. A check added in a newer
+Shipshape counts as new until you take a new baseline. `--fail-on-new` gates on new and worse only.
+
+Each webhook is its own item, named with GitHub's hook id (`organization webhook 7`,
+`web-app webhook 21`). A `findings.json` written before webhooks were named this way lists them by
+place only, so the first comparison after upgrading shows each failing webhook once as new and once
+as fixed, which can trip `--fail-on-new`; take a new baseline once you have checked them.
+
+### Accepting a known risk
+
+Some findings are decisions: a repository that is public by design, a contractor setup you have
+reviewed. `--accept` takes a JSON file naming them, each with a reason and, ideally, an end date:
+
+```json
+{
+  "accepted": [
+    {"check": "HYG-002", "repo": "web-app", "reason": "Public by design: this is the product's open-source front end.", "expires": "2027-06-30", "by": "robin-demo"},
+    {"check": "ORG-004", "reason": "Contractors work from forks; reviewed in November.", "expires": "2027-01-31"},
+    {"check": "IAM-009", "item": "former-intern@example.com", "reason": "Invitation kept until the intern's start date is confirmed."}
+  ]
+}
+```
+
+```
+shipshape scan your-org --accept shipshape-accept.json --fail-on high
+```
+
+`check` and `reason` are required; `repo`, `item` (the name in the Affected list), `expires`
+(`YYYY-MM-DD`) and `by` are optional. An entry covers every failing item of its check that matches
+its `repo` and `item` (case-insensitive), and an organization-wide setting only when it names
+neither. A blank or `null` `repo` or `item` is an error rather than a wider entry, and so is a
+`null` `expires`: leave the field out to cover every failing item of the check, or to accept
+with no end date. Each field can appear only once. Accepted risks stay in the report and the
+score, marked accepted with their reason; they are left out of `--fail-on` and `--fail-on-new`,
+except that an accepted item that got worse since the baseline (more open alerts, a higher
+severity) still trips `--fail-on-new`: the entry covered what was reviewed, not what came after.
+An entry past its `expires` date counts again, and nothing that could not be assessed can be
+accepted. Entries that match nothing are listed as warnings in the terminal summary and in
+`findings.json`. Webhook entries written for the older names (`"item": "organization webhook"`,
+or the repository name as `item`) match nothing after upgrading; use the new name, for example
+`"item": "web-app webhook 21"`.
+
+### In GitHub Actions
+
+`--summary-md FILE` appends a short Markdown summary to `FILE`: the score, what changed since
+`--baseline`, how many risks are accepted, failing checks by severity and the first 15 failing
+checks with how many items each affects. It is only written when you ask for it. Job summaries
+can be read by anyone who can see the workflow run. Shipshape leaves out the names of
+repositories and people, but the score and failing checks are there, so use it in private
+repositories.
+
+The steps below build Shipshape on the runner (GitHub's Ubuntu runners come with Rust). Replace
+`FULL_COMMIT_SHA` with the 40-character SHA of the Shipshape commit you want to run: a pinned
+commit does not change under you, and the token is only given to the step that scans. The
+steps also assume that `baseline/findings.json` is the `findings.json` of an earlier run, for example
+downloaded from that run's `shipshape-report` artifact.
+
+```yaml
+steps:
+  - name: Install Shipshape
+    run: >
+      cargo install --locked
+      --git https://github.com/Magellan-Security/shipshape --rev FULL_COMMIT_SHA
+  - name: Shipshape
+    env:
+      SHIPSHAPE_TOKEN: ${{ secrets.SHIPSHAPE_TOKEN }}
+    run: >
+      shipshape scan your-org --out shipshape-reports/latest
+      --baseline baseline/findings.json --fail-on-new high
+      --summary-md "$GITHUB_STEP_SUMMARY"
+  - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+    if: always()
+    with:
+      name: shipshape-report
+      path: shipshape-reports/
+      retention-days: 14
+```
+
+### Authentication
+
+Shipshape looks for a token in `SHIPSHAPE_TOKEN`, `GH_TOKEN`, then `GITHUB_TOKEN`, and
+otherwise asks the GitHub CLI (`gh auth token`). Tokens are never accepted on the command line.
+
+| Token | What you get |
+|---|---|
+| Classic token with `repo` and `read:org`, run by an organization owner | Almost everything |
+| Add `admin:org` | Organization-level Actions policy, secrets, runners, runner groups and fork pull request defaults, the bypass lists of organization rulesets, and who holds each organization role |
+| Add `admin:org_hook` | Organization webhooks |
+
+The `admin:` scopes are optional. They would also let a token change settings, which Shipshape
+never does; for a token that cannot, use a fine-grained one.
+
+A fine-grained token (with the organization as resource owner) or a GitHub App works too. Give it
+access to all repositories and these read-only permissions, named as on GitHub's settings page:
+
+| Permission | What it reads |
+|---|---|
+| Members (organization): read | Owners, members and their two-factor status, outside collaborators, invitations, who holds each organization role |
+| Administration (organization): read | Installed GitHub Apps, organization Actions policy and its list of allowed actions, workflow token and fork pull request defaults, code security configuration defaults |
+| Custom organization roles (organization): read | The list of organization roles |
+| Webhooks (organization): read | Organization webhooks |
+| Secrets (organization): read | Organization Actions secret names |
+| Self-hosted runners (organization): read | Organization self-hosted runners and runner groups |
+| Metadata (repository): read | Repository settings, rulesets, collaborators, private vulnerability reporting |
+| Contents (repository): read | Workflow files, CODEOWNERS, SECURITY.md, Dependabot and Renovate configuration |
+| Administration (repository): read | Branch protection, deploy keys, Dependabot alert and code scanning setup, Actions policy and its list of allowed actions, workflow token and fork pull request settings, self-hosted runners |
+| Secrets (repository): read | Repository Actions secret names |
+| Webhooks (repository): read | Repository webhooks |
+| Actions (repository): read | Deployment environments |
+| Dependabot alerts (repository): read | Open Dependabot alerts |
+| Secret scanning alerts (repository): read | Open secret scanning alerts |
+| Code scanning alerts (repository): read | Open code scanning alerts |
+
+GitHub's documentation lists no fine-grained permission for the paid-feature billing figures,
+so those may show as not read. A workflow's own `GITHUB_TOKEN` only reaches its repository and
+cannot be given organization permissions: in GitHub Actions, put a dedicated token in
+`SHIPSHAPE_TOKEN`. Pass a GitHub App's token there too (for example one from
+`actions/create-github-app-token`): in a workflow, Shipshape takes an App token found in
+`GH_TOKEN` or `GITHUB_TOKEN` to be the workflow's own and hedges its advice.
+
+When something was refused, the terminal summary and `--summary-md` name the scopes to add
+(`gh auth refresh -s ...`) or the permissions to give, and the report's Coverage section does
+the same for each area.
+
+It is best run by an organization owner. A member sees less, and Shipshape will say so: anything it
+could not read is listed under **Coverage** in the report and the affected checks are marked
+"could not be assessed". Private repositories the token cannot see are not listed at all, so
+they cannot be marked on a check: when Shipshape can tell they are missing (a classic token
+without `repo`, or fewer private repositories than the organization has), the report, the terminal
+summary and `--summary-md` say so, and `--fail-on-unknown` exits `3`. The same happens when it cannot
+tell: GitHub does not give every token the organization's private repository count, and without
+it Shipshape cannot confirm that it saw every repository, even in an organization that has no private
+ones. Two kinds of run do not need the count: one limited with `--repo`, and one by an organization
+owner with a classic token that has `repo` and `read:org`. Shipshape never reports a pass for something it
+could not see.
+
+For GitHub Enterprise Server, pass `--api-url https://HOST/api/v3`. For any host other than
+github.com, `GH_TOKEN` and `GITHUB_TOKEN` are ignored so a github.com token is not sent to it;
+use `SHIPSHAPE_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN` or
+`gh auth login --hostname HOST`.
+
+### Plans and paid features
+
+Some fixes depend on what the organization pays for. Shipshape reads the organization's plan
+and, from the billing API, whether GitHub Secret Protection and GitHub Code Security are in
+use. A failing check whose fix needs more than the organization has is tagged, for example
+"Needs GitHub Enterprise Cloud" or "Needs GitHub Code Security (paid, not active here)", with
+what can be done on the current plan. The plan and product use are also listed under Coverage.
+
+## The report
+
+- **Overview**: a score, failing checks by severity, what to fix first, and each area at a glance.
+- **Findings**: every check with why it matters, exactly what is affected, how to fix it and a
+  reference. Filter by severity, area or repository, or search.
+- **Repositories, People, Apps, keys & webhooks**: the inventory behind the findings.
+- **Coverage**: who the scan ran as, what was refused and how to include it next time, and what
+  Shipshape does not look at.
+
+It follows your light or dark preference, saves as a paginated PDF, and reads the same with
+JavaScript disabled (the script only adds filtering and sorting).
+
+### The score
+
+Each check carries a weight by severity (critical 10, high 6, medium 3, low 1, info 0). A
+passing check earns its weight; a failing one earns the share of what it looked at that passed.
+Open-alert checks (SEC-001 to SEC-003) earn nothing while any alert is open.
+The score is earned over possible, as a percentage. A score of 100 means no weighted check
+(critical to low) is failing; any one that fails caps the score at 99. Checks that could not be
+assessed are left out, and if less than half of the checks (by weight) could be assessed there is
+no score at all. Use it to track one organization over time. It is not a certification.
+
+## How it is built
+
+- **Read-only by construction.** The client sends `GET` requests and GraphQL queries. It
+  refuses mutations and has no code path that writes.
+- **Your data stays with you.** Shipshape talks to the GitHub API and nothing else. There is
+  no telemetry.
+- **It does not collect what it does not need.** Secret values are never requested (GitHub
+  does not expose them, and alert details are fetched with `hide_secret`). Webhook URLs are
+  reduced to scheme and host before they are stored, because paths and query strings carry
+  tokens.
+- **The report treats GitHub data as hostile.** Repository names, descriptions and alert
+  titles are escaped; links are only made for `https://` URLs; the page ships a
+  Content-Security-Policy that allows only its own inline style and script, by hash.
+- **Few dependencies.** `ureq`, `serde`, `serde_json`, `clap`, `sha2`, `base64`, `anyhow`.
+
+## What it does not do
+
+- OAuth app policy, SAML single sign-on and enterprise-level settings. Shipshape does not
+  read them.
+- Personal access tokens and SSH keys that members hold.
+- The audit log, so no dormant-member or anomaly detection.
+- Scanning your code. Shipshape reports whether GitHub's scanners are on and what they found.
+- Full workflow analysis. Workflow files are read line by line, not parsed as YAML. It catches
+  the common dangerous patterns; pair it with a dedicated workflow linter such as
+  [zizmor](https://github.com/zizmorcore/zizmor) for depth.
+- Ruleset bypass lists are read where GitHub shows them (to repository admins for repository
+  rulesets and to organization owners for organization rulesets). Elsewhere the
+  administrator-bypass check is marked not assessed for that repository, unless another rule on
+  the branch already shows a bypass. Bypass by enterprise owners is not considered.
+- Organizations with thousands of repositories will hit the API rate limit (about 16 requests
+  per repository, plus one for each ruleset that protects a default branch). Use `--repo` to
+  scope a run.
+
+## Development
+
+```
+cargo test                      # unit tests, including the demo organization
+cargo clippy --all-targets -- -D warnings
+cargo run -- demo               # render the report without touching GitHub
+cargo run -- checks --markdown > docs/checks.md
+```
+
+Checks live in `src/checks/`. A check is a pure function of a snapshot (`src/model.rs`); it
+never calls the network, so every check can be tested against a fixture. The fictional
+organization in `src/demo.rs` fails nearly every check and is the main test fixture: a new
+check should fail there. [CONTRIBUTING.md](CONTRIBUTING.md) has the rules a change has to keep.
+
+## Security
+
+To report a vulnerability in Shipshape, see [SECURITY.md](SECURITY.md). Please do not open a
+public issue, and never attach a report from a real organization.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).

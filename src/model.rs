@@ -1,0 +1,425 @@
+//! The snapshot: everything Shipshape learned about an organization.
+//!
+//! Collection and checking are separate steps. The collector writes a
+//! snapshot, the checks read one, so checks can be re-run offline and tested
+//! against fixtures. `None` always means "could not be read" (see `gaps`),
+//! never "empty".
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub const SCHEMA: u32 = 1;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Snapshot {
+    pub schema: u32,
+    pub tool_version: String,
+    pub collected_at: String,
+    pub api_url: String,
+    /// Repository names the run was limited to with `--repo`. Empty for a full scan.
+    pub scoped_to: Vec<String>,
+    pub viewer: Viewer,
+    /// The organization object as GitHub returns it.
+    pub org: Value,
+    pub members: Option<Vec<Member>>,
+    /// Organization roles that give access to every repository or CI/CD administration, with
+    /// who holds them. None when the role list could not be read (organization owners only),
+    /// and in snapshots written before this was read.
+    pub org_roles: Option<Vec<OrgRole>>,
+    /// Logins of members without two-factor authentication.
+    pub two_factor_disabled: Option<Vec<String>>,
+    /// Logins of members whose only second factor is SMS.
+    pub two_factor_insecure: Option<Vec<String>>,
+    pub outside_collaborators: Option<Vec<Member>>,
+    /// Logins of outside collaborators without two-factor authentication.
+    pub outside_two_factor_disabled: Option<Vec<String>>,
+    pub invitations: Option<Vec<Invitation>>,
+    /// True when pending invitations were read but the failed and expired ones were not.
+    pub failed_invitations_unread: bool,
+    pub installations: Option<Vec<Installation>>,
+    pub org_hooks: Option<Vec<Hook>>,
+    pub org_actions_permissions: Option<Value>,
+    pub org_actions_workflow: Option<Value>,
+    /// The organization's list of allowed actions, read when its policy is `selected` (needs admin:org).
+    /// None when the policy is something else, or when the list could not be read (see `gaps`).
+    pub org_selected_actions: Option<SelectedActions>,
+    /// Organization settings for workflows from fork pull requests on private repositories (needs admin:org).
+    pub org_fork_pr_private: Option<Value>,
+    /// Organization default approval policy for fork pull requests from outside contributors (needs admin:org).
+    pub org_fork_pr_approval: Option<Value>,
+    pub org_secrets: Option<Vec<Secret>>,
+    pub org_runners: Option<Vec<Runner>>,
+    /// Organization runner groups, including ones inherited from an enterprise (needs admin:org).
+    /// None when not read, or in snapshots written before they were read.
+    pub runner_groups: Option<Vec<RunnerGroup>>,
+    /// Code security configurations applied to new repositories by default.
+    pub code_security_defaults: Option<Vec<Value>>,
+    /// Use of the paid GitHub Secret Protection product, from the billing API.
+    pub secret_protection: Option<ProductUse>,
+    /// Use of the paid GitHub Code Security product.
+    pub code_security: Option<ProductUse>,
+    pub dependabot_alerts: Option<Vec<Alert>>,
+    pub secret_alerts: Option<Vec<Alert>>,
+    pub code_alerts: Option<Vec<Alert>>,
+    pub repos: Vec<Repo>,
+    pub gaps: Vec<Gap>,
+}
+
+/// How much of a paid security product the organization is using. GitHub bills
+/// these per active committer to the private repositories that have them on.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProductUse {
+    /// Repositories the product is switched on for and billed.
+    pub repositories: u64,
+    pub committers: u64,
+}
+
+/// The allow-list behind an Actions policy of `selected`. Only what the checks read is kept.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SelectedActions {
+    pub github_owned_allowed: Option<bool>,
+    /// Every action from a GitHub Marketplace verified creator is allowed.
+    pub verified_allowed: Option<bool>,
+    /// Patterns such as `octo-org/*` or `octo-org/action@v2`; `!` excludes. None when GitHub's
+    /// answer held no list of strings: not read, which is not the same as an empty list.
+    pub patterns_allowed: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Viewer {
+    pub login: String,
+    /// `admin` (an owner) or `member`; None when not a member.
+    pub role: Option<String>,
+    /// OAuth scopes of the token. None for fine-grained tokens and Apps.
+    pub scopes: Option<String>,
+    /// The kind of token, from its prefix (see `github::token_kind`): `classic`,
+    /// `fine-grained`, `oauth`, `app-user`, `installation` or `actions` (an installation
+    /// token from `GITHUB_TOKEN` or `GH_TOKEN` in a workflow run: probably, not surely, the
+    /// workflow's own). Never the token itself. None when the prefix is not a known one,
+    /// and in older snapshots.
+    pub token_kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Member {
+    pub login: String,
+    pub html_url: String,
+    /// `admin` or `member`. Empty for outside collaborators.
+    pub role: String,
+}
+
+/// An organization role and who holds it. Only the role's name and kind, logins and team slugs are kept.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OrgRole {
+    pub name: String,
+    /// The repository role it grants on every repository: `read`, `triage`, `write`, `maintain`
+    /// or `admin`. Empty when it grants none.
+    pub base_role: String,
+    /// `Predefined`, `Organization` (a custom role) or `Enterprise`.
+    pub source: String,
+    /// None when the list could not be read.
+    pub users: Option<Vec<RoleUser>>,
+    pub teams: Option<Vec<RoleTeam>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoleUser {
+    pub login: String,
+    /// `direct`, `indirect` (through a team) or `mixed` (both).
+    pub assignment: String,
+    /// Slugs of the teams the role comes through.
+    pub inherited_from: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoleTeam {
+    pub slug: String,
+    /// `direct`, `indirect` (through a parent team) or `mixed` (both).
+    pub assignment: String,
+    /// Slug of the parent team, which an indirect assignment comes through.
+    pub parent: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Invitation {
+    pub invitee: String,
+    pub role: String,
+    pub created_at: String,
+    pub inviter: String,
+    /// True when the invitation expired or failed and was never accepted.
+    pub failed: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Installation {
+    pub app_slug: String,
+    pub app_id: u64,
+    /// `all` or `selected`
+    pub repository_selection: String,
+    /// Permission name to `read`, `write` or `admin`.
+    pub permissions: std::collections::BTreeMap<String, String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub suspended: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hook {
+    pub id: u64,
+    pub active: bool,
+    pub events: Vec<String>,
+    /// Scheme and host only. Paths and query strings can hold credentials, so they are dropped.
+    pub target: String,
+    pub insecure_ssl: bool,
+    pub has_secret: bool,
+    pub last_status: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Secret {
+    pub name: String,
+    pub created_at: String,
+    pub updated_at: String,
+    /// Organization secrets only: `all`, `private` or `selected`.
+    pub visibility: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Runner {
+    pub name: String,
+    pub os: String,
+    pub status: String,
+    /// The runner group it belongs to. None when GitHub left it out, or in older snapshots.
+    pub runner_group_id: Option<u64>,
+    /// True for a runner that takes one job and is then removed. None when not said.
+    pub ephemeral: Option<bool>,
+}
+
+/// An organization runner group: who may send jobs to the runners in it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunnerGroup {
+    pub id: u64,
+    pub name: String,
+    /// `all`, `selected` or `private` (private repositories only).
+    pub visibility: String,
+    pub default: bool,
+    /// Shared with the organization by its enterprise. Enterprise runners are not in `org_runners`.
+    pub inherited: bool,
+    pub allows_public_repositories: Option<bool>,
+    pub inherited_allows_public_repositories: Option<bool>,
+    pub restricted_to_workflows: bool,
+    /// For a `selected` group that public repositories may use and that holds organization
+    /// runners: the public, unarchived repositories among those selected. None when not read.
+    pub public_repositories: Option<Vec<String>>,
+}
+
+impl RunnerGroup {
+    /// Whether public repositories may use the group; None when GitHub did not say.
+    pub fn allows_public(&self) -> Option<bool> {
+        let inherited = self.inherited.then_some(self.inherited_allows_public_repositories).flatten();
+        match (self.allows_public_repositories, inherited) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), _) => Some(false),
+            (None, _) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeployKey {
+    pub id: u64,
+    pub title: String,
+    pub read_only: bool,
+    pub created_at: String,
+    pub last_used: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Collaborator {
+    pub login: String,
+    /// `read`, `triage`, `write`, `maintain`, `admin` or a custom role.
+    pub role: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Environment {
+    pub name: String,
+    pub required_reviewers: bool,
+    pub wait_timer: bool,
+    /// True when deployments are limited to protected or named branches.
+    pub branch_policy: bool,
+    pub admins_can_bypass: bool,
+}
+
+/// One open alert. Secret values are never requested or stored.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Alert {
+    pub repo: String,
+    /// `critical`, `high`, `medium`, `low`; empty for secret alerts.
+    pub severity: String,
+    pub title: String,
+    pub created_at: String,
+    pub html_url: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkflowFile {
+    pub path: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Files {
+    pub codeowners: bool,
+    pub security_md: bool,
+    pub dependabot_yml: bool,
+    /// A Renovate configuration file. None in snapshots written before this was read.
+    /// `Files::default()` also leaves it None, so SEC-011 reads as Unknown (not Fail)
+    /// for a repository without Dependabot: set `Some(false)` in a test that means "no Renovate".
+    pub renovate: Option<bool>,
+    /// `.github/workflows/actions.lock`, which makes the commits it lists run whatever
+    /// `uses:` says. None in snapshots written before this was looked for.
+    pub actions_lock: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protection {
+    Protected,
+    Unprotected,
+    #[default]
+    Unknown,
+}
+
+/// A ruleset behind a default branch's rules, and who may bypass it. Only types, ids and modes are
+/// kept: no team, user or app names.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RulesetBypass {
+    pub id: u64,
+    pub name: String,
+    /// `Repository` or `Organization`.
+    pub source_type: String,
+    /// None when GitHub left the bypass list out (it shows it only to people who can edit the ruleset).
+    pub actors: Option<Vec<BypassActor>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BypassActor {
+    /// `OrganizationAdmin`, `RepositoryRole`, `Team`, `Integration`, `DeployKey`, `User`, ...
+    pub actor_type: String,
+    pub actor_id: Option<u64>,
+    /// `always`, `pull_request` or `exempt`.
+    pub bypass_mode: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Repo {
+    pub name: String,
+    pub full_name: String,
+    pub html_url: String,
+    /// `public`, `private` or `internal`
+    pub visibility: String,
+    pub archived: bool,
+    pub disabled: bool,
+    pub fork: bool,
+    pub empty: bool,
+    pub default_branch: String,
+    pub description: String,
+    pub language: String,
+    pub created_at: String,
+    pub pushed_at: String,
+    /// False when the per-repository collection was skipped (archived, filtered out).
+    pub deep: bool,
+    pub viewer_admin: bool,
+    /// `security_and_analysis` from the repository object; only admins receive it.
+    pub security: Option<Value>,
+    /// Classic branch protection on the default branch.
+    pub protection_state: Protection,
+    pub protection: Option<Value>,
+    /// Ruleset rules that apply to the default branch (repository and organization rulesets).
+    pub rules: Option<Vec<Value>>,
+    /// The rulesets behind `rules`, with their bypass lists. None when not read.
+    pub ruleset_bypass: Option<Vec<RulesetBypass>>,
+    pub deploy_keys: Option<Vec<DeployKey>>,
+    pub hooks: Option<Vec<Hook>>,
+    pub outside_collaborators: Option<Vec<Collaborator>>,
+    /// Dependabot alerts enabled.
+    pub vulnerability_alerts: Option<bool>,
+    pub private_vulnerability_reporting: Option<bool>,
+    /// `configured` or `not-configured`
+    pub code_scanning_default_setup: Option<String>,
+    pub actions_permissions: Option<Value>,
+    pub actions_workflow: Option<Value>,
+    /// The repository's list of allowed actions, read when its policy is `selected`.
+    pub selected_actions: Option<SelectedActions>,
+    /// Private and internal repositories: what workflows from fork pull requests may run and receive.
+    pub fork_pr_private: Option<Value>,
+    /// Public repositories: which outside contributors need approval before their workflows run.
+    pub fork_pr_approval: Option<Value>,
+    pub secrets: Option<Vec<Secret>>,
+    pub runners: Option<Vec<Runner>>,
+    pub environments: Option<Vec<Environment>>,
+    pub workflows: Option<Vec<WorkflowFile>>,
+    pub files: Option<Files>,
+}
+
+impl Repo {
+    pub fn is_public(&self) -> bool {
+        self.visibility == "public"
+    }
+
+    /// In scope for configuration checks: fully collected. Archived
+    /// repositories are only collected when asked for.
+    pub fn active(&self) -> bool {
+        self.deep && !self.disabled
+    }
+}
+
+/// Something Shipshape tried to read and could not.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Gap {
+    /// What was being read, e.g. "Organization webhooks".
+    pub area: String,
+    /// Repository name, or empty for organization-level data.
+    pub repo: String,
+    pub status: u16,
+    pub message: String,
+    pub needed_scopes: String,
+    /// Fine-grained permissions that would have allowed the read, from GitHub's
+    /// `X-Accepted-GitHub-Permissions` header: sets separated by `; `, each one enough on its
+    /// own, as `name=access` pairs separated by `,`. Empty when GitHub did not say, and in
+    /// snapshots from versions that did not record it.
+    pub needed_permissions: String,
+}
+
+pub fn s(v: &Value, key: &str) -> String {
+    v.get(key).and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+pub fn b(v: &Value, key: &str) -> Option<bool> {
+    v.get(key).and_then(Value::as_bool)
+}

@@ -1,0 +1,1244 @@
+//! Reads an organization through the GitHub API into a `Snapshot`.
+//!
+//! Every call here is a read. Anything that cannot be read becomes a `Gap`,
+//! which the report lists under "Coverage" instead of guessing.
+
+use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use anyhow::{bail, Result};
+use serde_json::{json, Value};
+
+use crate::checks::{AREA_ORG_RUNNERS, AREA_RUNNER_GROUPS, AREA_RUNNER_GROUP_REPOS};
+use crate::dates;
+use crate::github::{GitHub, Resp};
+use crate::model::*;
+
+pub struct Options {
+    /// Only collect these repositories (empty means all).
+    pub only: Vec<String>,
+    pub include_archived: bool,
+    pub workers: usize,
+    pub quiet: bool,
+}
+
+const ALERT_LIMIT: usize = 5000;
+
+const FILES_QUERY: &str = r#"query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    isEmpty
+    workflows: object(expression: "HEAD:.github/workflows") {
+      ... on Tree { entries { name type object { ... on Blob { text isTruncated } } } }
+    }
+    co1: object(expression: "HEAD:.github/CODEOWNERS") { id }
+    co2: object(expression: "HEAD:CODEOWNERS") { id }
+    co3: object(expression: "HEAD:docs/CODEOWNERS") { id }
+    sec1: object(expression: "HEAD:SECURITY.md") { id }
+    sec2: object(expression: "HEAD:.github/SECURITY.md") { id }
+    sec3: object(expression: "HEAD:docs/SECURITY.md") { id }
+    dep1: object(expression: "HEAD:.github/dependabot.yml") { id }
+    dep2: object(expression: "HEAD:.github/dependabot.yaml") { id }
+    ren1: object(expression: "HEAD:renovate.json") { id }
+    ren2: object(expression: "HEAD:renovate.jsonc") { id }
+    ren3: object(expression: "HEAD:renovate.json5") { id }
+    ren4: object(expression: "HEAD:.github/renovate.json") { id }
+    ren5: object(expression: "HEAD:.github/renovate.jsonc") { id }
+    ren6: object(expression: "HEAD:.github/renovate.json5") { id }
+    ren7: object(expression: "HEAD:.renovaterc") { id }
+    ren8: object(expression: "HEAD:.renovaterc.json") { id }
+    ren9: object(expression: "HEAD:.renovaterc.jsonc") { id }
+    ren10: object(expression: "HEAD:.renovaterc.json5") { id }
+  }
+}"#;
+
+struct Collector<'a> {
+    gh: &'a GitHub,
+    org: &'a str,
+    gaps: Mutex<Vec<Gap>>,
+}
+
+impl Collector<'_> {
+    fn gap(&self, repo: &str, area: &str, resp: &Resp) {
+        self.gaps.lock().unwrap().push(Gap {
+            area: area.to_string(),
+            repo: repo.to_string(),
+            status: resp.status,
+            message: resp.message.clone(),
+            needed_scopes: resp.needed_scopes.clone(),
+            needed_permissions: resp.needed_permissions.clone(),
+        });
+    }
+
+    fn list(&self, repo: &str, area: &str, path: &str, key: Option<&str>) -> Option<Vec<Value>> {
+        let resp = self.gh.paginate(path, key, ALERT_LIMIT);
+        if resp.ok() && resp.truncated {
+            // A cut-off list would read as a complete one. Treat it as unread.
+            let mut cut = resp.clone();
+            cut.status = 0;
+            cut.message = format!("more than {ALERT_LIMIT} entries; the list was not read in full");
+            self.gap(repo, area, &cut);
+            None
+        } else if resp.ok() {
+            resp.data.as_array().cloned()
+        } else {
+            self.gap(repo, area, &resp);
+            None
+        }
+    }
+
+    fn object(&self, repo: &str, area: &str, path: &str) -> Option<Value> {
+        let resp = self.gh.get(path);
+        if resp.ok() {
+            Some(resp.data)
+        } else {
+            self.gap(repo, area, &resp);
+            None
+        }
+    }
+
+    fn org_path(&self, rest: &str) -> String {
+        format!("orgs/{}/{rest}", self.org)
+    }
+
+    /// The list of allowed actions behind an Actions policy of `selected`. GitHub serves
+    /// the list only for that policy, so nothing is asked for otherwise: one call for
+    /// the organization and one per repository set to `selected`.
+    fn selected_actions(&self, repo: &str, area: &str, path: &str, policy: Option<&Value>) -> Option<SelectedActions> {
+        if policy.and_then(|p| p.get("allowed_actions")).and_then(Value::as_str) != Some("selected") {
+            return None;
+        }
+        self.object(repo, area, path).map(|v| selected_actions(&v))
+    }
+}
+
+/// Organization-level areas that older versions read but no check uses. Organization
+/// rulesets on a default branch still arrive through each repository's branch rules.
+/// `report` drops organization-level gaps with these names from every snapshot it loads,
+/// so a new organization-level area must not reuse one of them, or its gaps would vanish.
+pub const RETIRED_AREAS: &[&str] = &["Organization rulesets", "Teams"];
+
+/// Remove the gaps for retired areas from a snapshot written by an older version.
+pub fn drop_retired_gaps(snap: &mut Snapshot) {
+    snap.gaps.retain(|g| !(g.repo.is_empty() && RETIRED_AREAS.contains(&g.area.as_str())));
+}
+
+/// The organization roles that give access to every repository or CI/CD administration, and
+/// who holds each one. GitHub shows these to organization owners (a classic token needs
+/// `admin:org`); an organization without the feature gets a 422, recorded like any refusal.
+fn org_roles(c: &Collector) -> Option<Vec<OrgRole>> {
+    use crate::checks::{role_kind, RoleKind, AREA_ORG_ROLES, AREA_ORG_ROLE_ASSIGNMENTS};
+    let v = c.object("", AREA_ORG_ROLES, &c.org_path("organization-roles"))?;
+    let listed = v["roles"].as_array().filter(|r| v["total_count"].as_u64().is_none_or(|n| n as usize <= r.len()));
+    let Some(listed) = listed else {
+        // A list that is missing or shorter than its own count would read as complete.
+        c.gaps.lock().unwrap().push(Gap {
+            area: AREA_ORG_ROLES.into(),
+            repo: String::new(),
+            status: 200,
+            message: "GitHub's answer did not hold the full list of organization roles.".into(),
+            needed_scopes: String::new(),
+            ..Default::default()
+        });
+        return None;
+    };
+    let mut out = Vec::new();
+    for r in listed {
+        let mut role = org_role(r);
+        if role_kind(&role) == RoleKind::Other {
+            continue;
+        }
+        let Some(id) = r["id"].as_u64() else {
+            c.gaps.lock().unwrap().push(Gap {
+                area: AREA_ORG_ROLE_ASSIGNMENTS.into(),
+                repo: String::new(),
+                status: 200,
+                message: "GitHub returned an organization role without its id, so who holds it could not be read.".into(),
+                needed_scopes: String::new(),
+                ..Default::default()
+            });
+            out.push(role);
+            continue;
+        };
+        let path = |what: &str| c.org_path(&format!("organization-roles/{id}/{what}"));
+        role.users = c.list("", AREA_ORG_ROLE_ASSIGNMENTS, &path("users"), None).map(|v| v.iter().map(role_user).collect());
+        role.teams = c.list("", AREA_ORG_ROLE_ASSIGNMENTS, &path("teams"), None).map(|v| v.iter().map(role_team).collect());
+        out.push(role);
+    }
+    Some(out)
+}
+
+/// A role's name, base role and source, without its holders.
+fn org_role(v: &Value) -> OrgRole {
+    OrgRole { name: s(v, "name"), base_role: s(v, "base_role"), source: s(v, "source"), users: None, teams: None }
+}
+
+fn role_user(v: &Value) -> RoleUser {
+    RoleUser {
+        login: s(v, "login"),
+        assignment: s(v, "assignment"),
+        inherited_from: v["inherited_from"]
+            .as_array()
+            .map(|a| a.iter().map(|t| s(t, "slug")).filter(|t| !t.is_empty()).collect())
+            .unwrap_or_default(),
+    }
+}
+
+fn role_team(v: &Value) -> RoleTeam {
+    RoleTeam { slug: s(v, "slug"), assignment: s(v, "assignment"), parent: s(&v["parent"], "slug") }
+}
+
+/// Organization settings, people, integrations and policy. Each read that fails becomes a gap.
+fn org_settings(c: &Collector, snap: &mut Snapshot) {
+    // People
+    let admins = c.list("", "Organization owners", &c.org_path("members?role=admin"), None);
+    let regular = c.list("", "Organization members", &c.org_path("members?role=member"), None);
+    if let (Some(a), Some(m)) = (&admins, &regular) {
+        let to_member = |v: &Value, role: &str| Member { login: s(v, "login"), html_url: s(v, "html_url"), role: role.into() };
+        let mut all: Vec<Member> = a.iter().map(|v| to_member(v, "admin")).collect();
+        all.extend(m.iter().map(|v| to_member(v, "member")));
+        snap.members = Some(all);
+    }
+    snap.org_roles = org_roles(c);
+    let logins = |v: Vec<Value>| v.iter().map(|m| s(m, "login")).collect::<Vec<_>>();
+    snap.two_factor_disabled =
+        c.list("", "Members without two-factor authentication", &c.org_path("members?filter=2fa_disabled"), None).map(logins);
+    snap.two_factor_insecure =
+        c.list("", "Members with an insecure two-factor method", &c.org_path("members?filter=2fa_insecure"), None).map(logins);
+    snap.outside_collaborators = c
+        .list("", "Outside collaborators", &c.org_path("outside_collaborators"), None)
+        .map(|v| v.iter().map(|m| Member { login: s(m, "login"), html_url: s(m, "html_url"), role: String::new() }).collect());
+    snap.outside_two_factor_disabled = c
+        .list("", "Outside collaborators without two-factor authentication", &c.org_path("outside_collaborators?filter=2fa_disabled"), None)
+        .map(logins);
+    // On github.com an invitation expires after 7 days and moves to the failed list.
+    let invitation = |i: &Value, failed: bool| Invitation {
+        invitee: if s(i, "login").is_empty() { s(i, "email") } else { s(i, "login") },
+        role: s(i, "role"),
+        created_at: s(i, "created_at"),
+        inviter: i.get("inviter").map(|u| s(u, "login")).unwrap_or_default(),
+        failed,
+    };
+    let pending = c.list("", "Pending invitations", &c.org_path("invitations"), None);
+    let failed = c.list("", "Failed invitations", &c.org_path("failed_invitations"), None);
+    // Keep what was read: pending invitations are still worth reporting when
+    // the failed list is refused. The checks are told that half is missing.
+    if let Some(p) = pending {
+        snap.failed_invitations_unread = failed.is_none();
+        snap.invitations =
+            Some(p.iter().map(|i| invitation(i, false)).chain(failed.iter().flatten().map(|i| invitation(i, true))).collect());
+    }
+
+    // Integrations
+    snap.installations = c
+        .list("", "Installed GitHub Apps", &c.org_path("installations"), Some("installations"))
+        .map(|v| v.iter().map(installation).collect());
+    snap.org_hooks = c.list("", "Organization webhooks", &c.org_path("hooks"), None).map(|v| v.iter().map(hook).collect());
+
+    // Actions
+    snap.org_actions_permissions = c.object("", "Organization Actions policy", &c.org_path("actions/permissions"));
+    snap.org_actions_workflow = c.object("", "Organization workflow token defaults", &c.org_path("actions/permissions/workflow"));
+    snap.org_selected_actions = c.selected_actions(
+        "",
+        crate::checks::AREA_ORG_SELECTED_ACTIONS,
+        &c.org_path("actions/permissions/selected-actions"),
+        snap.org_actions_permissions.as_ref(),
+    );
+    snap.org_secrets =
+        c.list("", "Organization Actions secrets", &c.org_path("actions/secrets"), Some("secrets")).map(|v| v.iter().map(secret).collect());
+    snap.org_runners =
+        c.list("", AREA_ORG_RUNNERS, &c.org_path("actions/runners"), Some("runners")).map(|v| v.iter().map(runner).collect());
+    snap.runner_groups = c
+        .list("", AREA_RUNNER_GROUPS, &c.org_path("actions/runner-groups"), Some("runner_groups"))
+        .map(|v| v.iter().map(runner_group).collect());
+    if let (Some(groups), Some(runners)) = (snap.runner_groups.as_mut(), snap.org_runners.as_deref()) {
+        for g in groups.iter_mut().filter(|g| needs_repository_list(g, runners)) {
+            let path = c.org_path(&format!("actions/runner-groups/{}/repositories", g.id));
+            let resp = c.gh.paginate(&path, Some("repositories"), ALERT_LIMIT);
+            if resp.ok() && !resp.truncated {
+                g.public_repositories = resp.data.as_array().map(|list| public_unarchived(list));
+                continue;
+            }
+            // The group is named in the message, so each unread list keeps its own Coverage row.
+            let mut named = resp.clone();
+            named.message = if resp.ok() {
+                // A cut-off list would read as a complete one. Treat it as unread.
+                named.status = 0;
+                format!("runner group \"{}\": more than {ALERT_LIMIT} repositories; the list was not read in full", g.name)
+            } else {
+                format!("runner group \"{}\": {}", g.name, resp.message)
+            };
+            c.gap("", AREA_RUNNER_GROUP_REPOS, &named);
+        }
+    }
+    snap.org_fork_pr_private = c.object(
+        "",
+        "Organization fork pull request settings (private repositories)",
+        &c.org_path("actions/permissions/fork-pr-workflows-private-repos"),
+    );
+    snap.org_fork_pr_approval =
+        c.object("", "Organization fork pull request approval policy", &c.org_path("actions/permissions/fork-pr-contributor-approval"));
+
+    // Policy
+    snap.code_security_defaults =
+        c.list("", "Code security configuration defaults", &c.org_path("code-security/configurations/defaults"), None);
+
+    // What the organization pays for decides which fixes are open to it.
+    let product_use = |product: &str, area: &str| {
+        let v =
+            c.object("", area, &c.org_path(&format!("settings/billing/advanced-security?advanced_security_product={product}&per_page=1")))?;
+        // Without the count the answer says nothing; do not read it as zero.
+        Some(ProductUse {
+            repositories: v["total_count"].as_u64()?,
+            committers: v["total_advanced_security_committers"].as_u64().unwrap_or(0),
+        })
+    };
+    snap.secret_protection = product_use("secret_protection", "Use of GitHub Secret Protection (billing)");
+    snap.code_security = product_use("code_security", "Use of GitHub Code Security (billing)");
+}
+
+pub fn collect(gh: &GitHub, org: &str, opts: &Options) -> Result<Snapshot> {
+    let c = Collector { gh, org, gaps: Mutex::new(Vec::new()) };
+    let say = |msg: &str| {
+        if !opts.quiet {
+            eprintln!("  {msg}");
+        }
+    };
+
+    if org.is_empty() || !org.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-') {
+        bail!("`{org}` is not a valid organization login");
+    }
+    let org_resp = gh.get(&format!("orgs/{org}"));
+    if !org_resp.ok() {
+        match org_resp.status {
+            401 => bail!("GitHub rejected the token (401). Check {}.", crate::github::token_sources(gh.api_url())),
+            404 => bail!("organization `{org}` was not found, or the token cannot see it"),
+            0 => bail!("could not reach {}: {}", gh.api_url(), org_resp.message),
+            code => bail!("could not read organization `{org}`: HTTP {code} {}", org_resp.message),
+        }
+    }
+    if org_resp.data.get("type").and_then(Value::as_str) == Some("User") {
+        bail!("`{org}` is a user account. Shipshape audits organizations.");
+    }
+    // The first answer carries the token's scopes. Say now, not only at the end, that
+    // private repositories will be missing; also with --quiet, since it changes what the
+    // scan covers.
+    if let Some(warning) = crate::advice::repo_scope_warning(gh.scopes().as_deref(), gh.token_kind(), gh.api_url()) {
+        eprintln!("{}", warning.replace('`', ""));
+    }
+
+    let mut snap = Snapshot {
+        schema: SCHEMA,
+        tool_version: env!("CARGO_PKG_VERSION").to_string(),
+        collected_at: dates::iso(dates::now_secs()),
+        scoped_to: opts.only.clone(),
+        api_url: gh.api_url().to_string(),
+        org: trim_org(&org_resp.data),
+        ..Default::default()
+    };
+
+    say("organization settings, people and integrations");
+    let user = gh.get("user");
+    if user.ok() {
+        snap.viewer.login = s(&user.data, "login");
+        let membership = gh.get(&c.org_path(&format!("memberships/{}", snap.viewer.login)));
+        // A pending invitation carries a role too, but grants nothing yet.
+        if membership.ok() && s(&membership.data, "state") == "active" {
+            snap.viewer.role = Some(s(&membership.data, "role"));
+        }
+    }
+
+    org_settings(&c, &mut snap);
+
+    say("open security alerts");
+    snap.dependabot_alerts = c.list("", "Dependabot alerts", &c.org_path("dependabot/alerts?state=open"), None).map(|v| {
+        v.iter()
+            .map(|a| {
+                let adv = &a["security_advisory"];
+                let pkg = a["dependency"]["package"]["name"].as_str().unwrap_or("");
+                Alert {
+                    repo: s(&a["repository"], "name"),
+                    severity: s(adv, "severity"),
+                    title: format!("{pkg}: {}", s(adv, "summary")),
+                    created_at: s(a, "created_at"),
+                    html_url: s(a, "html_url"),
+                }
+            })
+            .collect()
+    });
+    // hide_secret keeps the secret values out of the response entirely. The
+    // list leaves out generic patterns (private keys, connection strings,
+    // passwords) unless they are asked for by name, so ask a second time.
+    const GENERIC: &str = "http_basic_authentication_header,http_bearer_authentication_header,mongodb_connection_string,mysql_connection_url,openssh_private_key,pgp_private_key,postgres_connection_string,rsa_private_key,ec_private_key,generic_private_key,password";
+    let secret_alert = |a: &Value| Alert {
+        repo: s(&a["repository"], "name"),
+        severity: String::new(),
+        title: s(a, "secret_type_display_name"),
+        created_at: s(a, "created_at"),
+        html_url: s(a, "html_url"),
+    };
+    let provider = c.list("", "Secret scanning alerts", &c.org_path("secret-scanning/alerts?state=open&hide_secret=true"), None);
+    snap.secret_alerts = provider.and_then(|first| {
+        let generic = c.list(
+            "",
+            "Secret scanning alerts (generic patterns)",
+            &c.org_path(&format!("secret-scanning/alerts?state=open&hide_secret=true&secret_type={GENERIC}")),
+            None,
+        )?;
+        let mut all: Vec<Alert> = first.iter().map(secret_alert).collect();
+        for alert in generic.iter().map(secret_alert) {
+            if !all.iter().any(|known| known.html_url == alert.html_url) {
+                all.push(alert);
+            }
+        }
+        Some(all)
+    });
+    snap.code_alerts = c.list("", "Code scanning alerts", &c.org_path("code-scanning/alerts?state=open"), None).map(|v| {
+        v.iter()
+            .map(|a| {
+                let rule = &a["rule"];
+                // Tools that set no security severity still mark real problems as errors.
+                let sev = match (rule["security_severity_level"].as_str(), rule["severity"].as_str()) {
+                    (Some(level), _) => level,
+                    (None, Some("error")) => "high",
+                    _ => "",
+                };
+                Alert {
+                    repo: s(&a["repository"], "name"),
+                    severity: sev.to_string(),
+                    title: if s(rule, "description").is_empty() { s(rule, "id") } else { s(rule, "description") },
+                    created_at: s(a, "created_at"),
+                    html_url: s(a, "html_url"),
+                }
+            })
+            .collect()
+    });
+
+    // Repositories
+    let listed = gh.paginate(&c.org_path("repos?type=all"), None, 100_000);
+    if !listed.ok() {
+        bail!("could not list repositories: HTTP {} {}", listed.status, listed.message);
+    }
+    if listed.truncated {
+        bail!("`{org}` has more than 100,000 repositories; use --repo to scope the scan");
+    }
+    let items: Vec<Value> = listed.data.as_array().cloned().unwrap_or_default();
+    let wanted = |name: &str| opts.only.is_empty() || opts.only.iter().any(|o| o.eq_ignore_ascii_case(name));
+    // With --repo, organization-wide alert lists are narrowed to the same repositories.
+    for list in [&mut snap.dependabot_alerts, &mut snap.secret_alerts, &mut snap.code_alerts].into_iter().flatten() {
+        list.retain(|a| wanted(&a.repo));
+    }
+    for name in &opts.only {
+        if !items.iter().any(|i| s(i, "name").eq_ignore_ascii_case(name)) {
+            bail!("repository `{name}` was not found in `{org}`");
+        }
+    }
+    let deep: Vec<bool> = items
+        .iter()
+        .map(|i| {
+            // An archived repository is inspected when asked for, by flag or by name.
+            let archived_ok = opts.include_archived || !opts.only.is_empty() || !b(i, "archived").unwrap_or(false);
+            wanted(&s(i, "name")) && archived_ok && !b(i, "disabled").unwrap_or(false)
+        })
+        .collect();
+    let total = deep.iter().filter(|d| **d).count();
+    say(&format!("{} repositories ({} to inspect)", items.len(), total));
+
+    let slots: Vec<Mutex<Option<Repo>>> = items.iter().map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let workers = opts.workers.clamp(1, 16);
+    let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= items.len() {
+                    break;
+                }
+                let mut repo = base_repo(&items[i]);
+                if deep[i] {
+                    c.repo(&mut repo);
+                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    if !opts.quiet {
+                        if let Some(l) = progress_line(n, total, tty) {
+                            eprint!("{l}");
+                            let _ = std::io::stderr().flush();
+                        }
+                    }
+                }
+                *slots[i].lock().unwrap() = Some(repo);
+            });
+        }
+    });
+    if !opts.quiet && total > 0 && tty {
+        eprintln!();
+    }
+    // Repositories left out with --repo stay in the list, uninspected, so checks
+    // that depend on another repository (an organization-wide `.github`) can tell.
+    snap.repos = slots.into_iter().filter_map(|m| m.into_inner().unwrap()).collect();
+    snap.repos.sort_by_key(|r| r.name.to_lowercase());
+    c.ruleset_bypass(&mut snap.repos, workers, &say);
+
+    snap.viewer.scopes = gh.scopes();
+    snap.viewer.token_kind = gh.token_kind().map(str::to_string);
+    // A classic token without `repo` is shown public repositories only, and
+    // GitHub does not say so: the list just comes back shorter.
+    // An empty list is left alone: it does not say what kind of token this is.
+    if crate::advice::lacks_repo_scope(snap.viewer.scopes.as_deref()) {
+        c.gaps.lock().unwrap().push(Gap {
+            area: "Private repositories".into(),
+            repo: String::new(),
+            status: 403,
+            message: "The token does not have the `repo` scope, so any private or internal repositories are not visible to it and would be missing from this report.".into(),
+            needed_scopes: "repo".into(),
+            ..Default::default()
+        });
+    }
+    let mut gaps = c.gaps.into_inner().unwrap();
+    gaps.sort_by(|a, b| (&a.area, &a.repo).cmp(&(&b.area, &b.repo)));
+    snap.gaps = gaps;
+    Ok(snap)
+}
+
+fn base_repo(v: &Value) -> Repo {
+    Repo {
+        name: s(v, "name"),
+        full_name: s(v, "full_name"),
+        html_url: s(v, "html_url"),
+        visibility: if s(v, "visibility").is_empty() {
+            if b(v, "private").unwrap_or(true) {
+                "private".into()
+            } else {
+                "public".into()
+            }
+        } else {
+            s(v, "visibility")
+        },
+        archived: b(v, "archived").unwrap_or(false),
+        disabled: b(v, "disabled").unwrap_or(false),
+        fork: b(v, "fork").unwrap_or(false),
+        default_branch: s(v, "default_branch"),
+        description: s(v, "description"),
+        language: s(v, "language"),
+        created_at: s(v, "created_at"),
+        pushed_at: s(v, "pushed_at"),
+        viewer_admin: v["permissions"]["admin"].as_bool().unwrap_or(false),
+        ..Default::default()
+    }
+}
+
+/// Which of the files asked for in `FILES_QUERY` exist, from its `repository` node.
+fn files_from(node: &Value) -> Files {
+    let workflows = node["workflows"]["entries"].as_array();
+    let has = |keys: &[&str]| keys.iter().any(|k| node[*k].is_object());
+    Files {
+        codeowners: has(&["co1", "co2", "co3"]),
+        security_md: has(&["sec1", "sec2", "sec3"]),
+        dependabot_yml: has(&["dep1", "dep2"]),
+        renovate: Some(has(&["ren1", "ren2", "ren3", "ren4", "ren5", "ren6", "ren7", "ren8", "ren9", "ren10"])),
+        actions_lock: Some(workflows.is_some_and(|w| w.iter().any(|e| s(e, "name").eq_ignore_ascii_case("actions.lock")))),
+    }
+}
+
+impl Collector<'_> {
+    /// Reads the bypass list of every ruleset behind a default branch's rules, once per ruleset.
+    fn ruleset_bypass(&self, repos: &mut [Repo], workers: usize, say: &dyn Fn(&str)) {
+        const AREA: &str = "Ruleset bypass lists";
+        let mut wanted: Vec<(usize, Vec<u64>)> = Vec::new();
+        for (i, r) in repos.iter().enumerate() {
+            let Some(rules) = r.rules.as_deref().filter(|_| r.active()) else { continue };
+            match crate::checks::repos::ruleset_ids(rules) {
+                Some(ids) if !ids.is_empty() => wanted.push((i, ids)),
+                Some(_) => {}
+                None => self.gaps.lock().unwrap().push(Gap {
+                    area: AREA.into(),
+                    repo: r.name.clone(),
+                    status: 200,
+                    message: "GitHub did not say which rulesets these branch rules come from, so their bypass lists were not read.".into(),
+                    needed_scopes: String::new(),
+                    ..Default::default()
+                }),
+            }
+        }
+        // Each ruleset once, through the first repository it applies to.
+        let mut distinct: Vec<(u64, String)> = Vec::new();
+        for (i, ids) in &wanted {
+            for id in ids {
+                if !distinct.iter().any(|(known, _)| known == id) {
+                    distinct.push((*id, repos[*i].full_name.clone()));
+                }
+            }
+        }
+        if distinct.is_empty() {
+            return;
+        }
+        say("ruleset bypass lists");
+        let fetched: Vec<Mutex<Option<Resp>>> = distinct.iter().map(|_| Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..workers.clamp(1, 16).min(distinct.len()) {
+                scope.spawn(|| loop {
+                    let n = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((id, full_name)) = distinct.get(n) else { break };
+                    *fetched[n].lock().unwrap() = Some(self.gh.get(&format!("repos/{full_name}/rulesets/{id}")));
+                });
+            }
+        });
+        let fetched: Vec<Resp> = fetched.into_iter().map(|m| m.into_inner().unwrap().expect("every ruleset is fetched")).collect();
+        for (i, ids) in wanted {
+            let r = &mut repos[i];
+            let mut list = Vec::new();
+            let mut failed = None;
+            let mut mismatched = false;
+            for id in &ids {
+                let n = distinct.iter().position(|(known, _)| known == id).expect("every id is listed");
+                let resp = &fetched[n];
+                if !resp.ok() {
+                    failed.get_or_insert(resp);
+                    continue;
+                }
+                let parsed = parse_ruleset(&resp.data);
+                if parsed.id == *id {
+                    list.push(parsed);
+                } else {
+                    mismatched = true;
+                }
+            }
+            if let Some(resp) = failed {
+                self.gap(&r.name, AREA, resp);
+            }
+            if mismatched {
+                self.gaps.lock().unwrap().push(Gap {
+                    area: AREA.into(),
+                    repo: r.name.clone(),
+                    status: 200,
+                    message: "GitHub answered with a different ruleset than the one asked for, so its bypass list was not read.".into(),
+                    needed_scopes: String::new(),
+                    ..Default::default()
+                });
+            }
+            // One gap per kind of ruleset, so each gets its own advice in the report.
+            let kind = |source: &str| match source {
+                "Organization" => "Organization",
+                "Enterprise" => "Enterprise",
+                _ => "Repository",
+            };
+            let hidden = |want: &str| list.iter().any(|b| b.actors.is_none() && kind(&b.source_type) == want);
+            for (want, message, scopes) in [
+                (
+                    "Repository",
+                    "GitHub returned a repository ruleset without its bypass list; it shows that list only to repository admins.",
+                    "",
+                ),
+                (
+                    "Organization",
+                    "GitHub returned an organization ruleset without its bypass list; it shows that list only to organization owners.",
+                    "admin:org",
+                ),
+                (
+                    "Enterprise",
+                    "GitHub returned an enterprise ruleset without its bypass list; it shows that list only to enterprise owners.",
+                    "",
+                ),
+            ] {
+                if hidden(want) {
+                    self.gaps.lock().unwrap().push(Gap {
+                        area: AREA.into(),
+                        repo: r.name.clone(),
+                        status: 403,
+                        message: message.into(),
+                        needed_scopes: scopes.into(),
+                        ..Default::default()
+                    });
+                }
+            }
+            // Rulesets that could not be read are missing from the list, which keeps them unknown.
+            r.ruleset_bypass = Some(list);
+        }
+    }
+
+    /// Everything read per repository.
+    fn repo(&self, r: &mut Repo) {
+        let name = r.name.clone();
+        let base = format!("repos/{}", r.full_name);
+        r.deep = true;
+
+        if let Some(detail) = self.object(&name, "Repository settings", &base) {
+            r.security = detail.get("security_and_analysis").filter(|v| !v.is_null()).cloned();
+            r.viewer_admin = detail["permissions"]["admin"].as_bool().unwrap_or(r.viewer_admin);
+        }
+
+        // Files: workflows, CODEOWNERS, SECURITY.md, dependabot.yml, Renovate configuration
+        let (owner, short) = r.full_name.split_once('/').unwrap_or((self.org, &r.name));
+        let files = self.gh.graphql(FILES_QUERY, json!({ "owner": owner, "name": short }));
+        let node = &files.data["data"]["repository"];
+        if files.ok() && node.is_object() {
+            r.empty = node["isEmpty"].as_bool().unwrap_or(false);
+            r.files = Some(files_from(node));
+            let entries = node["workflows"]["entries"].as_array().cloned().unwrap_or_default();
+            let files: Vec<&Value> = entries
+                .iter()
+                .filter(|e| {
+                    let n = s(e, "name");
+                    s(e, "type") == "blob" && (n.ends_with(".yml") || n.ends_with(".yaml"))
+                })
+                .collect();
+            // A file GitHub cut short or would not return as text cannot be judged.
+            let unreadable = files
+                .iter()
+                .filter(|e| {
+                    // JSON-style (flow) workflow files are valid YAML that a line reader gets wrong.
+                    e["object"]["text"].as_str().is_none_or(|t| t.trim_start_matches('\u{feff}').trim_start().starts_with('{'))
+                        || e["object"]["isTruncated"].as_bool() == Some(true)
+                })
+                .count();
+            if unreadable > 0 {
+                self.gaps.lock().unwrap().push(Gap {
+                    area: "Workflow files".into(),
+                    repo: name.clone(),
+                    status: 200,
+                    message: format!(
+                        "{unreadable} workflow file(s) were too large, not text or written as JSON, so this repository's workflows were not analysed."
+                    ),
+                    needed_scopes: String::new(),
+                    ..Default::default()
+                });
+            } else {
+                r.workflows = Some(
+                    files
+                        .iter()
+                        .map(|e| WorkflowFile { path: format!(".github/workflows/{}", s(e, "name")), text: s(&e["object"], "text") })
+                        .collect(),
+                );
+            }
+        } else {
+            self.gap(&name, "Repository files (workflows, CODEOWNERS, SECURITY.md, Dependabot, Renovate)", &files);
+        }
+
+        // Default-branch protection: classic rules, then rulesets.
+        if r.empty || r.default_branch.is_empty() {
+            r.protection_state = Protection::Unknown;
+        } else {
+            let branch = encode_segment(&r.default_branch);
+            let p = self.gh.get(&format!("{base}/branches/{branch}/protection"));
+            if p.ok() {
+                r.protection_state = Protection::Protected;
+                r.protection = Some(p.data);
+            } else if p.status == 404 && p.message.contains("not protected") {
+                r.protection_state = Protection::Unprotected;
+            } else if p.status == 403 && p.message.contains("Upgrade") {
+                // Private repositories on the Free plan cannot have protection at all.
+                r.protection_state = Protection::Unprotected;
+            } else {
+                self.gap(&name, "Branch protection", &p);
+            }
+            let rules = self.gh.paginate(&format!("{base}/rules/branches/{branch}"), None, 1000);
+            if rules.ok() {
+                r.rules = rules.data.as_array().cloned();
+            } else if rules.status == 403 && rules.message.contains("Upgrade") {
+                r.rules = Some(Vec::new());
+            } else {
+                self.gap(&name, "Repository rulesets", &rules);
+            }
+        }
+
+        r.deploy_keys = self.list(&name, "Deploy keys", &format!("{base}/keys"), None).map(|v| {
+            v.iter()
+                .map(|k| DeployKey {
+                    id: k["id"].as_u64().unwrap_or(0),
+                    title: s(k, "title"),
+                    read_only: b(k, "read_only").unwrap_or(false),
+                    created_at: s(k, "created_at"),
+                    last_used: k["last_used"].as_str().map(str::to_string),
+                })
+                .collect()
+        });
+        r.hooks = self.list(&name, "Repository webhooks", &format!("{base}/hooks"), None).map(|v| v.iter().map(hook).collect());
+        r.outside_collaborators = self
+            .list(&name, "Repository collaborators", &format!("{base}/collaborators?affiliation=outside"), None)
+            .map(|v| v.iter().map(|u| Collaborator { login: s(u, "login"), role: s(u, "role_name") }).collect());
+
+        // 204 means enabled; 404 "Vulnerability alerts are disabled." means disabled.
+        // A bare 404 is what a caller without admin access gets, which says nothing.
+        let va = self.gh.get(&format!("{base}/vulnerability-alerts"));
+        r.vulnerability_alerts = match va.status {
+            204 => Some(true),
+            404 if va.message.to_ascii_lowercase().contains("disabled") => Some(false),
+            _ => {
+                self.gap(&name, "Dependabot alert setting", &va);
+                None
+            }
+        };
+        if r.is_public() {
+            let pvr = self.gh.get(&format!("{base}/private-vulnerability-reporting"));
+            r.private_vulnerability_reporting = if pvr.ok() { b(&pvr.data, "enabled") } else { None };
+            if r.private_vulnerability_reporting.is_none() {
+                self.gap(&name, "Private vulnerability reporting", &pvr);
+            }
+        }
+        let cs = self.gh.get(&format!("{base}/code-scanning/default-setup"));
+        r.code_scanning_default_setup = if cs.ok() {
+            Some(s(&cs.data, "state"))
+        } else if cs.status == 403 && (cs.message.contains("Security must be enabled") || cs.message.contains("not enabled")) {
+            // GitHub Code Security is not enabled on this repository, so code scanning cannot run.
+            // The response does not say whether the organization has bought it.
+            Some("unavailable".into())
+        } else {
+            self.gap(&name, "Code scanning setup", &cs);
+            None
+        };
+
+        // Actions
+        r.actions_permissions = self.object(&name, "Repository Actions policy", &format!("{base}/actions/permissions"));
+        let enabled = r.actions_permissions.as_ref().and_then(|p| b(p, "enabled")).unwrap_or(true);
+        if enabled {
+            r.actions_workflow = self.object(&name, "Workflow token defaults", &format!("{base}/actions/permissions/workflow"));
+            r.selected_actions = self.selected_actions(
+                &name,
+                crate::checks::AREA_SELECTED_ACTIONS,
+                &format!("{base}/actions/permissions/selected-actions"),
+                r.actions_permissions.as_ref(),
+            );
+            r.secrets = self
+                .list(&name, "Repository Actions secrets", &format!("{base}/actions/secrets"), Some("secrets"))
+                .map(|v| v.iter().map(secret).collect());
+            r.runners = self
+                .list(&name, "Repository self-hosted runners", &format!("{base}/actions/runners"), Some("runners"))
+                .map(|v| v.iter().map(runner).collect());
+            // GitHub answers 422 for the approval policy on a private repository, and
+            // the private-repository settings do not apply to a public one.
+            if r.is_public() {
+                r.fork_pr_approval = self.object(
+                    &name,
+                    "Fork pull request approval policy",
+                    &format!("{base}/actions/permissions/fork-pr-contributor-approval"),
+                );
+            } else {
+                r.fork_pr_private = self.object(
+                    &name,
+                    "Fork pull request settings",
+                    &format!("{base}/actions/permissions/fork-pr-workflows-private-repos"),
+                );
+            }
+        }
+        r.environments = self.list(&name, "Deployment environments", &format!("{base}/environments"), Some("environments")).map(|v| {
+            v.iter()
+                .map(|e| {
+                    let rules = e["protection_rules"].as_array().cloned().unwrap_or_default();
+                    let has = |t: &str| rules.iter().any(|r| s(r, "type") == t);
+                    Environment {
+                        name: s(e, "name"),
+                        required_reviewers: has("required_reviewers"),
+                        wait_timer: has("wait_timer"),
+                        branch_policy: e["deployment_branch_policy"].is_object() || has("branch_policy"),
+                        admins_can_bypass: b(e, "can_admins_bypass").unwrap_or(true),
+                    }
+                })
+                .collect()
+        });
+    }
+}
+
+/// Keep only the organization fields the checks and the report read. The full
+/// object also carries the billing email and plan details, which are not needed.
+fn trim_org(org: &Value) -> Value {
+    const KEEP: &[&str] = &[
+        "login",
+        "name",
+        "html_url",
+        "two_factor_requirement_enabled",
+        "default_repository_permission",
+        "members_can_invite_outside_collaborators",
+        "members_can_create_public_repositories",
+        "members_can_change_repo_visibility",
+        "members_can_delete_repositories",
+        "members_can_fork_private_repositories",
+        "members_can_create_public_pages",
+        "dependabot_alerts_enabled_for_new_repositories",
+        "secret_scanning_enabled_for_new_repositories",
+        "secret_scanning_push_protection_enabled_for_new_repositories",
+        "total_private_repos",
+    ];
+    let mut out = serde_json::Map::new();
+    // Null when GitHub leaves the count out, so it can be told from a snapshot by an older
+    // Shipshape, which did not keep it.
+    out.insert("total_private_repos".to_string(), Value::Null);
+    for key in KEEP {
+        if let Some(v) = org.get(*key) {
+            out.insert((*key).to_string(), v.clone());
+        }
+    }
+    // Some settings only exist on some plans; keep the plan's name, nothing else about billing.
+    if let Some(plan) = org["plan"]["name"].as_str() {
+        out.insert("plan".to_string(), Value::String(plan.to_string()));
+    }
+    Value::Object(out)
+}
+
+fn installation(v: &Value) -> Installation {
+    Installation {
+        app_slug: s(v, "app_slug"),
+        app_id: v["app_id"].as_u64().unwrap_or(0),
+        repository_selection: s(v, "repository_selection"),
+        permissions: v["permissions"]
+            .as_object()
+            .map(|m| m.iter().map(|(k, val)| (k.clone(), val.as_str().unwrap_or("").to_string())).collect())
+            .unwrap_or_default(),
+        created_at: s(v, "created_at"),
+        updated_at: s(v, "updated_at"),
+        suspended: !v["suspended_at"].is_null(),
+    }
+}
+
+fn hook(v: &Value) -> Hook {
+    let config = &v["config"];
+    let insecure = match &config["insecure_ssl"] {
+        Value::String(x) => x == "1",
+        Value::Number(n) => n.as_i64() == Some(1),
+        _ => false,
+    };
+    Hook {
+        id: v["id"].as_u64().unwrap_or(0),
+        active: b(v, "active").unwrap_or(true),
+        events: v["events"].as_array().map(|a| a.iter().filter_map(|e| e.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+        target: redact_url(config["url"].as_str().unwrap_or("")),
+        insecure_ssl: insecure,
+        has_secret: config["secret"].as_str().map(|x| !x.is_empty()).unwrap_or(false),
+        last_status: v["last_response"]["code"].as_i64(),
+    }
+}
+
+/// A ruleset's id, name, source and bypass list. Only actor types, ids and modes are kept.
+pub(crate) fn parse_ruleset(v: &Value) -> RulesetBypass {
+    RulesetBypass {
+        id: v["id"].as_u64().unwrap_or(0),
+        name: s(v, "name"),
+        source_type: s(v, "source_type"),
+        actors: v["bypass_actors"].as_array().map(|a| {
+            a.iter()
+                .map(|x| {
+                    let mode = s(x, "bypass_mode");
+                    BypassActor {
+                        actor_type: s(x, "actor_type"),
+                        actor_id: x["actor_id"].as_u64(),
+                        // GitHub's documented default.
+                        bypass_mode: if mode.is_empty() { "always".into() } else { mode },
+                    }
+                })
+                .collect()
+        }),
+    }
+}
+
+/// Keeps the three fields of a selected-actions answer. A list with anything but
+/// strings in it is not kept, so it reads as unread rather than shorter than it is.
+fn selected_actions(v: &Value) -> SelectedActions {
+    SelectedActions {
+        github_owned_allowed: b(v, "github_owned_allowed"),
+        verified_allowed: b(v, "verified_allowed"),
+        patterns_allowed: v["patterns_allowed"]
+            .as_array()
+            .and_then(|list| list.iter().map(|p| p.as_str().map(str::to_string)).collect::<Option<Vec<_>>>()),
+    }
+}
+
+fn secret(v: &Value) -> Secret {
+    Secret { name: s(v, "name"), created_at: s(v, "created_at"), updated_at: s(v, "updated_at"), visibility: s(v, "visibility") }
+}
+
+fn runner(v: &Value) -> Runner {
+    Runner {
+        name: s(v, "name"),
+        os: s(v, "os"),
+        status: s(v, "status"),
+        runner_group_id: v["runner_group_id"].as_u64(),
+        ephemeral: b(v, "ephemeral"),
+    }
+}
+
+fn runner_group(v: &Value) -> RunnerGroup {
+    RunnerGroup {
+        id: v["id"].as_u64().unwrap_or(0),
+        name: s(v, "name"),
+        visibility: s(v, "visibility"),
+        default: b(v, "default").unwrap_or(false),
+        inherited: b(v, "inherited").unwrap_or(false),
+        allows_public_repositories: b(v, "allows_public_repositories"),
+        inherited_allows_public_repositories: b(v, "inherited_allows_public_repositories"),
+        restricted_to_workflows: b(v, "restricted_to_workflows").unwrap_or(false),
+        public_repositories: None,
+    }
+}
+
+/// ACT-016 needs a group's repository list only when the group holds organization
+/// runners, may be used by public repositories and is limited to selected repositories.
+/// Groups open to all repositories need no list.
+fn needs_repository_list(g: &RunnerGroup, runners: &[Runner]) -> bool {
+    g.visibility == "selected" && g.allows_public() == Some(true) && runners.iter().any(|r| r.runner_group_id == Some(g.id))
+}
+
+/// Names of the public, unarchived repositories in a list of repository objects.
+fn public_unarchived(list: &[Value]) -> Vec<String> {
+    list.iter().map(base_repo).filter(|r| r.is_public() && !r.archived && !r.disabled).map(|r| r.name).collect()
+}
+
+/// The progress text after `n` of `total` repositories. A terminal gets one line rewritten
+/// in place; a log (CI) gets a whole line roughly every tenth of the way (every repository
+/// when there are fewer than 20) instead of carriage returns.
+pub(crate) fn progress_line(n: usize, total: usize, tty: bool) -> Option<String> {
+    if tty {
+        return Some(format!("\r  inspecting repositories {n}/{total}   "));
+    }
+    (n == total || n % (total / 10).max(1) == 0).then(|| format!("  inspecting repositories {n}/{total}\n"))
+}
+
+/// Keep only `scheme://host[:port]` of a webhook URL. Paths and query strings
+/// often carry tokens, and userinfo always does.
+pub fn redact_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return String::new();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    // Credentials containing `/`, `?` or `#` would end up on the wrong side of
+    // the split above. If what is left does not look like a host, keep nothing.
+    let plain = !host.is_empty() && !rest.contains('@') || authority.contains('@');
+    let hostlike = host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'));
+    if plain && hostlike {
+        format!("{}://{}", scheme.to_ascii_lowercase(), host)
+    } else {
+        format!("{}://[not shown]", scheme.to_ascii_lowercase())
+    }
+}
+
+/// Percent-encode one URL path segment (branch names may contain `/`, `#`, ...).
+fn encode_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for byte in seg.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_webhook_urls() {
+        assert_eq!(redact_url("https://hooks.example.com/services/T0/B0/secret?token=abc"), "https://hooks.example.com");
+        assert_eq!(redact_url("https://user:pa/ss@hooks.example.com/x"), "https://[not shown]");
+        assert_eq!(redact_url("https://tok#en@h/"), "https://[not shown]");
+        assert_eq!(redact_url("https://user:pass@hooks.example.com:8443/x"), "https://hooks.example.com:8443");
+        assert_eq!(redact_url("http://user:pw@ci.internal:8080/hook"), "http://ci.internal:8080");
+        assert_eq!(redact_url("not a url"), "");
+    }
+
+    #[test]
+    fn encodes_branch_names() {
+        assert_eq!(encode_segment("release/1.0"), "release%2F1.0");
+        assert_eq!(encode_segment("main"), "main");
+    }
+
+    #[test]
+    fn trim_org_keeps_the_private_repository_count() {
+        let org = trim_org(&json!({"login": "a", "total_private_repos": 4, "billing_email": "x@y"}));
+        assert_eq!(org["total_private_repos"], 4);
+        assert!(org.get("billing_email").is_none(), "{org}");
+        // Left out by GitHub: recorded as null, not as zero.
+        assert_eq!(trim_org(&json!({"login": "a"})).get("total_private_repos"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn hook_never_keeps_the_secret_or_path() {
+        let h = hook(&json!({"id": 7, "active": true, "events": ["push"],
+            "config": {"url": "https://x.example/abc?key=1", "insecure_ssl": "1", "secret": "********"},
+            "last_response": {"code": 500}}));
+        assert_eq!(h.target, "https://x.example");
+        assert!(h.insecure_ssl && h.has_secret);
+        assert_eq!(h.last_status, Some(500));
+    }
+
+    #[test]
+    fn progress_lines_in_a_log_are_sparse() {
+        assert_eq!(progress_line(1, 100, false), None);
+        assert_eq!(progress_line(10, 100, false).as_deref(), Some("  inspecting repositories 10/100\n"));
+        assert!(progress_line(100, 100, false).is_some());
+        assert!(progress_line(1, 3, false).is_some());
+        assert_eq!((1..=100).filter_map(|n| progress_line(n, 100, false)).count(), 10);
+        assert_eq!((1..=7).filter_map(|n| progress_line(n, 7, false)).count(), 7);
+        for (n, total) in [(1, 100), (10, 100), (1, 3), (5, 5)] {
+            assert!(progress_line(n, total, true).unwrap().starts_with('\r'));
+        }
+    }
+
+    #[test]
+    fn files_from_reads_dependabot_and_renovate() {
+        let f = files_from(&json!({"isEmpty": false, "co2": {"id": "x"}, "ren4": {"id": "y"}}));
+        assert!(f.codeowners && !f.security_md && !f.dependabot_yml);
+        assert_eq!(f.renovate, Some(true));
+        let none = files_from(&json!({}));
+        assert!(!none.codeowners && !none.dependabot_yml);
+        assert_eq!(none.renovate, Some(false), "read and absent, not unknown");
+        assert!(files_from(&json!({"dep2": {"id": "z"}})).dependabot_yml);
+        assert_eq!(files_from(&json!({"ren10": null, "ren7": {"id": "w"}})).renovate, Some(true));
+        assert_eq!(files_from(&json!({"ren1": null})).renovate, Some(false));
+    }
+
+    #[test]
+    fn files_from_notes_an_actions_lockfile() {
+        let lock = |names: &[&str]| {
+            let entries: Vec<Value> = names.iter().map(|n| json!({"name": n, "type": "blob"})).collect();
+            files_from(&json!({"workflows": {"entries": entries}})).actions_lock
+        };
+        assert_eq!(lock(&["ci.yml", "actions.lock"]), Some(true));
+        assert_eq!(lock(&["ci.yml", "actions.lock.yml"]), Some(false));
+        assert_eq!(files_from(&json!({"workflows": null})).actions_lock, Some(false), "no workflows directory");
+        let old: Files = serde_json::from_str(r#"{"codeowners": true}"#).unwrap();
+        assert_eq!(old.actions_lock, None, "not looked for");
+    }
+
+    // Q5, Q22: a refused read becomes a Coverage gap with advice to widen the
+    // token. Areas no check reads must not be asked for, or that advice changes nothing.
+    #[test]
+    fn org_settings_reads_only_what_a_check_uses() {
+        let gh = GitHub::offline();
+        let c = Collector { gh: &gh, org: "acme-demo", gaps: Mutex::new(Vec::new()) };
+        let mut snap = Snapshot::default();
+        org_settings(&c, &mut snap);
+        assert_eq!(gh.calls(), 0, "nothing is sent");
+        let areas: Vec<String> = c.gaps.into_inner().unwrap().into_iter().map(|g| g.area).collect();
+        assert!(areas.iter().any(|a| a == "Organization Actions policy"), "{areas:?}");
+        assert!(areas.iter().any(|a| a == crate::checks::AREA_ORG_ROLES), "{areas:?}");
+        assert!(snap.org_roles.is_none(), "a refused role list is unread, not empty");
+        for unused in RETIRED_AREAS {
+            assert!(!areas.iter().any(|a| a == unused), "{unused} is still read: {areas:?}");
+        }
+    }
+
+    #[test]
+    fn selected_actions_are_read_only_for_a_selected_policy() {
+        let gh = GitHub::offline();
+        let c = Collector { gh: &gh, org: "acme-demo", gaps: Mutex::new(Vec::new()) };
+        let path = c.org_path("actions/permissions/selected-actions");
+        for policy in [None, Some(json!({"allowed_actions": "all"})), Some(json!({"allowed_actions": "local_only"}))] {
+            assert!(c.selected_actions("", "Allowed", &path, policy.as_ref()).is_none());
+        }
+        assert!(c.gaps.lock().unwrap().is_empty(), "nothing is asked for unless the policy is `selected`");
+        let selected = json!({"allowed_actions": "selected"});
+        assert!(c.selected_actions("web-app", "Allowed", &path, Some(&selected)).is_none());
+        let gaps = c.gaps.into_inner().unwrap();
+        assert_eq!(gaps.iter().map(|g| (g.area.as_str(), g.repo.as_str())).collect::<Vec<_>>(), [("Allowed", "web-app")]);
+    }
+
+    #[test]
+    fn selected_actions_keep_only_three_fields() {
+        let v = json!({"github_owned_allowed": true, "verified_allowed": false, "patterns_allowed": ["*", "!octo-org/x@*"],
+            "url": "https://example.test"});
+        let sel = selected_actions(&v);
+        assert_eq!((sel.github_owned_allowed, sel.verified_allowed), (Some(true), Some(false)));
+        assert_eq!(sel.patterns_allowed.as_deref(), Some(&["*".to_string(), "!octo-org/x@*".to_string()][..]));
+        assert!(selected_actions(&json!({"patterns_allowed": ["a/b", 3]})).patterns_allowed.is_none(), "not all strings: unread");
+        assert!(selected_actions(&json!({})).patterns_allowed.is_none());
+        assert_eq!(selected_actions(&json!({"patterns_allowed": []})).patterns_allowed, Some(vec![]));
+    }
+
+    // Q22: a snapshot from an older version still carries those gaps; `report` drops them.
+    #[test]
+    fn retired_gaps_are_dropped_from_older_snapshots() {
+        let gap = |area: &str, repo: &str| Gap { area: area.into(), repo: repo.into(), status: 404, ..Default::default() };
+        let mut snap = Snapshot {
+            gaps: vec![gap("Organization rulesets", ""), gap("Teams", ""), gap("Organization Actions policy", ""), gap("Teams", "api")],
+            ..Default::default()
+        };
+        drop_retired_gaps(&mut snap);
+        let left: Vec<(&str, &str)> = snap.gaps.iter().map(|g| (g.area.as_str(), g.repo.as_str())).collect();
+        assert_eq!(left, [("Organization Actions policy", ""), ("Teams", "api")]);
+    }
+
+    #[test]
+    fn runner_and_runner_group_fields() {
+        let r = runner(
+            &json!({"id": 3, "name": "b", "os": "linux", "status": "online", "runner_group_id": 7, "ephemeral": true, "labels": []}),
+        );
+        assert_eq!((r.runner_group_id, r.ephemeral), (Some(7), Some(true)));
+        let bare = runner(&json!({"name": "b"}));
+        assert_eq!((bare.runner_group_id, bare.ephemeral), (None, None), "left out is not false");
+
+        let g = runner_group(&json!({"id": 7, "name": "farm", "visibility": "selected", "default": false, "inherited": true,
+            "allows_public_repositories": false, "inherited_allows_public_repositories": true, "restricted_to_workflows": true,
+            "selected_workflows": ["x"], "runners_url": "https://api.github.com/x"}));
+        assert_eq!((g.id, g.name.as_str(), g.visibility.as_str()), (7, "farm", "selected"));
+        assert!(g.inherited && g.restricted_to_workflows && !g.default);
+        assert_eq!(g.allows_public(), Some(true), "the enterprise setting applies to an inherited group");
+        assert_eq!(runner_group(&json!({"id": 1, "inherited": false, "inherited_allows_public_repositories": true})).allows_public(), None);
+    }
+
+    #[test]
+    fn repository_lists_are_read_only_where_act_016_needs_them() {
+        let runners = [Runner { runner_group_id: Some(7), ..Default::default() }];
+        let group = |visibility: &str, public: Option<bool>| RunnerGroup {
+            id: 7,
+            visibility: visibility.into(),
+            allows_public_repositories: public,
+            ..Default::default()
+        };
+        assert!(needs_repository_list(&group("selected", Some(true)), &runners));
+        assert!(!needs_repository_list(&group("all", Some(true)), &runners), "open to all: no list needed");
+        assert!(!needs_repository_list(&group("selected", Some(false)), &runners));
+        assert!(!needs_repository_list(&group("selected", None), &runners), "unknown either way");
+        assert!(!needs_repository_list(&RunnerGroup { id: 8, ..group("selected", Some(true)) }, &runners), "no organization runners in it");
+
+        let list = [
+            json!({"name": "site", "private": false, "visibility": "public"}),
+            json!({"name": "old", "private": false, "visibility": "public", "archived": true}),
+            json!({"name": "api", "private": true, "visibility": "private"}),
+            json!({"name": "tools", "private": false}),
+        ];
+        assert_eq!(public_unarchived(&list), ["site", "tools"]);
+    }
+
+    #[test]
+    fn role_assignments_keep_logins_slugs_and_how_they_are_held() {
+        let u = role_user(&json!({"login": "noor-demo", "id": 5, "email": "x@example.com", "assignment": "indirect",
+            "inherited_from": [{"slug": "platform", "name": "Platform"}, {"name": "no slug"}]}));
+        assert_eq!((u.login.as_str(), u.assignment.as_str()), ("noor-demo", "indirect"));
+        assert_eq!(u.inherited_from, ["platform"]);
+        assert!(role_user(&json!({"login": "a", "assignment": "direct"})).inherited_from.is_empty());
+
+        let t = role_team(&json!({"slug": "web", "assignment": "indirect", "parent": {"slug": "platform"}}));
+        assert_eq!((t.slug.as_str(), t.assignment.as_str(), t.parent.as_str()), ("web", "indirect", "platform"));
+        assert_eq!(role_team(&json!({"slug": "web", "assignment": "direct", "parent": null})).parent, "");
+
+        let r = org_role(&json!({"id": 8, "name": "all_repo_admin", "base_role": "admin", "source": "Predefined", "permissions": []}));
+        assert_eq!((r.name.as_str(), r.base_role.as_str(), r.source.as_str()), ("all_repo_admin", "admin", "Predefined"));
+        assert!(r.users.is_none() && r.teams.is_none(), "holders are unread until listed");
+        assert_eq!(org_role(&json!({"name": "x", "base_role": null})).base_role, "");
+    }
+
+    #[test]
+    fn parse_ruleset_with_and_without_bypass_actors() {
+        let v = json!({"id": 7, "name": "n", "source_type": "Organization",
+            "bypass_actors": [{"actor_type": "OrganizationAdmin", "actor_id": null, "bypass_mode": "always"}]});
+        let r = parse_ruleset(&v);
+        assert_eq!((r.id, r.name.as_str(), r.source_type.as_str()), (7, "n", "Organization"));
+        let actors = r.actors.unwrap();
+        assert_eq!(actors.len(), 1);
+        assert_eq!(
+            (actors[0].actor_type.as_str(), actors[0].actor_id, actors[0].bypass_mode.as_str()),
+            ("OrganizationAdmin", None, "always")
+        );
+
+        let hidden = parse_ruleset(&json!({"id": 7, "name": "n", "source_type": "Organization"}));
+        assert!(hidden.actors.is_none(), "a missing list is not an empty one");
+        assert_eq!(parse_ruleset(&json!({"id": 8, "bypass_actors": []})).actors.unwrap().len(), 0);
+
+        let default_mode = parse_ruleset(&json!({"id": 9, "bypass_actors": [{"actor_type": "RepositoryRole", "actor_id": 5}]}));
+        let a = &default_mode.actors.unwrap()[0];
+        assert_eq!((a.actor_id, a.bypass_mode.as_str()), (Some(5), "always"));
+    }
+}

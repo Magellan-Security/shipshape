@@ -1,0 +1,68 @@
+# Changelog
+
+All notable changes to Shipshape are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Shipshape uses
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+Shipshape has not had a release yet. This section describes what is on `main` today
+(`Cargo.toml` version `0.1.0`).
+
+### Added
+
+- `shipshape scan <org>`: a read-only audit of a GitHub organization through the GitHub API
+  (`GET` requests and GraphQL queries only), with 61 checks in seven areas:
+  - Identity & access: two-factor requirement and members without it, base permission, owner
+    count, outside collaborators with admin, stale invitations, people and teams who are admins
+    of every repository or CI/CD admins through organization roles.
+  - Organization settings: who can create public repositories, change visibility, delete,
+    transfer or fork; security defaults for new repositories; public Pages.
+  - Branch protection: unprotected default branches, reviews, force pushes, administrator
+    bypass (classic rules and ruleset bypass lists), status checks, stale approvals, code owners.
+  - Code security: open secret scanning, Dependabot and code scanning alerts; scanners and push
+    protection switched off; security policy and private vulnerability reporting on public
+    repositories; no automated dependency updates (Dependabot or Renovate).
+  - Actions & CI/CD: `pull_request_target` checkouts of untrusted code, script injection,
+    unpinned third-party actions, writable default tokens, `write-all`, self-hosted runners on
+    public repositories, organization runner groups that public repositories can use, lists of
+    allowed actions that contain `*`, permissive organization Actions defaults, secrets or write tokens sent
+    to fork pull requests, first-time contributor approval, old secrets, unprotected production
+    environments.
+  - Apps, keys & webhooks: apps with administrative or code write access, write deploy keys,
+    unused keys, webhooks without TLS verification or a secret.
+  - Repository hygiene: dormant repositories, public repositories to confirm.
+- A self-contained HTML report (`report.html`) with an overview and score, findings with why
+  each matters and how to fix it, inventories of repositories, people, apps, keys and webhooks,
+  and a Coverage section listing what could not be read and why, naming the classic scope or
+  fine-grained permission to add (also in the terminal summary and the job summary). It follows the light or dark
+  preference, works without JavaScript, and loads nothing from the network.
+- `report.pdf`, made offline with a Chrome, Chromium, Edge or Brave already on the machine
+  (`SHIPSHAPE_BROWSER` to choose one, `--no-pdf` to skip it).
+- `findings.json` (with a `format` field) and `findings.csv` for scripts, spreadsheets and
+  trackers.
+- `--save-snapshot` and `shipshape report snapshot.json` to re-run the checks on saved data
+  without calling GitHub.
+- CI gates: `--fail-on <severity>` (exit 2) and `--fail-on-unknown` (exit 3); usage errors exit
+  64.
+- `--baseline` and `--fail-on-new`: compare with an earlier `findings.json` and report what is
+  new, worse, fixed or could not be confirmed.
+- `--accept`: a file of accepted risks, each with a reason and an optional expiry date.
+- `--summary-md`: a Markdown job summary for GitHub Actions, without names of repositories or
+  people.
+- Plan awareness: findings whose fix needs a plan or paid product the organization does not
+  have are tagged, for example "Needs GitHub Enterprise Cloud".
+- `--repo` to scope a run, `--api-url` for GitHub Enterprise Server, and `shipshape demo` to see
+  the report for a fictional organization.
+- `shipshape checks` (and `--markdown`, which generates `docs/checks.md`).
+
+### Security
+
+- Report files are written owner-only (`0700` directory, `0600` files).
+- Everything from GitHub is escaped in the report, and the page carries a strict
+  Content-Security-Policy. Spreadsheet formulas in `findings.csv` are neutralised.
+- Tokens are never taken on the command line, and `GH_TOKEN`/`GITHUB_TOKEN` are only sent to
+  github.com.
+- Secret values are never requested, and webhook URLs are reduced to scheme and host.
+
+[Unreleased]: https://github.com/Magellan-Security/shipshape/commits/main

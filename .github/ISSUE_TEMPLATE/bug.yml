@@ -1,0 +1,63 @@
+name: Bug report
+description: Shipshape crashed, printed an error, or the report or output files are wrong.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not paste or attach real scan output.** A Shipshape report, `findings.json`,
+        `findings.csv` or `snapshot.json` describes an organization's weak points, and issues
+        can be read by others. Show the problem with `shipshape demo` if you can, or with
+        redacted snippets: replace organization, repository and people names with placeholders.
+
+        A security problem in Shipshape itself (for example script running in the report, or a
+        token sent somewhere it should not be) goes through the
+        [security policy](https://github.com/Magellan-Security/shipshape/security/policy), not an issue.
+
+        Is a check failing or passing when it should not? Use the **False positive or missed finding** form instead.
+  - type: checkboxes
+    id: no-real-data
+    attributes:
+      label: Before you submit
+      options:
+        - label: Nothing in this issue comes unredacted from a real organization's report, findings or snapshot.
+          required: true
+  - type: input
+    id: version
+    attributes:
+      label: Shipshape version
+      description: The output of `shipshape --version`, or the commit you built from.
+      placeholder: shipshape 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Operating system
+      placeholder: macOS 15, Ubuntu 24.04, Windows 11
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: The command you ran (with placeholder names) and what you saw. Error messages are welcome; redact names in them.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: Does it happen with `shipshape demo`? If not, the smallest redacted input that shows it.
+  - type: textarea
+    id: browser
+    attributes:
+      label: Browser (for report or PDF problems)
+      description: The browser and version that showed the report, or that made report.pdf.

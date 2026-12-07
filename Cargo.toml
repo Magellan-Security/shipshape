@@ -1,0 +1,25 @@
+[package]
+name = "shipshape"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "A read-only security audit of a GitHub organization, with a self-contained HTML report"
+license = "Apache-2.0"
+repository = "https://github.com/Magellan-Security/shipshape"
+readme = "README.md"
+keywords = ["github", "security", "audit", "supply-chain"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.23"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+ureq = "3"
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1

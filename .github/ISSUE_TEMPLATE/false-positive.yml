@@ -1,0 +1,62 @@
+name: False positive or missed finding
+description: A check failed when it should have passed, passed when it should have failed, or could not be assessed when it should have been.
+title: "[CHECK-ID] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not paste or attach real scan output.** A Shipshape report, `findings.json`,
+        `findings.csv` or `snapshot.json` describes an organization's weak points, and issues
+        can be read by others. The smallest redacted snippet that shows the problem is the most
+        useful thing you can send: a few lines of a workflow file, or the value of one setting,
+        with organization, repository and people names replaced by placeholders.
+  - type: checkboxes
+    id: no-real-data
+    attributes:
+      label: Before you submit
+      options:
+        - label: Nothing in this issue comes unredacted from a real organization's report, findings or snapshot.
+          required: true
+  - type: input
+    id: check
+    attributes:
+      label: Check ID
+      description: The ID shown in the report or by `shipshape checks`.
+      placeholder: ACT-002
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Shipshape version
+      description: The output of `shipshape --version`, or the commit you built from.
+      placeholder: shipshape 0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What went wrong
+      options:
+        - It failed, but the setup is safe (false positive)
+        - It passed, but the setup is not safe (missed finding)
+        - It was marked "could not be assessed", but the data was readable
+        - The explanation or fix text is wrong or misleading
+    validations:
+      required: true
+  - type: textarea
+    id: snippet
+    attributes:
+      label: Minimal redacted workflow snippet or setting
+      description: The smallest workflow excerpt, or the setting and its value, that Shipshape got wrong. Use placeholder names.
+      render: yaml
+    validations:
+      required: true
+  - type: textarea
+    id: reasoning
+    attributes:
+      label: Why the result is wrong
+      description: What Shipshape said (the Affected row or note, redacted) and why you think it should say something else. A link to GitHub's documentation helps.
+    validations:
+      required: true

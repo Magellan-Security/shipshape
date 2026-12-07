@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/Magellan-Security/shipshape/security/policy
+    about: Do not open an issue for a security problem in Shipshape. SECURITY.md says how to report it privately.

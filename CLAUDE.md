@@ -1,0 +1,49 @@
+# Shipshape
+
+A read-only GitHub organization audit tool in Rust. `shipshape scan <org>` collects through the
+GitHub API, runs the checks and writes a self-contained HTML report that opens in the browser.
+`README.md` has the design and `CONTRIBUTING.md` how to propose a change. The report is the
+product: it should be clean, modern and readable by someone who is not a security specialist.
+
+## Rules
+
+- **Read-only against GitHub, always.** The client sends GET requests and GraphQL queries only.
+  Do not add a code path that writes to an organization.
+- **Do not scan an organization unless you were asked to.** `shipshape scan` uses any GitHub login
+  it finds on the machine. To try a change, use the tests and `cargo run -- demo --no-open`.
+- **No real organization data in the repository.** Never commit `shipshape-reports/`, snapshots or
+  screenshots of a real scan. Screenshots, fixtures and examples use the fictional organization in
+  `src/demo.rs` only.
+- **Data from GitHub is hostile input.** Everything rendered into the report goes through
+  `esc`/`rich`/`link` in `src/report.rs`. Keep the Content-Security-Policy strict: no inline
+  `style=` attributes, no external resources, no `eval`.
+- **Never store what is not needed:** no secret values, no webhook paths or query strings.
+- **Unknown is not a pass.** If data could not be read, the check is `Unknown` and the gap is
+  listed under Coverage. Do not default missing data to a passing value.
+- **Honest copy.** Check text says what is wrong, why it matters and how to fix it, in plain
+  words. No fear-mongering, no "100% secure". The company name is "Magellan Security".
+- **Keep dependencies few.** Adding a crate needs a reason written in the pull request.
+- **Changes go through a pull request.** Before opening one:
+  `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`, and regenerate
+  `docs/checks.md` if a check changed.
+
+## Layout
+
+```
+src/main.rs        CLI: scan, report, demo, checks
+src/github.rs      read-only API client (ureq)
+src/collect.rs     organization -> Snapshot; records what it could not read as gaps
+src/model.rs       the Snapshot types
+src/workflows.rs   line-based workflow file analysis
+src/checks/        the checks (pure functions of a Snapshot) and the score
+src/report.rs      HTML rendering; assets/report.css and assets/report.js are inlined
+src/pdf.rs         report.pdf via an installed Chromium-family browser (headless, offline)
+src/demo.rs        fictional organization: demo command and main test fixture
+src/baseline.rs    --baseline / --fail-on-new: compare with an earlier findings.json
+src/accept.rs      --accept: accepted risks with a reason and an expiry
+src/advice.rs      which scope or fine-grained permission to add for a Coverage gap
+src/export.rs      CI outputs: --summary-md job summary and findings.csv
+src/dates.rs       day-precision date handling ("how old is this")
+tests/cli.rs       end-to-end tests of the built binary
+docs/checks.md     generated: `cargo run -- checks --markdown`
+```
