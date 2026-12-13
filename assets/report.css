@@ -226,6 +226,7 @@ a.tile:hover { border-color: var(--accent); text-decoration: none; }
 .body p { color: var(--ink-2); }
 .tag.plan { margin-left: 8px; color: var(--accent-ink); background: var(--accent-soft); font-weight: 600; }
 .tag.new { color: var(--high); background: var(--surface-2); margin-left: 8px; }
+.tag.hit { color: var(--high); background: var(--surface-2); }
 .tag.accepted { color: var(--good); background: var(--surface-2); margin-left: 8px; }
 .tag.expired { color: var(--medium); background: var(--surface-2); margin-left: 8px; }
 .accepted-note { display: block; color: var(--muted); font-size: 13px; }

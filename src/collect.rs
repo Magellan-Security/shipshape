@@ -479,6 +479,7 @@ pub fn collect(gh: &GitHub, org: &str, opts: &Options) -> Result<Snapshot> {
     snap.repos = slots.into_iter().filter_map(|m| m.into_inner().unwrap()).collect();
     snap.repos.sort_by_key(|r| r.name.to_lowercase());
     c.ruleset_bypass(&mut snap.repos, workers, &say);
+    actions_supply(&c, &mut snap, &say);
 
     snap.viewer.scopes = gh.scopes();
     snap.viewer.token_kind = gh.token_kind().map(str::to_string);
@@ -838,6 +839,149 @@ impl Collector<'_> {
                 .collect()
         });
     }
+}
+
+/// Whether an owner and repository name can be put in a request as they are.
+fn repo_name_ok(owner: &str, name: &str) -> bool {
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 100
+            && s != "."
+            && s != ".."
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    ok(owner) && ok(name)
+}
+
+/// One advisory as Shipshape keeps it: one entry per affected package, summary cut to 200
+/// characters. Withdrawn advisories and ids without GitHub's shape are left out.
+fn action_advisories(v: &Value) -> Vec<ActionAdvisory> {
+    let id = s(v, "ghsa_id");
+    if !v["withdrawn_at"].is_null() || !crate::actions_supply::ghsa_ok(&id) {
+        return Vec::new();
+    }
+    let vulns = v["vulnerabilities"].as_array().map(Vec::as_slice).unwrap_or_default();
+    vulns
+        .iter()
+        .filter(|x| x["package"]["ecosystem"].as_str().is_none_or(|e| e == "actions"))
+        .map(|x| ActionAdvisory {
+            ghsa_id: id.clone(),
+            cve_id: v["cve_id"].as_str().map(str::to_string),
+            severity: s(v, "severity"),
+            summary: s(v, "summary").chars().take(200).collect(),
+            package: s(&x["package"], "name"),
+            range: s(x, "vulnerable_version_range"),
+            first_patched: x["first_patched_version"].as_str().map(str::to_string),
+        })
+        .collect()
+}
+
+/// ACT-017 and ACT-018: the published advisories for actions, whether each action's repository
+/// is archived, and for an action with an advisory that a workflow pins to a commit, which
+/// release tag points at that commit. Reads only public data; no permission is needed.
+fn actions_supply(c: &Collector, snap: &mut Snapshot, say: &dyn Fn(&str)) {
+    use crate::actions_supply::{names, repo_of, tag_for_commit};
+    use crate::checks::{AREA_ACTION_ADVISORIES, AREA_ACTION_REPOS, AREA_ACTION_TAGS};
+    let mut uses: Vec<(String, String, bool)> = Vec::new();
+    for f in snap.repos.iter().filter(|r| r.active()).flat_map(|r| r.workflows.iter().flatten()) {
+        for (_, u) in crate::workflows::analyze(&f.text).uses {
+            if let crate::workflows::Uses::Action { name, reference, pinned, .. } = u {
+                uses.push((name, reference, pinned));
+            }
+        }
+    }
+    if uses.is_empty() {
+        return;
+    }
+    say("actions: published advisories and archived repositories");
+    let note = |area: &str, status: u16, message: String| {
+        c.gaps.lock().unwrap().push(Gap { area: area.into(), status, message, ..Default::default() });
+    };
+    snap.action_advisories = c.list("", AREA_ACTION_ADVISORIES, "advisories?ecosystem=actions", None).and_then(|list| {
+        if list.is_empty() && !crate::github::is_dotcom(c.gh.api_url()) {
+            // Enterprise Server holds only the advisories synced from GitHub.com: empty is not "none".
+            note(AREA_ACTION_ADVISORIES, 200, "This server returned no advisories for actions. GitHub Enterprise Server only has the advisories synced from GitHub.com, so this does not mean there are none.".into());
+            return None;
+        }
+        let used = |pkg: &str| uses.iter().any(|(name, ..)| names(pkg, name));
+        Some(list.iter().flat_map(action_advisories).filter(|a| used(&a.package)).collect())
+    });
+
+    let mut repos: Vec<String> = uses.iter().map(|(name, ..)| repo_of(name)).collect();
+    repos.sort();
+    repos.dedup();
+    let mut out: Vec<ActionRepo> = repos.iter().map(|name| ActionRepo { name: name.clone(), ..Default::default() }).collect();
+    let valid: Vec<usize> = (0..out.len())
+        .filter(|i| {
+            let ok = out[*i].name.split_once('/').is_some_and(|(o, n)| repo_name_ok(o, n));
+            if !ok {
+                out[*i].note = "not a repository name Shipshape can look up".into();
+                note(AREA_ACTION_REPOS, 200, format!("`{}`: {}, so whether it is archived is unknown.", out[*i].name, out[*i].note));
+            }
+            ok
+        })
+        .collect();
+    for batch in valid.chunks(50) {
+        let (mut fields, mut params, mut vars) = (Vec::new(), Vec::new(), serde_json::Map::new());
+        for (k, i) in batch.iter().enumerate() {
+            let (owner, name) = out[*i].name.split_once('/').expect("checked above");
+            params.push(format!("$o{k}: String!, $n{k}: String!"));
+            fields.push(format!("a{k}: repository(owner: $o{k}, name: $n{k}) {{ isArchived nameWithOwner }}"));
+            vars.insert(format!("o{k}"), json!(owner));
+            vars.insert(format!("n{k}"), json!(name));
+        }
+        let resp = c.gh.graphql(&format!("query({}) {{ {} }}", params.join(", "), fields.join(" ")), Value::Object(vars));
+        // A repository that does not resolve comes back null beside a NOT_FOUND error; the rest is read.
+        let errors = resp.data["errors"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let not_found_only = resp.status == 422
+            && resp.data["data"].is_object()
+            && errors.iter().all(|e| e["type"].as_str() == Some("NOT_FOUND") && e["path"].is_array());
+        if !resp.ok() && !not_found_only {
+            c.gap("", AREA_ACTION_REPOS, &resp);
+            continue;
+        }
+        for (k, i) in batch.iter().enumerate() {
+            let node = &resp.data["data"][format!("a{k}")];
+            let r = &mut out[*i];
+            let actual = s(node, "nameWithOwner");
+            if node.is_null() {
+                r.note = "not found, or not visible to this token".into();
+            } else if !actual.eq_ignore_ascii_case(&r.name) {
+                let shown =
+                    !actual.is_empty() && actual.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/'));
+                r.note = if shown { format!("renamed to {actual}") } else { "renamed".into() };
+            } else {
+                r.archived = b(node, "isArchived");
+            }
+            if r.archived.is_none() && !r.note.is_empty() {
+                note(AREA_ACTION_REPOS, 200, format!("`{}`: {}, so whether it is archived is unknown.", r.name, r.note));
+            }
+        }
+    }
+
+    // Commit pins of an action with an advisory: which release tag points at the commit.
+    for r in out.iter_mut() {
+        let pins: Vec<String> = uses
+            .iter()
+            .filter(|(name, _, pinned)| *pinned && repo_of(name) == r.name)
+            .filter(|(name, ..)| snap.action_advisories.iter().flatten().any(|a| names(&a.package, name)))
+            .map(|(_, reference, _)| reference.to_ascii_lowercase())
+            .collect();
+        if pins.is_empty() || !r.note.is_empty() {
+            continue;
+        }
+        let resp = c.gh.paginate(&format!("repos/{}/tags", r.name), None, ALERT_LIMIT);
+        if !resp.ok() || resp.truncated {
+            let why = if resp.ok() { format!("more than {ALERT_LIMIT} tags") } else { resp.message.clone() };
+            note(AREA_ACTION_TAGS, if resp.ok() { 0 } else { resp.status }, format!("`{}`: {why}", r.name));
+            continue;
+        }
+        let list = resp.data.as_array().map(Vec::as_slice).unwrap_or_default();
+        let tags: Vec<(&str, &str)> = list.iter().filter_map(|t| Some((t["name"].as_str()?, t["commit"]["sha"].as_str()?))).collect();
+        r.pinned_tags = Some(pins.iter().map(|sha| (sha.clone(), tag_for_commit(&tags, sha).map(str::to_string))).collect());
+    }
+    snap.action_repos = Some(out);
+    c.gaps.lock().unwrap().extend(crate::checks::unmatched_versions(snap));
 }
 
 /// Keep only the organization fields the checks and the report read. The full
@@ -1240,5 +1384,59 @@ mod tests {
         let default_mode = parse_ruleset(&json!({"id": 9, "bypass_actors": [{"actor_type": "RepositoryRole", "actor_id": 5}]}));
         let a = &default_mode.actors.unwrap()[0];
         assert_eq!((a.actor_id, a.bypass_mode.as_str()), (Some(5), "always"));
+    }
+
+    #[test]
+    fn advisories_keep_only_what_the_checks_need() {
+        let long = "x".repeat(300);
+        let v = json!({"ghsa_id": "GHSA-r79c-pqj3-577x", "cve_id": null, "severity": "high", "summary": long,
+            "description": "full text", "withdrawn_at": null, "vulnerabilities": [
+                {"package": {"ecosystem": "actions", "name": "super-linter/super-linter"}, "vulnerable_version_range": ">= 6.0.0, < 8.3.1", "first_patched_version": "8.3.1"},
+                {"package": {"ecosystem": "actions", "name": "super-linter/super-linter/slim"}, "vulnerable_version_range": ">= 6.0.0, < 8.3.1", "first_patched_version": null}]});
+        let list = action_advisories(&v);
+        assert_eq!(
+            list.iter().map(|a| a.package.as_str()).collect::<Vec<_>>(),
+            ["super-linter/super-linter", "super-linter/super-linter/slim"]
+        );
+        assert_eq!((list[0].summary.len(), list[0].cve_id.as_deref(), list[1].first_patched.as_deref()), (200, None, None));
+        assert!(!serde_json::to_string(&list).unwrap().contains("full text"));
+        let mut withdrawn = v.clone();
+        withdrawn["withdrawn_at"] = json!("2025-01-01T00:00:00Z");
+        assert!(action_advisories(&withdrawn).is_empty());
+        let mut odd = v;
+        odd["ghsa_id"] = json!("GHSA-<b>");
+        assert!(action_advisories(&odd).is_empty());
+    }
+
+    #[test]
+    fn failed_supply_lookups_are_unknown_not_clear() {
+        let gh = GitHub::offline();
+        let c = Collector { gh: &gh, org: "acme-demo", gaps: Mutex::new(Vec::new()) };
+        let mut snap = crate::demo::snapshot();
+        snap.action_advisories = None;
+        snap.action_repos = None;
+        actions_supply(&c, &mut snap, &|_| {});
+        assert_eq!(gh.calls(), 0, "nothing is sent");
+        assert!(snap.action_advisories.is_none(), "a refused advisory list is unread, not empty");
+        let repos = snap.action_repos.as_ref().unwrap();
+        assert!(repos.iter().all(|r| r.archived.is_none()), "{repos:?}");
+        snap.gaps = c.gaps.into_inner().unwrap();
+        let areas: Vec<&str> = snap.gaps.iter().map(|g| g.area.as_str()).collect();
+        assert!(areas.contains(&"Actions advisory database") && areas.contains(&"Action repositories"), "{areas:?}");
+        let audit = crate::checks::run(&snap);
+        for id in ["ACT-017", "ACT-018"] {
+            let f = audit.findings.iter().find(|f| f.id == id).unwrap();
+            assert_eq!(f.status, crate::checks::Status::Unknown, "{id}");
+            assert!(f.note.contains("could not be read (see Coverage)"), "{id}: {}", f.note);
+            assert!(!f.note.contains("older version"), "{id}: {}", f.note);
+        }
+    }
+
+    #[test]
+    fn action_repository_names_are_checked_before_a_request() {
+        assert!(repo_name_ok("tj-actions", "changed-files") && repo_name_ok("a", "b.c_d"));
+        for (o, n) in [("a", ".."), ("", "b"), ("a", "b c"), ("a", "b?x=1"), ("a", "b#c"), ("a\n", "b")] {
+            assert!(!repo_name_ok(o, n), "{o}/{n}");
+        }
     }
 }

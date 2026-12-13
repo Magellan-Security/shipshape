@@ -182,6 +182,9 @@ fn gap_hint(gap: &Gap, snap: &Snapshot) -> String {
     if message.contains("rate limit") {
         return "GitHub rate-limited the scan. Wait and run it again, or narrow it with <code>--repo</code>.".into();
     }
+    if let Some(text) = advice::no_token_fix(&gap.area) {
+        return rich(text);
+    }
     if gap.status == 0 && message.contains("more than") {
         return "The list is longer than Shipshape reads. Narrow the run with <code>--repo</code>.".into();
     }
@@ -273,6 +276,12 @@ pub fn render(snap: &Snapshot, audit: &Audit, meta: &Meta) -> String {
     let unknown = audit.count(Status::Unknown);
     let inspected = snap.repos.iter().filter(|r| r.active()).count();
 
+    let ctx = crate::checks::Ctx::new(snap);
+    let inventory = crate::actions_supply::inventory(
+        snap,
+        snap.repos.iter().filter(|r| r.active()).flat_map(|r| ctx.workflows(r).into_iter().flatten().map(|(_, a)| (r.name.as_str(), a))),
+    );
+
     let mut h = String::with_capacity(256 * 1024);
     let csp = format!(
         "default-src 'none'; style-src 'sha256-{}'; script-src 'sha256-{}'; img-src data:; base-uri 'none'; form-action 'none'",
@@ -307,6 +316,7 @@ pub fn render(snap: &Snapshot, audit: &Audit, meta: &Meta) -> String {
   <a href="#overview">Overview</a>
   <a href="#findings">Findings <span class="count">{failing}</span></a>
   <a href="#repositories">Repositories <span class="count">{repos}</span></a>
+  <a href="#actions-inventory">Actions inventory <span class="count">{used_actions}</span></a>
   <a href="#people">People</a>
   <a href="#integrations">Apps, keys &amp; webhooks</a>
   <a href="#coverage">Coverage <span class="count">{gaps}</span></a>
@@ -320,12 +330,14 @@ pub fn render(snap: &Snapshot, audit: &Audit, meta: &Meta) -> String {
         name = esc(org_name),
         when = esc(&when(&snap.collected_at)),
         repos = snap.repos.len(),
+        used_actions = inventory.len(),
         gaps = gap_groups(&snap.gaps).len(),
     );
 
     overview(&mut h, snap, audit, meta, failing, unknown, inspected);
     findings(&mut h, snap, audit, meta);
     repositories(&mut h, snap, audit, today);
+    actions_inventory(&mut h, snap, &inventory);
     people(&mut h, snap, today);
     integrations(&mut h, snap, today);
     coverage(&mut h, snap, audit, meta, inspected);
@@ -928,6 +940,88 @@ fn repositories(h: &mut String, snap: &Snapshot, audit: &Audit, today: i64) {
             r###"<tr{dim}><td class="name">{name}{tags}</td><td data-sort="{weight:.2}">{found}</td><td>{branch}</td><td>{secret}</td><td>{dependabot}</td>{pushed}</tr>"###,
             dim = if r.deep { "" } else { r###" class="dim""### },
             name = link(&r.html_url, &r.name),
+        );
+    }
+    h.push_str("</tbody></table></div></section>\n");
+}
+
+/// Every action the inspected workflows use, with where, how it is pinned, whether its
+/// repository is archived and the published advisories that name it. Everything from GitHub
+/// or a workflow is escaped; an advisory is linked only by an id of GitHub's shape.
+fn actions_inventory(h: &mut String, snap: &Snapshot, rows: &[crate::actions_supply::Row]) {
+    use crate::actions_supply::{ghsa_ok, severity};
+    let unread = match (&snap.action_advisories, &snap.action_repos) {
+        (None, _) => " The advisory database was not read, so advisories are not shown (see Coverage).",
+        (_, None) => " Whether repositories are archived was not read (see Coverage).",
+        _ => "",
+    };
+    let _ = write!(
+        h,
+        r###"<section id="actions-inventory" aria-labelledby="h-actions-inventory">
+<div class="head"><h2 id="h-actions-inventory">Actions inventory</h2><p>{} used by the inspected workflows, with the published advisories that name them (ACT-017) and archived repositories (ACT-018).{unread}</p></div>
+<div class="card tablewrap">"###,
+        plural(rows.len(), "action", "actions"),
+    );
+    if rows.is_empty() {
+        h.push_str(r###"<p class="empty">No actions from other repositories were found in the inspected workflows.</p></div></section>"###);
+        h.push('\n');
+        return;
+    }
+    h.push_str("<table data-sortable>");
+    th(h, &["Action", "Used in", "Pinned to a commit", "Archived", "Advisories"], true);
+    for r in rows {
+        let mut refs: Vec<String> = r.refs.iter().take(4).map(|x| format!("<code>{}</code>", esc(x))).collect();
+        if r.refs.len() > 4 {
+            refs.push(format!("+{}", r.refs.len() - 4));
+        }
+        let archived = match r.archived {
+            Some(true) => r###"<span class="state"><span class="dot off"></span>Archived</span>"###.to_string(),
+            Some(false) => r###"<span class="muted">no</span>"###.to_string(),
+            None if r.note.is_empty() => r###"<span class="muted" title="Could not be read">Unknown</span>"###.to_string(),
+            None => format!(r###"<span class="muted">Unknown</span><span class="under">{}</span>"###, esc(r.note)),
+        };
+        let mut advisories = String::new();
+        for (a, n) in &r.advisories {
+            let id = if ghsa_ok(&a.ghsa_id) {
+                link(&format!("https://github.com/advisories/{}", a.ghsa_id), &a.ghsa_id)
+            } else {
+                esc(&a.ghsa_id)
+            };
+            let patched = match &a.first_patched {
+                Some(p) => format!("first patched <code>{}</code>", esc(p)),
+                None => "no patched version".into(),
+            };
+            let used =
+                if *n > 0 { format!(r###" <span class="tag hit">{} in range</span>"###, plural(*n, "use", "uses")) } else { String::new() };
+            let _ = write!(
+                advisories,
+                r###"<div>{id} <span class="tag">{sev}</span>{used}<span class="under">affected <code>{range}</code>, {patched}</span><span class="under">{summary}</span></div>"###,
+                sev = severity(a),
+                range = esc(&a.range),
+                summary = esc(&a.summary),
+            );
+        }
+        if r.unknown > 0 {
+            let _ = write!(
+                advisories,
+                r###"<span class="under">{} could not be matched (see Coverage)</span>"###,
+                plural(r.unknown, "use", "uses")
+            );
+        }
+        if advisories.is_empty() {
+            advisories = r###"<span class="muted">none</span>"###.into();
+        }
+        let hits: usize = r.advisories.iter().map(|(_, n)| n).sum();
+        let _ = write!(
+            h,
+            r###"<tr><td class="name"><code>{name}</code><span class="under">{refs}</span></td><td class="num" data-sort="{nrepos}">{repos}<span class="under">{workflows}</span></td><td class="num" data-sort="{pinned}">{pinned} of {uses}</td><td>{archived}</td><td class="detail" data-sort="{hits}">{advisories}</td></tr>"###,
+            name = esc(&r.name),
+            refs = refs.join(" "),
+            nrepos = r.repos.len(),
+            repos = plural(r.repos.len(), "repository", "repositories"),
+            workflows = plural(r.workflows, "workflow", "workflows"),
+            pinned = r.pinned,
+            uses = r.uses,
         );
     }
     h.push_str("</tbody></table></div></section>\n");

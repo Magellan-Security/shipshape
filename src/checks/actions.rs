@@ -18,6 +18,8 @@ const DOC_RUNNER_GROUPS: &str = "https://docs.github.com/en/actions/hosting-your
 const DOC_ENV: &str =
     "https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-deployments/managing-environments-for-deployment";
 const DOC_SECRETS: &str = "https://docs.github.com/en/actions/security-for-github-actions/security-guides/using-secrets-in-github-actions";
+const DOC_ADVISORIES: &str = "https://docs.github.com/en/code-security/security-advisories/working-with-global-security-advisories-from-the-github-advisory-database/about-the-github-advisory-database";
+const DOC_ARCHIVED: &str = "https://docs.github.com/en/repositories/archiving-a-github-repository/archiving-repositories";
 const DOC_ORG_ACTIONS: &str =
     "https://docs.github.com/en/organizations/managing-organization-settings/disabling-or-limiting-github-actions-for-your-organization";
 
@@ -990,7 +992,145 @@ pub fn checks() -> Vec<Check> {
             refs: &[DOC_RUNNER_GROUPS, DOC_RUNNERS],
             run: runner_groups,
         },
+        Check {
+            id: "ACT-017",
+            title: "Workflows use an action version that a published advisory lists as affected",
+            severity: Severity::High,
+            category: Category::Actions,
+            why: "GitHub's Advisory Database lists action versions with known problems, from leaking secrets into logs to tags that were briefly pointed at malicious code (tj-actions/changed-files and reviewdog/action-setup in March 2025). Many of those incidents were short and the tags are clean again today, but the advisory still lists the version as affected and names the release that fixes it. An action runs with the job's token and secrets, so this check is High whatever the advisory's own rating; each item shows that rating. Dependabot alerts already cover actions referenced by a version tag in repositories that have them on, and those items are marked. This check also covers actions pinned to a commit (matched through the release tag that points at the commit, never a `# v1.2.3` comment), repositories with Dependabot alerts off, and every severity. A version that cannot be matched (a branch, a pre-release tag, a commit no release tag points at) is listed under Coverage, not passed. Only direct `uses:` references are seen: an action that uses a vulnerable action inside its own steps is not.",
+            fix: "Move each listed action to the first patched version its advisory names, or later, and pin that release by its full commit SHA with the version in a comment. Where the advisory names no patched version (a range such as `= 1` for a tag that was briefly replaced), move to a specific later release tag or to a commit SHA you have reviewed, not the moving tag. Read the advisory: some ask you to rotate secrets that a job could read during the affected window. The Actions inventory section links every advisory.",
+            refs: &[DOC_ADVISORIES, DOC_HARDEN],
+            run: advisory_hits,
+        },
+        Check {
+            id: "ACT-018",
+            title: "Workflows use an action from an archived repository",
+            severity: Severity::Low,
+            category: Category::Actions,
+            why: "An archived repository is read-only: its owner has stopped maintaining it, so a security problem found in the action later will not be fixed there. GitHub's own `actions/create-release`, `actions/upload-release-asset` and `actions/setup-ruby` are archived and still common. An action whose repository was not found or has been renamed is not judged.",
+            fix: "Replace each listed action with a maintained one; the archived repository's README usually names a successor (`ruby/setup-ruby` for `actions/setup-ruby`, the `gh release` command for releases). If you need to keep it, fork it into your organization, pin the fork to a commit and maintain it there.",
+            refs: &[DOC_ARCHIVED],
+            run: archived_actions,
+        },
     ]
+}
+
+/// What a check says when the organization-level data it needs is missing: read and refused,
+/// or not in an older snapshot.
+fn supply_unread(c: &Ctx, area: &str, what: &str) -> String {
+    match super::recorded_gap(c.snap, area, "") {
+        Some(_) => format!("{what} could not be read (see Coverage)."),
+        None => format!("{what} is not in this snapshot, which was {}. Scan again to assess it (see Coverage).", super::OLDER_SHIPSHAPE),
+    }
+}
+
+/// One `uses:` of an action: (file name, line, path, ref, pinned).
+type ActionUse<'a> = (&'a str, usize, &'a str, &'a str, bool);
+
+/// Each `uses:` of an action in a repository's workflows. None when the workflows could not be
+/// read; empty when there are none.
+fn action_uses<'a>(c: &'a Ctx, r: &Repo) -> Option<Vec<ActionUse<'a>>> {
+    let files = c.workflows(r)?;
+    Some(
+        files
+            .iter()
+            .flat_map(|(path, a)| {
+                let short = path.rsplit('/').next().unwrap_or(path);
+                a.uses.iter().filter_map(move |(line, u)| match u {
+                    Uses::Action { name, reference, pinned, .. } => Some((short, *line, name.as_str(), reference.as_str(), *pinned)),
+                    _ => None,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Up to six pieces of evidence, then how many more.
+fn evidence(hits: &[String]) -> String {
+    let more = if hits.len() > 6 { format!(" · and {} more", hits.len() - 6) } else { String::new() };
+    format!("{}{more}", hits.iter().take(6).cloned().collect::<Vec<_>>().join(" · "))
+}
+
+/// ACT-017: uses of an action version that a published advisory lists as affected.
+fn advisory_hits(c: &Ctx) -> Outcome {
+    use crate::actions_supply::{judge, severity, Verdict};
+    let mut out = c.each_repo("No repositories with Actions enabled have workflow files.", |r| {
+        if !actions_enabled(r) {
+            return V::Skip;
+        }
+        let Some(uses) = action_uses(c, r) else { return V::Unknown };
+        if c.workflows(r).is_some_and(|f| f.is_empty()) {
+            return V::Skip;
+        }
+        let (mut hits, mut unknown) = (Vec::new(), 0);
+        for (file, line, name, reference, pinned) in uses {
+            match judge(c.snap, name, reference, pinned) {
+                Verdict::Clear => {}
+                Verdict::Unknown(_) => unknown += 1,
+                Verdict::Affected { advisories, tag } => {
+                    let shown = if pinned { reference.get(..12).unwrap_or(reference) } else { reference };
+                    let tag = tag.map(|t| format!(" (release `{t}`)")).unwrap_or_default();
+                    // Dependabot raises version tags, not commit pins, where its alerts are on.
+                    let dependabot = if !pinned && r.vulnerability_alerts == Some(true) { ", also raised by Dependabot" } else { "" };
+                    for a in advisories {
+                        let patched =
+                            a.first_patched.as_deref().map(|p| format!("first patched `{p}`")).unwrap_or("no patched version".into());
+                        hits.push(format!(
+                            "{file}:{line} `{name}@{shown}`{tag}: {} ({} severity) lists `{}` as affected, {patched}{dependabot}",
+                            a.ghsa_id,
+                            severity(a),
+                            a.range
+                        ));
+                    }
+                }
+            }
+        }
+        match (hits.is_empty(), unknown) {
+            (false, 0) => V::Fail(evidence(&hits)),
+            (false, n) => V::Fail(format!("{} · {} could not be matched (see Coverage)", evidence(&hits), plural(n, "use", "uses"))),
+            (true, 0) => V::Pass,
+            (true, _) => V::Unknown,
+        }
+    });
+    if c.snap.action_advisories.is_none() && out.unknown > 0 {
+        out.note = supply_unread(c, super::AREA_ACTION_ADVISORIES, "GitHub's advisory database for actions");
+    } else if out.unknown > 0 {
+        let text = "Some uses of an action with an advisory could not be matched against its affected versions: a branch, a pre-release tag, a commit no release tag points at, or workflows that could not be read. See Coverage.";
+        out.note = if out.status == super::Status::Unknown { text.into() } else { format!("{} {text}", out.note).trim().to_string() };
+    }
+    out
+}
+
+/// ACT-018: uses of an action whose repository is archived.
+fn archived_actions(c: &Ctx) -> Outcome {
+    let mut out = c.each_repo("No repositories with Actions enabled have workflow files.", |r| {
+        if !actions_enabled(r) {
+            return V::Skip;
+        }
+        let Some(uses) = action_uses(c, r) else { return V::Unknown };
+        if c.workflows(r).is_some_and(|f| f.is_empty()) {
+            return V::Skip;
+        }
+        let (mut hits, mut unknown) = (Vec::new(), 0);
+        for (file, line, name, reference, _) in uses {
+            match crate::actions_supply::archived(c.snap, name) {
+                Some(true) => hits.push(format!("{file}:{line} `{name}@{reference}`")),
+                Some(false) => {}
+                None => unknown += 1,
+            }
+        }
+        match (hits.is_empty(), unknown) {
+            (false, _) => V::Fail(evidence(&hits)),
+            (true, 0) => V::Pass,
+            (true, _) => V::Unknown,
+        }
+    });
+    if c.snap.action_repos.is_none() && out.unknown > 0 {
+        out.note = supply_unread(c, super::AREA_ACTION_REPOS, "Whether the actions' repositories are archived");
+    } else if out.unknown > 0 && out.status == super::Status::Unknown {
+        out.note = "Whether some actions' repositories are archived could not be read (see Coverage): a repository was not found, has been renamed, or the lookup failed.".into();
+    }
+    out
 }
 
 /// Secrets unchanged for more than a year, as `(age in days, name)`, and how

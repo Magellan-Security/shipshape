@@ -31,7 +31,7 @@ listed under Coverage with how to include it.
 ![The Shipshape report for a fictional organization](docs/report.png)
 
 Shipshape reads your organization's settings, people, repositories, workflows, apps, keys and
-webhooks through the GitHub API, runs 61 checks, and tells you what to fix first and how. It
+webhooks through the GitHub API, runs 63 checks, and tells you what to fix first and how. It
 never writes to GitHub.
 
 It is built by [Magellan Security](https://www.magellansec.com) for the teams we work with:
@@ -45,7 +45,7 @@ startups whose GitHub organization grew faster than anyone had time to configure
 | Organization settings | Who can create public repositories, change visibility, delete or fork; security defaults for new repositories |
 | Branch protection | Unprotected default branches, missing reviews, force pushes, admin bypass (classic rules and ruleset bypass lists), code owner review not required (classic protection and rulesets together) |
 | Code security | Open secret, Dependabot and code scanning alerts; scanners that are switched off; push protection; security policy; no automated dependency updates (Dependabot or Renovate) |
-| Actions & CI/CD | Permissive organization-wide Actions defaults, `pull_request_target` checkouts, script injection, unpinned third-party actions, writable default tokens, self-hosted runners on public repositories, runner groups that let public repositories use organization runners, secrets or write tokens sent to fork pull requests, workflows from first-time contributors running without approval, old secrets, unprotected production environments |
+| Actions & CI/CD | Permissive organization-wide Actions defaults, `pull_request_target` checkouts, script injection, unpinned third-party actions, action versions a published GitHub advisory lists as affected (commit pins included), actions from archived repositories, writable default tokens, self-hosted runners on public repositories, runner groups that let public repositories use organization runners, secrets or write tokens sent to fork pull requests, workflows from first-time contributors running without approval, old secrets, unprotected production environments |
 | Apps, keys & webhooks | Apps with administrative write access, write deploy keys, unused keys, webhooks without TLS verification or a secret |
 | Repository hygiene | Dormant repositories, public repositories to confirm |
 
@@ -251,6 +251,10 @@ access to all repositories and these read-only permissions, named as on GitHub's
 | Secret scanning alerts (repository): read | Open secret scanning alerts |
 | Code scanning alerts (repository): read | Open code scanning alerts |
 
+The Actions supply-chain checks read public data that needs no scope or permission: GitHub's
+advisory database for actions, whether each action's repository is archived, and, for an action
+with an advisory that a workflow pins to a commit, its release tags.
+
 GitHub's documentation lists no fine-grained permission for the paid-feature billing figures,
 so those may show as not read. A workflow's own `GITHUB_TOKEN` only reaches its repository and
 cannot be given organization permissions: in GitHub Actions, put a dedicated token in
@@ -293,6 +297,10 @@ what can be done on the current plan. The plan and product use are also listed u
 - **Findings**: every check with why it matters, exactly what is affected, how to fix it and a
   reference. Filter by severity, area or repository, or search.
 - **Repositories, People, Apps, keys & webhooks**: the inventory behind the findings.
+- **Actions inventory**: every action the workflows use across the organization, with how many
+  repositories and workflows use it, how many uses are pinned to a commit, whether its
+  repository is archived, and the published advisories that name it (affected range, first
+  patched version, link).
 - **Coverage**: who the scan ran as, what was refused and how to include it next time, and what
   Shipshape does not look at.
 
