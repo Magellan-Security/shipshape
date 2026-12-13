@@ -55,6 +55,7 @@
 | ACT-014 | High | Actions & CI/CD | Private repositories give workflows from forks secrets or a write token |
 | ACT-015 | Low | Actions & CI/CD | Workflows from first-time contributors run without a maintainer's approval |
 | ACT-016 | High | Actions & CI/CD | Organization runner groups let public repositories use self-hosted runners |
+| ACT-019 | High | Actions & CI/CD | Privileged workflow unpacks another run's artifacts where later steps run |
 | INT-001 | Medium | Apps, keys & webhooks | GitHub Apps with administrative write access |
 | INT-002 | Low | Apps, keys & webhooks | GitHub Apps that can write code in every repository |
 | INT-003 | Medium | Apps, keys & webhooks | Deploy keys with write access |

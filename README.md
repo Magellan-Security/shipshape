@@ -31,7 +31,7 @@ listed under Coverage with how to include it.
 ![The Shipshape report for a fictional organization](docs/report.png)
 
 Shipshape reads your organization's settings, people, repositories, workflows, apps, keys and
-webhooks through the GitHub API, runs 61 checks, and tells you what to fix first and how. It
+webhooks through the GitHub API, runs 62 checks, and tells you what to fix first and how. It
 never writes to GitHub.
 
 It is built by [Magellan Security](https://www.magellansec.com) for the teams we work with:
@@ -45,7 +45,7 @@ startups whose GitHub organization grew faster than anyone had time to configure
 | Organization settings | Who can create public repositories, change visibility, delete or fork; security defaults for new repositories |
 | Branch protection | Unprotected default branches, missing reviews, force pushes, admin bypass (classic rules and ruleset bypass lists), code owner review not required (classic protection and rulesets together) |
 | Code security | Open secret, Dependabot and code scanning alerts; scanners that are switched off; push protection; security policy; no automated dependency updates (Dependabot or Renovate) |
-| Actions & CI/CD | Permissive organization-wide Actions defaults, `pull_request_target` checkouts, script injection, unpinned third-party actions, writable default tokens, self-hosted runners on public repositories, runner groups that let public repositories use organization runners, secrets or write tokens sent to fork pull requests, workflows from first-time contributors running without approval, old secrets, unprotected production environments |
+| Actions & CI/CD | Permissive organization-wide Actions defaults, `pull_request_target` checkouts, artifacts from another run unpacked where privileged steps run, script injection, unpinned third-party actions, writable default tokens, self-hosted runners on public repositories, runner groups that let public repositories use organization runners, secrets or write tokens sent to fork pull requests, workflows from first-time contributors running without approval, old secrets, unprotected production environments |
 | Apps, keys & webhooks | Apps with administrative write access, write deploy keys, unused keys, webhooks without TLS verification or a secret |
 | Repository hygiene | Dormant repositories, public repositories to confirm |
 
