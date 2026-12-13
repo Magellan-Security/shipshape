@@ -44,7 +44,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: some-vendor_fictional/setup-pnpm@v4
       - uses: docker://registry.example/linter:latest
       - run: pnpm install && pnpm test
 "#;
@@ -72,7 +72,9 @@ jobs:
           DEPLOY_TOKEN: ${{ secrets.PREVIEW_DEPLOY_TOKEN }}
 "#;
 
-/// The same handover done safely: unpacked under runner.temp and read as data.
+/// The same handover done safely: unpacked under runner.temp and read as data, with a full
+/// release of the download action that GitHub's advisory matching does not list (ACT-017).
+/// `@v4` above is read as 4.0.0 and listed against GHSA-cxww-7g56-2vh6.
 const WF_PREVIEW_REPORT: &str = r#"name: Preview report
 on:
   workflow_run:
@@ -84,7 +86,7 @@ jobs:
   report:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4.1.8
         with:
           name: preview
           path: ${{ runner.temp }}/artifacts
@@ -194,7 +196,8 @@ pub fn snapshot() -> Snapshot {
         "secret_alerts": [
             {"repo": "web-app", "title": "Amazon AWS Access Key ID", "created_at": "2026-05-04T10:00:00Z", "html_url": format!("{hub}/web-app/security/secret-scanning/1"),
              "validity": "unknown", "publicly_leaked": true, "multi_repo": false, "bypassed": false},
-            {"repo": "web-app", "title": "Stripe API Key", "created_at": "2026-10-20T10:00:00Z", "html_url": format!("{hub}/web-app/security/secret-scanning/2"),
+            // Pushed past push protection in billing, where anyone with write access can bypass it (SEC-012).
+            {"repo": "billing", "title": "Stripe API Key", "created_at": "2026-10-20T10:00:00Z", "html_url": format!("{hub}/billing/security/secret-scanning/1"),
              "validity": "active", "publicly_leaked": false, "multi_repo": false, "bypassed": true}
         ],
         "bypassed_closed": [
@@ -316,8 +319,10 @@ pub fn snapshot() -> Snapshot {
 /// A commit that a fictional action's release tag points at.
 const VENDOR_SHA: &str = "5f3c9a1e2b7d4c6f8a0e1d2c3b4a5f6e7d8c9b0a";
 
-/// ACT-017 and ACT-018: a release workflow in `web-app`, and advisories that are as fictional as the
-/// actions they name (ids of GitHub's shape that no real advisory has). Real actions get no advisory.
+/// ACT-017 and ACT-018: a release workflow in `web-app`, advisories that are as fictional as the
+/// actions they name, and GitHub's real advisory for `actions/download-artifact`, which the demo's
+/// workflows use. A fictional advisory's id has a character GitHub's ids never use (`0`, `1`, `d`,
+/// `e`, `o`), so no real advisory has it and the report does not link it.
 fn actions_supply(snap: &mut Snapshot) {
     let release = format!(
         "name: Release\non:\n  push:\n    tags: ['v*']\npermissions:\n  contents: write\njobs:\n  release:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{SHA} # v4.2.2\n      - uses: example-vendor_fictional/sign-artifacts@{VENDOR_SHA} # v1.3.0\n      - uses: example-vendor_fictional/legacy-upload@v1\n      - uses: example-vendor_fictional/notify@main\n"
@@ -330,7 +335,7 @@ fn actions_supply(snap: &mut Snapshot) {
     let fictional = |id: &str, sev: &str, what: &str, package: &str, range: &str, patched: Option<&str>| json!({"ghsa_id": id, "severity": sev, "summary": format!("Fictional advisory for the demo: {what}"), "package": package, "range": range, "first_patched": patched});
     snap.action_advisories = serde_json::from_value(json!([
         fictional(
-            "GHSA-2222-2222-2222",
+            "GHSA-demo-0000-0001",
             "high",
             "the v2 tag pointed at a malicious commit for two hours; it has been restored.",
             "some-vendor_fictional/deploy-preview",
@@ -338,7 +343,7 @@ fn actions_supply(snap: &mut Snapshot) {
             None
         ),
         fictional(
-            "GHSA-3333-3333-3333",
+            "GHSA-demo-0000-0002",
             "medium",
             "signing keys are written to the job log.",
             "example-vendor_fictional/sign-artifacts",
@@ -346,20 +351,29 @@ fn actions_supply(snap: &mut Snapshot) {
             Some("1.4.1")
         ),
         fictional(
-            "GHSA-4444-4444-4444",
+            "GHSA-demo-0000-0003",
             "low",
             "webhook URLs are written to the job log.",
             "example-vendor_fictional/notify",
             "< 3.1.0",
             Some("3.1.0")
         ),
+        // Real: https://github.com/advisories/GHSA-cxww-7g56-2vh6 (CVE-2024-42471).
+        {
+            "ghsa_id": "GHSA-cxww-7g56-2vh6",
+            "severity": "high",
+            "summary": "@actions/download-artifact has an Arbitrary File Write via artifact extraction",
+            "package": "actions/download-artifact",
+            "range": ">= 4.0.0, < 4.1.3",
+            "first_patched": "4.1.3"
+        },
     ]))
     .ok();
     let repo = |name: &str, archived: bool| json!({"name": name, "archived": archived});
     snap.action_repos = serde_json::from_value(json!([
         repo("actions/checkout", false),
         repo("actions/download-artifact", false),
-        repo("pnpm/action-setup", false),
+        repo("some-vendor_fictional/setup-pnpm", false),
         repo("some-vendor_fictional/deploy-preview", false),
         repo("example-vendor_fictional/legacy-upload", true),
         repo("example-vendor_fictional/notify", false),
@@ -681,8 +695,8 @@ mod tests {
         assert_eq!(act17.status, Status::Fail);
         let web = &act17.items.iter().find(|i| i.repo == "web-app").unwrap().detail;
         // A version tag where Dependabot alerts are on, and a commit pin mapped through its release tag.
-        assert!(web.contains("preview.yml:14 `some-vendor_fictional/deploy-preview@v2` (read as 2.0.0 as GitHub does): GHSA-2222-2222-2222 (high severity) lists `= 2` as affected, no patched version, also raised by Dependabot"), "{web}");
-        assert!(web.contains("`example-vendor_fictional/sign-artifacts@5f3c9a1e2b7d` (release `v1.3.0`): GHSA-3333-3333-3333 (medium severity) lists `>= 1.0.0, < 1.4.1` as affected, first patched `1.4.1`"), "{web}");
+        assert!(web.contains("preview.yml:14 `some-vendor_fictional/deploy-preview@v2` (read as 2.0.0 as GitHub does): GHSA-demo-0000-0001 (high severity) lists `= 2` as affected, no patched version, also raised by Dependabot"), "{web}");
+        assert!(web.contains("`example-vendor_fictional/sign-artifacts@5f3c9a1e2b7d` (release `v1.3.0`): GHSA-demo-0000-0002 (medium severity) lists `>= 1.0.0, < 1.4.1` as affected, first patched `1.4.1`"), "{web}");
         assert!(!web.contains("1.4.1`, also raised"), "Dependabot does not alert on commit pins: {web}");
         assert!(web.contains("1 use could not be matched (see Coverage)"), "{web}");
         assert!(!web.to_lowercase().contains("compromised code"));
@@ -692,6 +706,15 @@ mod tests {
             act18.items.iter().map(|i| i.detail.as_str()).collect::<Vec<_>>(),
             ["release.yml:13 `example-vendor_fictional/legacy-upload@v1`"]
         );
+        // An archived hit next to a use whose repository could not be looked up says so.
+        let mut partial = snap.clone();
+        partial.action_repos.as_mut().unwrap().retain(|r| r.name != "example-vendor_fictional/notify");
+        let item = checks::run(&partial).findings.into_iter().find(|f| f.id == "ACT-018").unwrap().items.remove(0);
+        assert!(
+            item.detail.ends_with("· for 1 other use it could not be read whether the repository is archived (see Coverage)"),
+            "{}",
+            item.detail
+        );
         // The branch ref is listed under Coverage, not passed.
         let gap = snap.gaps.iter().find(|g| g.area == "Action versions").expect("a Coverage row");
         assert_eq!(gap.repo, "web-app");
@@ -699,9 +722,35 @@ mod tests {
 
         let html = report::render(&snap, &audit, &report::Meta::default());
         assert!(html.contains(r##"<a href="#actions-inventory">Actions inventory <span class="count">7</span></a>"##));
-        assert!(html.contains(r#"<a href="https://github.com/advisories/GHSA-3333-3333-3333" target="_blank""#));
+        assert!(html.contains(r#"<a href="https://github.com/advisories/GHSA-cxww-7g56-2vh6" target="_blank""#));
+        // The fictional advisories have ids GitHub cannot issue, so no link leads to a missing page.
+        assert!(html.contains("GHSA-demo-0000-0002") && !html.contains("advisories/GHSA-demo"));
         assert!(html.contains(r#"<span class="tag hit">1 use in range</span>"#));
         assert!(html.contains("Nothing to change on the token. Use a release tag"));
+    }
+
+    /// ACT-017 and ACT-019 agree on the demo's download steps: the unsafe one on `@v4` is listed by
+    /// both, and the safe one, on a full fixed release under runner.temp, by neither.
+    #[test]
+    fn download_artifact_advice_agrees_between_act017_and_act019() {
+        let snap = snapshot();
+        let audit = checks::run(&snap);
+        let items = |id: &str| -> Vec<String> {
+            let f = audit.findings.iter().find(|f| f.id == id).unwrap();
+            f.items.iter().map(|i| format!("{}: {}", i.repo, i.detail)).collect()
+        };
+        let (act17, act19) = (items("ACT-017"), items("ACT-019"));
+        assert!(
+            act17
+                .iter()
+                .any(|i| i
+                    .contains("publish-preview.yml:13 `actions/download-artifact@v4` (read as 4.0.0 as GitHub does): GHSA-cxww-7g56-2vh6")),
+            "{act17:?}"
+        );
+        assert!(act19.iter().any(|i| i.contains("publish-preview.yml:13")), "{act19:?}");
+        for list in [&act17, &act19] {
+            assert!(!list.iter().any(|i| i.contains("preview-report.yml")), "{list:?}");
+        }
     }
 
     #[test]
@@ -740,7 +789,7 @@ mod tests {
 
         // The patched version cannot break the detail's code spans or reach a terminal.
         let mut snap = snapshot();
-        let adv = snap.action_advisories.as_mut().unwrap().iter_mut().find(|a| a.ghsa_id == "GHSA-3333-3333-3333").unwrap();
+        let adv = snap.action_advisories.as_mut().unwrap().iter_mut().find(|a| a.ghsa_id == "GHSA-demo-0000-0002").unwrap();
         adv.first_patched = Some("1.4.1`<img src=x>`\u{1b}[31m\u{202e}".into());
         let f = checks::run(&snap).findings.into_iter().find(|f| f.id == "ACT-017").unwrap();
         let detail = &f.items.iter().find(|i| i.repo == "web-app").unwrap().detail;
@@ -785,12 +834,15 @@ mod tests {
             return true;
         }
         // The sources of the public incidents in "Seen in the wild": fixed, reviewed references
-        // like the checks' own, not demo data. Matched in full, not by host, with or without the
-        // scheme as the report shows them.
+        // like the checks' own, not demo data, and never a page on github.com other than an
+        // advisory (a test in incidents.rs). Matched in full up to the end of the link, not by
+        // host, with or without the scheme as the report shows them.
+        let ends = |rest: &str| rest.is_empty() || rest.starts_with(['"', '\'', ' ', '<', ')', ',', '\n']);
         if crate::incidents::INCIDENTS
             .iter()
             .flat_map(|i| i.sources)
-            .any(|s| url.starts_with(s) || url.starts_with(s.trim_start_matches("https://")))
+            .filter(|s| !s.starts_with("https://github.com/"))
+            .any(|s| [s, s.trim_start_matches("https://")].iter().any(|s| url.strip_prefix(s).is_some_and(ends)))
         {
             return true;
         }
@@ -812,7 +864,8 @@ mod tests {
             "http://jenkins.internal.example:8080",
             "https://github.com/advisories/GHSA-cxww-7g56-2vh6",
             "github.com/advisories/GHSA-cxww-7g56-2vh6",
-            "https://github.com/ultralytics/ultralytics/issues/18027",
+            "https://blog.pypi.org/posts/2024-12-11-ultralytics-attack-analysis/",
+            "blog.pypi.org/posts/2024-12-11-ultralytics-attack-analysis/\" class",
             "https://github.com/settings/personal-access-tokens/new?name=shipshape-read-only&amp;expires_in=7",
         ] {
             assert!(allowed_link(ok), "{ok}");
@@ -826,6 +879,10 @@ mod tests {
             "github.com/someone",
             "https://github.com/advisories-fork/x",
             "https://github.com/ultralytics",
+            "https://github.com/ultralytics/ultralytics/issues/18027",
+            "https://github.com/nrwl/nx/security/advisories/GHSA-cxm3-wv7p-598c",
+            "https://blog.pypi.org/posts/2024-12-11-ultralytics-attack-analysis/x",
+            "https://blog.pypi.org/other",
             "https://github.com/settings/personal-access-tokens/newer",
         ] {
             assert!(!allowed_link(bad), "{bad}");

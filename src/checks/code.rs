@@ -440,7 +440,18 @@ pub(crate) fn delegated_bypass_unread(r: &Repo) -> bool {
 /// SEC-013: one item per repository with bypassed secrets closed as test values or false positives.
 fn bypassed_closed(c: &Ctx, list: Option<&[BypassedClosed]>) -> Outcome {
     let Some(list) = list else {
-        return Outcome::unknown("The closed secret scanning alerts could not be read with this token. See Coverage.");
+        // Refused, cut off or failed (the collector's gap says which), or an older snapshot.
+        let why = match super::recorded_gap(c.snap, super::AREA_BYPASSED_CLOSED, "") {
+            Some(g) if matches!(g.status, 401 | 403 | 404) => {
+                "The closed secret scanning alerts could not be read with this token (see Coverage).".to_string()
+            }
+            Some(_) => "The closed secret scanning alerts could not be read in full (see Coverage).".to_string(),
+            None => format!(
+                "The closed secret scanning alerts are not in this snapshot, which was {}. Scan again to assess them (see Coverage).",
+                super::OLDER_SHIPSHAPE
+            ),
+        };
+        return Outcome::unknown(why);
     };
     let mut by_repo: BTreeMap<&str, Vec<&BypassedClosed>> = BTreeMap::new();
     for a in list.iter().filter(|a| matches!(a.resolution.as_str(), "used_in_tests" | "false_positive")) {
@@ -593,6 +604,21 @@ mod secret_triage_tests {
         assert_eq!(find(&snap, "SEC-013").status, Status::Unknown);
         // An older snapshot has no gap for it, so Coverage says it is not in the snapshot.
         assert!(checks::derived_gaps(&snap).iter().any(|g| g.area == checks::AREA_BYPASSED_CLOSED));
+        assert!(find(&snap, "SEC-013").note.contains("not in this snapshot"), "{}", find(&snap, "SEC-013").note);
+        // The note follows the gap the collector recorded: refused, or cut off or failed.
+        for (status, says) in
+            [(403, "could not be read with this token"), (502, "could not be read in full"), (0, "could not be read in full")]
+        {
+            let mut read = snap.clone();
+            read.gaps.push(crate::model::Gap {
+                area: checks::AREA_BYPASSED_CLOSED.into(),
+                status,
+                message: "x".into(),
+                ..Default::default()
+            });
+            let note = find(&read, "SEC-013").note;
+            assert!(note.contains(says) && !note.contains("snapshot"), "{status}: {note}");
+        }
         let after = find(&snap, "SEC-001");
         assert_eq!((after.status, after.items.len()), (sec001.status, sec001.items.len()));
         snap.bypassed_closed = Some(vec![]);

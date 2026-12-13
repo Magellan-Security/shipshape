@@ -324,7 +324,7 @@ fn hit_key(hit: &Hit) -> &str {
 
 fn suppression(acceptance: Option<&Acceptance>, id: &str, repo: &str, name: &str) -> Option<Value> {
     let d = acceptance?.decision(id, repo, name)?;
-    Some(json!([{"kind": "external", "status": "accepted", "justification": crate::terminal_line(&d.reason)}]))
+    Some(json!([{"kind": "external", "status": "accepted", "justification": clean(&d.reason)}]))
 }
 
 /// The SARIF log for this run.
@@ -559,7 +559,7 @@ mod tests {
         assert!(!suppressed.is_empty());
         for r in suppressed {
             assert_eq!(r["ruleId"], f.id);
-            assert_eq!(r["suppressions"], json!([{"kind": "external", "status": "accepted", "justification": "Reviewed [ok]"}]));
+            assert_eq!(r["suppressions"], json!([{"kind": "external", "status": "accepted", "justification": "Reviewed (ok)"}]));
         }
     }
 

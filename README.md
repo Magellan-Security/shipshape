@@ -82,7 +82,7 @@ outcome.
 | Incident | Date | Related checks | What Shipshape looks at |
 |---|---|---|---|
 | Ultralytics | 2024-12 | ACT-002 | Pull request text such as a branch name expanded into a workflow script |
-| tj-actions/changed-files | 2025-03 | ACT-004, ACT-001, ACT-017 | Third-party actions used by a tag or branch instead of a commit SHA; privileged workflows that check out pull request code; action versions a published advisory lists as affected |
+| tj-actions/changed-files | 2025-03 | ACT-004, ACT-001 | Third-party actions used by a tag or branch instead of a commit SHA; privileged workflows that check out pull request code |
 | Nx (s1ngularity) | 2025-08 | ACT-002, ACT-005 | Pull request text such as a title expanded into a workflow script; a default workflow token that can write |
 | PostHog (Shai-Hulud 2.0) | 2025-11 | ACT-001 | `pull_request_target` workflows that check out and run pull request code |
 
@@ -131,7 +131,7 @@ make `report.pdf`, so `--no-pdf` skips that step.
 ### Homebrew (builds from source)
 
 This repository is its own tap. The formula builds the latest commit on `main` and installs
-Rust as a build dependency:
+Rust as a build dependency. It needs a recent Homebrew, so run `brew update` first:
 
 ```
 brew tap magellan-security/shipshape https://github.com/Magellan-Security/shipshape
@@ -418,7 +418,9 @@ steps:
 
 The action above does not write SARIF yet, so these steps run the `shipshape` command
 directly: `FULL_COMMIT_SHA` is the commit to build, and `baseline/findings.json` is the
-`findings.json` of an earlier run, for example downloaded from that run's artifact.
+`findings.json` of an earlier run, for example downloaded from that run's artifact. Shipshape
+stops with a usage error, and writes no SARIF, when a `--baseline` file does not exist, so leave
+`--baseline` out of the first run, or add it only when the file is there.
 
 How the results appear:
 
@@ -618,6 +620,7 @@ cargo test                      # unit tests, including the demo organization
 cargo clippy --all-targets -- -D warnings
 cargo run -- demo               # render the report without touching GitHub
 cargo run -- checks --markdown > docs/checks.md
+cargo run -- checks --incidents --markdown > docs/incidents.md
 ```
 
 Checks live in `src/checks/`. A check is a pure function of a snapshot (`src/model.rs`); it

@@ -1988,9 +1988,11 @@ enum Expands {
 }
 
 /// True for a download directory outside the workspace: under the runner's
-/// temporary directory, `/tmp` or (where `~` is expanded) the home directory
-/// but not its `work` folder. An action input does not expand `$RUNNER_TEMP`,
-/// so there it names a folder in the workspace. A `..` can lead back in.
+/// temporary directory, `/tmp` or (where `~` is expanded) a folder in the home
+/// directory other than `work`. The home directory itself holds the workspace
+/// (`~/work/<repo>/<repo>`), so `~` and `~/` are inside it. An action input does
+/// not expand `$RUNNER_TEMP`, so there it names a folder in the workspace. A
+/// `..` can lead back in.
 fn outside_workspace(path: &str, expands: Expands) -> bool {
     let path: String = unquote(path.trim()).chars().filter(|c| !c.is_whitespace()).collect();
     if path.split('/').any(|segment| segment == "..") {
@@ -2000,8 +2002,13 @@ fn outside_workspace(path: &str, expands: Expands) -> bool {
     let expression = path.to_ascii_lowercase();
     under(&expression, "${{runner.temp}}")
         || under(&path, "/tmp")
-        || (expands != Expands::Nothing && under(&path, "~") && !under(&path, "~/work"))
+        || (expands != Expands::Nothing && home_child(&path))
         || (expands == Expands::Shell && (under(&path, "$RUNNER_TEMP") || under(&path, "${RUNNER_TEMP}")))
+}
+
+/// True for `~/<folder>/...` where the first folder named is not `work`.
+fn home_child(path: &str) -> bool {
+    path.strip_prefix("~/").and_then(|rest| rest.split('/').find(|s| !s.is_empty() && *s != ".")).is_some_and(|first| first != "work")
 }
 
 /// True for the workspace itself: no path, `.`, or `${{ github.workspace }}`.
@@ -2181,6 +2188,8 @@ fn commands(flat: &str) -> Vec<&str> {
             }
             '&' if rest.starts_with("&&") => {
                 found.push(&flat[start..i]);
+                // Both characters: a third `&` starts the next command, not an empty slice.
+                chars.next();
                 start = i + 2;
             }
             _ => {}
@@ -3835,7 +3844,7 @@ mod artifact_tests {
         let later = "      - run: |\n          cd $GITHUB_WORKSPACE\n          gh run download 1\n          cd \"$RUNNER_TEMP\"\n";
         assert_eq!(found(&job("workflow_run:", "", later)), vec![(9, 11)]);
         assert_eq!(found(&job("workflow_run:", "", &step("gh run download 1 && cd $RUNNER_TEMP"))), vec![(7, 8)]);
-        // The home directory is outside the workspace, its `work` folder is not.
+        // A folder in the home directory is outside the workspace, its `work` folder is not.
         assert!(found(&job("workflow_run:", "", &step("gh run download 1 -D ~/out"))).is_empty());
         assert_eq!(found(&job("workflow_run:", "", &step("gh run download 1 -D ~/work/r/r/out"))), vec![(7, 8)]);
     }
@@ -3850,6 +3859,27 @@ mod artifact_tests {
         for path in ["${{ runner.temp }}/../work", "/tmp/../home/runner/work/r/r"] {
             assert_eq!(found(&job("workflow_run:", "", &with_path(path))).len(), 1, "{path}");
         }
+        // The home directory holds the workspace, so unpacking into it is not outside.
+        let step = |script: &str| format!("      - run: {script}\n");
+        for path in ["~", "~/", "~/./work/r/r", "~//work/r/r", "$HOME", "/home/runner"] {
+            assert_eq!(found(&job("workflow_run:", "", &with_path(path))).len(), 1, "{path}");
+        }
+        for run in ["gh run download 1 -D ~", "cd ~ && gh run download 1"] {
+            assert_eq!(found(&job("workflow_run:", "", &step(run))).len(), 1, "{run}");
+        }
+        assert!(found(&job("workflow_run:", "", &with_path("~/out"))).is_empty());
+        assert!(found(&job("workflow_run:", "", &step("gh run download 1 -D ~/out"))).is_empty());
+    }
+
+    #[test]
+    fn three_ampersands_do_not_crash_the_analysis() {
+        for line in ["make &&& make", "a &&&& b", "a &&& b && c"] {
+            let text = format!("on: push\njobs:\n  a:\n    steps:\n      - run: {line}\n");
+            analyze(&text);
+        }
+        assert_eq!(commands("a &&& b"), ["a", "& b"]);
+        assert_eq!(commands("a &&&& b"), ["a", "b"]);
+        analyze("on: push\njobs:\n  a:\n    steps:\n      - run: |\n          make &&& \\\n            make\n");
     }
 
     #[test]

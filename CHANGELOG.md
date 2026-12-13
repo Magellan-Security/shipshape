@@ -56,8 +56,11 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   the report for a fictional organization.
 - `shipshape checks` (and `--markdown`, which generates `docs/checks.md`).
 - A live demo report on GitHub Pages, rebuilt from `main` by `.github/workflows/pages.yml`
-  (landing page in `site/`). The demo organization names no real GitHub account: its logins
-  are ones GitHub cannot issue, and its links go to the reserved `github.example` host.
+  (landing page in `site/`). The demo organization, its people and the publishers of its
+  third-party actions use logins GitHub cannot issue; GitHub's own `actions/*` appear as in any
+  workflow. Its links go to the reserved `github.example` host, GitHub's documentation and
+  advisory database, this repository and the sources of the public incidents it cites, and a
+  test fails on any other link.
 - Running without a Rust toolchain: a `Dockerfile` (distroless, non-root) and a HEAD-only
   Homebrew formula in `Formula/`, both building from this repository. Nothing is published.
 - `docs/checks.md` is a check catalogue: one section per check with why it matters, how to fix

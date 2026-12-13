@@ -9,7 +9,7 @@ Shipshape reads the workflow files in `.github/workflows` on each repository's d
 | Incident | Date | Related checks |
 |---|---|---|
 | [Ultralytics](#ultralytics) | 2024-12 | ACT-002 |
-| [tj-actions/changed-files](#tj-actions-changed-files) | 2025-03 | ACT-004, ACT-001, ACT-017 |
+| [tj-actions/changed-files](#tj-actions-changed-files) | 2025-03 | ACT-004, ACT-001 |
 | [Nx (s1ngularity)](#nx-s1ngularity) | 2025-08 | ACT-002, ACT-005 |
 | [PostHog (Shai-Hulud 2.0)](#posthog-shai-hulud) | 2025-11 | ACT-001 |
 
@@ -27,17 +27,15 @@ Sources:
 
 - <https://blog.pypi.org/posts/2024-12-11-ultralytics-attack-analysis/>
 - <https://www.wiz.io/blog/ultralytics-ai-library-hacked-via-github-for-cryptomining>
-- <https://github.com/ultralytics/ultralytics/issues/18027>
 
 <a id="tj-actions-changed-files"></a>
 
 ## tj-actions/changed-files, 2025-03
 
-Attackers pointed the version tags of the `tj-actions/changed-files` action, and before that the `v1` tag of `reviewdog/action-setup`, at malicious commits that printed the calling workflow's secrets into its build log, so workflows that used the actions by tag during the attack ran that code.
+Attackers pointed the version tags of the `tj-actions/changed-files` action, and before that the `v1` tag of `reviewdog/action-setup`, at malicious commits that printed the calling workflow's secrets into its build log, so workflows that used the actions by tag during the attack ran that code; the chain began in another project, where a `pull_request_target` workflow leaked a maintainer's token.
 
 - **ACT-004 · Third-party actions are not pinned to a commit.** The entry point used: workflows referenced the actions by a tag, and the tags were moved to malicious commits. ([source](https://github.com/advisories/GHSA-mrrh-fwg8-r2c3))
 - **ACT-001 · Privileged workflow checks out untrusted pull request code.** The chain began with the same pattern in another project: a `pull_request_target` workflow ran a build file changed by a pull request and leaked a maintainer's token. ([source](https://unit42.paloaltonetworks.com/github-actions-supply-chain-attack/))
-- **ACT-017 · Workflows use an action version that a published advisory lists as affected.** Related: GitHub's advisories for both actions list the versions affected by the attack, and this check lists workflows that use a version an advisory lists as affected. ([source](https://github.com/advisories/GHSA-mrrh-fwg8-r2c3))
 
 Shipshape reads the `uses:` lines of your own workflows, not the code of the actions they call. An action can itself use another action by tag: the reviewdog advisory lists actions that were affected however they were pinned, because they used `reviewdog/action-setup@v1`.
 
@@ -57,12 +55,11 @@ A `pull_request_target` workflow in the Nx repository expanded pull request titl
 - **ACT-002 · Attacker-controlled text is expanded into a workflow script.** The entry point used: a pull request title expanded into a workflow script. ([source](https://nx.dev/blog/s1ngularity-postmortem))
 - **ACT-005 · Workflow token defaults to read and write.** A setting that played a part: the repository's default workflow token could read and write, which let the attacker push a branch and start the publish workflow. ([source](https://nx.dev/blog/s1ngularity-postmortem))
 
-The vulnerable workflow had already been removed from the default branch; the project believes the pull request targeted an older branch that still had it, and `pull_request_target` runs the copy of the workflow on the branch a pull request targets. Shipshape reads workflow files on the default branch only, so fix or remove such a workflow on every branch.
+`pull_request_target` runs the copy of the workflow on the branch a pull request targets, so a vulnerable workflow left on an older branch can still be started after it is fixed on the default branch. Shipshape reads workflow files on the default branch only, so fix or remove such a workflow on every branch.
 
 Sources:
 
 - <https://nx.dev/blog/s1ngularity-postmortem>
-- <https://github.com/nrwl/nx/security/advisories/GHSA-cxm3-wv7p-598c>
 
 <a id="posthog-shai-hulud"></a>
 

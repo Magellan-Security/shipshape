@@ -39,7 +39,6 @@ pub const INCIDENTS: &[Incident] = &[
         sources: &[
             "https://blog.pypi.org/posts/2024-12-11-ultralytics-attack-analysis/",
             "https://www.wiz.io/blog/ultralytics-ai-library-hacked-via-github-for-cryptomining",
-            "https://github.com/ultralytics/ultralytics/issues/18027",
         ],
         checks: &[("ACT-002", "The same pattern as the entry point: a branch name (`github.head_ref`) expanded into a script.", 1)],
         caveat: Some(
@@ -50,7 +49,7 @@ pub const INCIDENTS: &[Incident] = &[
         id: "tj-actions-changed-files",
         name: "tj-actions/changed-files",
         date: "2025-03",
-        summary: "Attackers pointed the version tags of the `tj-actions/changed-files` action, and before that the `v1` tag of `reviewdog/action-setup`, at malicious commits that printed the calling workflow's secrets into its build log, so workflows that used the actions by tag during the attack ran that code.",
+        summary: "Attackers pointed the version tags of the `tj-actions/changed-files` action, and before that the `v1` tag of `reviewdog/action-setup`, at malicious commits that printed the calling workflow's secrets into its build log, so workflows that used the actions by tag during the attack ran that code; the chain began in another project, where a `pull_request_target` workflow leaked a maintainer's token.",
         sources: &[
             "https://github.com/advisories/GHSA-mrrh-fwg8-r2c3",
             "https://github.com/advisories/GHSA-qmg3-hpqr-gqvc",
@@ -64,11 +63,6 @@ pub const INCIDENTS: &[Incident] = &[
                 "The chain began with the same pattern in another project: a `pull_request_target` workflow ran a build file changed by a pull request and leaked a maintainer's token.",
                 3,
             ),
-            (
-                "ACT-017",
-                "Related: GitHub's advisories for both actions list the versions affected by the attack, and this check lists workflows that use a version an advisory lists as affected.",
-                0,
-            ),
         ],
         caveat: Some(
             "Shipshape reads the `uses:` lines of your own workflows, not the code of the actions they call. An action can itself use another action by tag: the reviewdog advisory lists actions that were affected however they were pinned, because they used `reviewdog/action-setup@v1`.",
@@ -79,7 +73,7 @@ pub const INCIDENTS: &[Incident] = &[
         name: "Nx (s1ngularity)",
         date: "2025-08",
         summary: "A `pull_request_target` workflow in the Nx repository expanded pull request titles into a bash script; through it an attacker took a read and write workflow token, ran the publish workflow on a branch whose script sent them the npm token, and published malicious Nx versions to npm.",
-        sources: &["https://nx.dev/blog/s1ngularity-postmortem", "https://github.com/nrwl/nx/security/advisories/GHSA-cxm3-wv7p-598c"],
+        sources: &["https://nx.dev/blog/s1ngularity-postmortem"],
         checks: &[
             ("ACT-002", "The entry point used: a pull request title expanded into a workflow script.", 0),
             (
@@ -89,7 +83,7 @@ pub const INCIDENTS: &[Incident] = &[
             ),
         ],
         caveat: Some(
-            "The vulnerable workflow had already been removed from the default branch; the project believes the pull request targeted an older branch that still had it, and `pull_request_target` runs the copy of the workflow on the branch a pull request targets. Shipshape reads workflow files on the default branch only, so fix or remove such a workflow on every branch.",
+            "`pull_request_target` runs the copy of the workflow on the branch a pull request targets, so a vulnerable workflow left on an older branch can still be started after it is fixed on the default branch. Shipshape reads workflow files on the default branch only, so fix or remove such a workflow on every branch.",
         ),
     },
     Incident {
@@ -194,6 +188,19 @@ mod tests {
             assert_eq!(i.summary.matches(". ").count(), 0, "{}: summary is one sentence", i.id);
             for t in texts(i) {
                 assert!(!t.contains('|') && !t.contains('\n') && !t.contains('<'), "{}: {t}", i.id);
+            }
+        }
+    }
+
+    /// The published demo shows these sources, and it must not link to a real account's pages:
+    /// a source on github.com may only be an advisory in GitHub's database.
+    #[test]
+    fn sources_do_not_link_to_accounts_on_github() {
+        for i in INCIDENTS {
+            for u in i.sources {
+                let host = u.trim_start_matches("https://").split('/').next().unwrap_or_default();
+                assert!(host != "github.com" || u.starts_with("https://github.com/advisories/GHSA-"), "{}: {u}", i.id);
+                assert!(!host.ends_with(".github.com") && !host.ends_with(".github.io"), "{}: {u}", i.id);
             }
         }
     }
