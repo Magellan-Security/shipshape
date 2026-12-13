@@ -50,6 +50,10 @@ Shipshape has not had a release yet. This section describes what is on `main` to
 - `--accept`: a file of accepted risks, each with a reason and an optional expiry date.
 - `--summary-md`: a Markdown job summary for GitHub Actions, without names of repositories or
   people.
+- A composite GitHub Action (`action.yml`): builds Shipshape at the pinned commit, scans with a
+  token only the scan step sees, and with `baseline: last-passing` fails only on what is new or
+  worse than in the last passing run. Uploads nothing in a public repository unless
+  `allow-public` is set. Example in `examples/workflows/shipshape-weekly.yml`.
 - Plan awareness: findings whose fix needs a plan or paid product the organization does not
   have are tagged, for example "Needs GitHub Enterprise Cloud".
 - `--repo` to scope a run, `--api-url` for GitHub Enterprise Server, and `shipshape demo` to see

@@ -47,8 +47,8 @@ jobs:
         run: |
           set -euo pipefail
           expr='$''{{'
-          # The body of every `run:` block: the lines indented deeper than its `run:` key.
-          bodies=$(awk '/^ *run: /{ind=match($0,/[^ ]/); inrun=1; print; next} inrun { if ($0 ~ /^ *$/) {print; next}; if (match($0,/[^ ]/) > ind) {print; next}; inrun=0 }' action.yml)
+          # The body of every `run:` block (also `- run:`): the lines indented deeper than its key.
+          bodies=$(awk '/^ *(- )?run:( |$)/{ind=index($0,"run:"); inrun=1; print; next} inrun { if ($0 ~ /^ *$/) {print; next}; if (match($0,/[^ ]/) > ind) {print; next}; inrun=0 }' action.yml)
           if grep -nF "$expr" <<<"$bodies"; then
             echo "::error file=action.yml::an expression inside a run block; pass it through env: instead"
             exit 1
@@ -76,10 +76,12 @@ jobs:
           baseline: ${{ steps.first.outputs.report-dir }}/findings.json
           fail-on-new: low
           artifact-name: shipshape-action-second
-      - name: Make a baseline for another organization
+      - name: Make a baseline for another organization, and one Shipshape cannot read
         env:
           DIR: ${{ steps.first.outputs.report-dir }}
-        run: jq '.organization = "another-org"' "$DIR/findings.json" >"$RUNNER_TEMP/other-org.json"
+        run: |
+          jq '.organization = "another-org"' "$DIR/findings.json" >"$RUNNER_TEMP/other-org.json"
+          jq '.findings[0] |= del(.id)' "$DIR/findings.json" >"$RUNNER_TEMP/unreadable.json"
       - name: Demo run with that baseline
         id: third
         uses: ./
@@ -88,6 +90,14 @@ jobs:
           baseline: ${{ runner.temp }}/other-org.json
           fail-on-new: low
           artifact-name: shipshape-action-third
+      - name: Demo run with the unreadable baseline
+        id: fourth
+        uses: ./
+        with:
+          demo: true
+          baseline: ${{ runner.temp }}/unreadable.json
+          fail-on-new: low
+          artifact-name: shipshape-action-fourth
       - name: Demo run that trips fail-on
         id: gate
         continue-on-error: true
@@ -106,6 +116,7 @@ jobs:
           DIR: ${{ steps.first.outputs.report-dir }}
           SECOND: ${{ steps.second.outputs.exit-code }}/${{ steps.second.outputs.baseline-status }}/${{ steps.second.outputs.new }}/${{ steps.second.outputs.worse }}
           THIRD: ${{ steps.third.outputs.exit-code }}/${{ steps.third.outputs.baseline-status }}/${{ steps.third.outputs.new }}
+          FOURTH: ${{ steps.fourth.outputs.exit-code }}/${{ steps.fourth.outputs.baseline-status }}/${{ steps.fourth.outputs.new }}
           GATE: ${{ steps.gate.outcome }}
           GATE_CODE: ${{ steps.gate.outputs.exit-code }}/${{ steps.gate.outputs.exit-reason }}
         run: |
@@ -116,6 +127,7 @@ jobs:
           check "first run" "$FIRST" "0/ok/none/"
           check "second run" "$SECOND" "0/used/0/0"
           check "another organization's baseline" "$THIRD" "0/skipped:wrong-organization/"
+          check "unreadable baseline" "$FOURTH" "0/skipped:unreadable/"
           check "fail-on critical" "$GATE" "failure"
           # Composite outputs are expected to survive a failing step; check them when present.
           [[ "$GATE_CODE" == / ]] || check "fail-on critical" "$GATE_CODE" "2/fail-on"

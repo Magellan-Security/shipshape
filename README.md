@@ -203,8 +203,10 @@ steps:
 ```
 
 - **Pin a commit.** Shipshape has no tags or releases yet, so replace `FULL_COMMIT_SHA` with a
-  40-character commit SHA. A pinned commit does not change under you. Dependabot cannot
-  suggest a newer one until there are tags, so update the SHA by hand for now.
+  40-character commit SHA, for example the current one on `main`:
+  `gh api repos/Magellan-Security/shipshape/commits/main --jq .sha`. A pinned commit does not
+  change under you. Dependabot cannot suggest a newer one until there are tags, so update the
+  SHA by hand for now.
 - **The token** is a separate secret (see [Authentication](#authentication)). The workflow's own
   `GITHUB_TOKEN` cannot read an organization, so the action never uses it for the scan; it uses
   `github-token` (by default the workflow's token) only to check whether the repository is
@@ -213,31 +215,63 @@ steps:
   artifacts, and `findings.json` names repositories and what fails in them. In a public
   repository the action uploads nothing, writes no job summary, prints no terminal summary
   and keeps no baseline, unless you set `allow-public: true`.
-- **The baseline.** A finding that is new or worse fails the run, and a failed run is never a
-  baseline, so it keeps failing until it is fixed or listed in an `accept` file. If no baseline
-  can be used (the first run, an expired artifact, a file for another organization or from a
-  newer Shipshape), the log says `no baseline: <reason>`, the run is not compared and
-  `fail-on-new` is not applied; if that run passes, it becomes the next baseline. An item
-  accepted while it was new is in the next baseline too, so it does not fail as new when the
-  acceptance expires. `fail-on` applies to everything, with or without a baseline.
+- **The baseline.** A finding at or above `fail-on-new` that is new or worse fails the run, and
+  a failed run is never a baseline, so the same finding fails the next run too:
+  - A **new** item keeps failing until it is fixed or listed in an `accept` file. An item
+    accepted while it was new is in the next baseline, so it does not fail as new when the
+    acceptance expires.
+  - A **worse** item (more open alerts, a higher severity) keeps failing until it is back at
+    its level in the baseline. An `accept` entry does not stop it: the entry covers what was
+    reviewed, and the change since then was not.
+  - To start again from where things are now, run the workflow once with `baseline: none`. That
+    run is not compared, so it passes unless `fail-on` trips, and it becomes the next baseline.
+    The example workflow has a `reset-baseline` option for this when you run it by hand.
+
+  If no baseline can be used (the first run, an expired artifact, a file for another
+  organization, from a newer Shipshape or one Shipshape cannot read), the log says
+  `no baseline: <reason>`, the run is not compared and `fail-on-new` is not applied; if that
+  run passes, it becomes the next baseline. `fail-on` applies to everything, with or without a
+  baseline.
+- **One artifact name per organization.** An artifact name can be uploaded only once in a
+  workflow run, and the baseline is found by name. If a matrix or several steps scan more than
+  one organization, give each its own `artifact-name`.
 - **Keep artifacts longer than the schedule.** The baseline is an artifact of the last passing
   run, kept `retention-days` (30 by default). Keep it longer than the time between runs.
 - **Scheduled workflows stop.** In a public repository, GitHub disables scheduled workflows after
   60 days without activity in the repository.
 - **Build time.** The first run builds Shipshape, which takes a few minutes on GitHub's hosted
   runners. Later runs restore the build from the Actions cache, which GitHub clears after 7 days
-  without use. Hosted Linux and macOS runners have Rust; a self-hosted runner needs Rust, `jq`
-  and the GitHub CLI.
+  without use. Hosted Linux and macOS runners have Rust; a self-hosted runner needs Rust, `jq`,
+  `unzip` and the GitHub CLI.
+- **github.com only.** The action does not take an API URL, so it cannot scan GitHub
+  Enterprise Server. Run the `shipshape` command with `--api-url` there instead.
 
-Inputs: `organization`, `token`, `fail-on`, `fail-on-new`, `fail-on-unknown`, `accept` (a path),
-`repo` (names separated by spaces or commas), `baseline` (`last-passing`, a path to a
-`findings.json`, or `none`), `artifact-name` (`shipshape-report`; the baseline is uploaded as
-`shipshape-report-baseline`), `retention-days`, `allow-public`, `summary`, `demo` (the
-fictional organization, no token) and `github-token`. Outputs: `score`, `grade`,
-`assessed-percent`, `new`, `worse`, `fixed` (empty when there was no baseline), `exit-code`,
-`exit-reason` (`ok`, `error`, `fail-on`, `fail-on-unknown` or `usage`), `baseline-status`
-(`none`, `used` or `skipped:<reason>`) and `report-dir`. The action fails the step with
-Shipshape's exit status after the summary and uploads.
+| Input | Default | What it does |
+| --- | --- | --- |
+| `organization` | | Organization login to scan. Required unless `demo` is true. |
+| `token` | | Token that can read the organization, e.g. `secrets.SHIPSHAPE_TOKEN`. Required unless `demo` is true. |
+| `fail-on` | | Fail if any check at this severity or above fails. |
+| `fail-on-new` | | Fail if something at this severity or above is new or worse than in the baseline. |
+| `fail-on-unknown` | `false` | Fail if anything could not be assessed. |
+| `accept` | | Path to an accept file. |
+| `repo` | | Only these repositories, separated by spaces or commas. |
+| `baseline` | `last-passing` | `last-passing`, a path to a `findings.json`, or `none`. |
+| `artifact-name` | `shipshape-report` | Report artifact name; the baseline is uploaded as `<name>-baseline`. |
+| `retention-days` | `30` | How long to keep both artifacts. |
+| `allow-public` | `false` | In a public repository, upload and summarise anyway. |
+| `summary` | `true` | Write the job summary. |
+| `demo` | `false` | Use the fictional demo organization; needs no token. |
+| `github-token` | `github.token` | Used only to check visibility and to find and download the baseline. |
+
+| Output | What it holds |
+| --- | --- |
+| `score`, `grade`, `assessed-percent` | The score out of 100, the grade (A to F) and the share of checks assessed. |
+| `new`, `worse`, `fixed` | Counts since the baseline; empty when there was no baseline. |
+| `exit-code`, `exit-reason` | Shipshape's exit status and `ok`, `error`, `fail-on`, `fail-on-unknown` or `usage`. |
+| `baseline-status` | `none`, `used` or `skipped:<reason>`. |
+| `report-dir` | The directory with `report.html`, `findings.json` and `findings.csv`. |
+
+The action fails the step with Shipshape's exit status after the summary and uploads.
 
 Outside the action, `--summary-md FILE` appends a short Markdown summary to `FILE`: the score,
 what changed since `--baseline`, how many risks are accepted, failing checks by severity and the

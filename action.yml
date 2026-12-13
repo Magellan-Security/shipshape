@@ -55,6 +55,8 @@ inputs:
   artifact-name:
     description: >-
       Name of the report artifact. The baseline is uploaded beside it as `<artifact-name>-baseline`.
+      Use a different name for each organization or each use of the action in one workflow: an
+      artifact name can only be uploaded once per run, and the baseline is looked up by name.
     required: false
     default: shipshape-report
   retention-days:
@@ -110,7 +112,7 @@ outputs:
     description: ok, error, fail-on (a --fail-on or --fail-on-new threshold), fail-on-unknown or usage.
     value: ${{ steps.scan.outputs.exit-reason }}
   baseline-status:
-    description: none, used, or skipped:<reason> (e.g. skipped:public-repo, skipped:expired).
+    description: none, used, or skipped:<reason> (e.g. skipped:public-repo, skipped:expired, skipped:unreadable).
     value: ${{ steps.baseline.outputs.status }}
   report-dir:
     description: Directory holding report.html, findings.json and findings.csv (in the runner's temporary directory).
@@ -158,7 +160,9 @@ runs:
           [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || fail "repo: '$name' is not a repository name"
         done
         if [[ "$INPUT_DEMO" == false ]]; then
-          [[ "$INPUT_ORG" =~ ^[A-Za-z0-9-]+$ ]] || fail "organization must be an organization login (letters, digits and '-')"
+          # Like a GitHub login: no leading or trailing '-', so it can never read as an option.
+          [[ "$INPUT_ORG" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]] \
+            || fail "organization must be an organization login (letters, digits and '-', not first or last)"
           [[ "$TOKEN_GIVEN" == true ]] || fail "token is empty. Pass a token that can read the organization, e.g. from a SHIPSHAPE_TOKEN secret (see Authentication in the README)"
         fi
 
@@ -187,16 +191,21 @@ runs:
         fi
 
         # Cache key: what the build depends on. hashFiles() only sees the workspace, and the
-        # action is checked out elsewhere, so hash here.
+        # action is checked out elsewhere, so hash here. The runner image (ImageOS on hosted
+        # runners) and the C library version keep a binary built on a newer image from being
+        # restored on an older one, where it would not start.
         if command -v sha256sum >/dev/null; then sha=(sha256sum); else sha=(shasum -a 256); fi # macOS
+        image="${ImageOS:-self-hosted}"
+        [[ "$image" =~ ^[A-Za-z0-9._-]+$ ]] || image=other
+        libc=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
         cd "$GITHUB_ACTION_PATH"
-        hash=$({ "${sha[@]}" Cargo.lock Cargo.toml; find src assets -type f -print0 | LC_ALL=C sort -z | xargs -0 "${sha[@]}"; } | "${sha[@]}" | cut -c1-32)
+        hash=$({ echo "libc=$libc"; "${sha[@]}" Cargo.lock Cargo.toml; find src assets -type f -print0 | LC_ALL=C sort -z | xargs -0 "${sha[@]}"; } | "${sha[@]}" | cut -c1-32)
 
         report_dir=$(mktemp -d "$RUNNER_TEMP/shipshape-report.XXXXXX")
         {
           echo "share=$share"
           echo "default-branch=$branch"
-          echo "cache-key=shipshape-$RUNNER_OS-$RUNNER_ARCH-$hash"
+          echo "cache-key=shipshape-$RUNNER_OS-$RUNNER_ARCH-$image-$hash"
           echo "report-dir=$report_dir"
         } >>"$GITHUB_OUTPUT"
 
@@ -245,6 +254,7 @@ runs:
         if [[ "$INPUT_DEMO" == true ]]; then expect=acme-demo; else expect="$INPUT_ORG"; fi
         expect=$(tr '[:upper:]' '[:lower:]' <<<"$expect")
         dir=$(mktemp -d "$RUNNER_TEMP/shipshape-baseline.XXXXXX")
+        bin="$RUNNER_TEMP/shipshape/bin/shipshape"
 
         finish() { # status, file, message
           echo "status=$1" >>"$GITHUB_OUTPUT"
@@ -267,6 +277,20 @@ runs:
           fi
           org=$(jq -r '.organization // "" | ascii_downcase' "$file")
           [[ "$org" == "$expect" ]] || skip wrong-organization "$what is for another organization"
+          # Last, let Shipshape itself read it, so this check cannot drift from its parser:
+          # --baseline is read while the arguments are parsed, before anything else runs, and a
+          # file it cannot read is a usage error (64). The demo makes no API calls.
+          local probe
+          probe=$(mktemp -d "$RUNNER_TEMP/shipshape-probe.XXXXXX")
+          env -u GH_TOKEN "$bin" demo --baseline="$file" --out "$probe" --no-open --no-pdf --quiet >/dev/null 2>"$dir/probe.txt"
+          local code=$?
+          rm -rf "$probe"
+          if (( code == 64 )); then
+            # Shipshape's message leaves out values from the file; keep the part after the path.
+            local why
+            why=$(grep -m1 -o '(.*)$' "$dir/probe.txt" | head -c 200)
+            skip unreadable "Shipshape could not read $what${why:+ $why}"
+          fi
           finish used "$file" "Baseline: $what."
         }
 
@@ -301,9 +325,10 @@ runs:
         expired=0
         for run in $runs; do
           gh api -X GET "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" -f name="$want" -f per_page=10 >"$dir/artifacts.json" 2>/dev/null || continue
-          expired=$((expired + $(jq --arg want "$want" '[.artifacts[] | select(.name == $want and .expired)] | length' "$dir/artifacts.json")))
-          id=$(jq -r --arg want "$want" '[.artifacts[] | select(.name == $want and (.expired | not))] | sort_by(.created_at) | last | .id // empty' "$dir/artifacts.json")
-          [[ -n "$id" ]] || continue
+          n=$(jq --arg want "$want" '[(.artifacts // [])[] | select(.name == $want and .expired == true)] | length' "$dir/artifacts.json" 2>/dev/null)
+          [[ "$n" =~ ^[0-9]+$ ]] && expired=$((expired + n))
+          id=$(jq -r --arg want "$want" '[(.artifacts // [])[] | select(.name == $want and .expired == false)] | sort_by(.created_at) | last | .id // empty' "$dir/artifacts.json" 2>/dev/null)
+          [[ "$id" =~ ^[0-9]+$ ]] || continue
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" >"$dir/baseline.zip" 2>/dev/null \
             || skip lookup-failed "could not download the $want artifact of run $run"
           # Extract findings.json only, by name, so nothing else in the archive is written.
@@ -343,9 +368,10 @@ runs:
         args=(--out "$REPORT_DIR" --no-open --no-pdf)
         [[ -n "$INPUT_FAIL_ON" ]] && args+=(--fail-on "$INPUT_FAIL_ON")
         [[ "$INPUT_FAIL_ON_UNKNOWN" == true ]] && args+=(--fail-on-unknown)
-        [[ -n "$INPUT_ACCEPT" ]] && args+=(--accept "$INPUT_ACCEPT")
+        # `--flag=value`, so a value that starts with '-' is never read as an option.
+        [[ -n "$INPUT_ACCEPT" ]] && args+=("--accept=$INPUT_ACCEPT")
         if [[ -n "$BASELINE_FILE" ]]; then
-          args+=(--baseline "$BASELINE_FILE")
+          args+=("--baseline=$BASELINE_FILE")
           [[ -n "$INPUT_FAIL_ON_NEW" ]] && args+=(--fail-on-new "$INPUT_FAIL_ON_NEW")
         elif [[ -n "$INPUT_FAIL_ON_NEW" ]]; then
           echo "::warning title=Shipshape::No baseline ($BASELINE_STATUS), so fail-on-new is not applied this run. If this run passes, it becomes the baseline for the next one."
@@ -366,12 +392,18 @@ runs:
             echo "::error title=Shipshape::token is empty"
             exit 1
           fi
-          for name in ${INPUT_REPO//,/ }; do args+=(--repo "$name"); done
+          for name in ${INPUT_REPO//,/ }; do args+=("--repo=$name"); done
           "$bin" scan "$INPUT_ORG" "${args[@]}"
           code=$?
         fi
         unset SHIPSHAPE_TOKEN
 
+        findings="$REPORT_DIR/findings.json"
+        # Unknown is not a pass: a run that wrote no findings.json assessed nothing.
+        if [[ "$code" == 0 && ! -f "$findings" ]]; then
+          echo "::error title=Shipshape::Shipshape exited 0 but wrote no findings.json"
+          code=1
+        fi
         case "$code" in
           0) reason=ok ;;
           2) reason=fail-on ;;
@@ -379,7 +411,6 @@ runs:
           64) reason=usage ;;
           *) reason=error ;;
         esac
-        findings="$REPORT_DIR/findings.json"
         {
           echo "exit-code=$code"
           echo "exit-reason=$reason"

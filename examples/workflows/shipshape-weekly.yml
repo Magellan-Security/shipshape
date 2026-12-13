@@ -11,14 +11,27 @@
 # - Replace FULL_COMMIT_SHA with the 40-character SHA of the Shipshape commit to run.
 #
 # The first run has no baseline and passes unless fail-on trips. From then on, anything at or
-# above fail-on-new that is new or worse than in the last passing run fails the job, and keeps
-# failing it until it is fixed or listed in an accept file.
+# above fail-on-new that is new or worse than in the last passing run fails the job, and the
+# next runs too, because a failed run never becomes the baseline:
+# - a new item keeps failing until it is fixed or listed in an accept file;
+# - a worse item (more open alerts, a higher severity) keeps failing until it is back at its
+#   baseline level. An accept entry does not stop it.
+# To start again from where things are now, run this workflow by hand with reset-baseline
+# ticked: that run is not compared, passes unless fail-on trips, and becomes the next baseline.
+#
+# Public repositories: GitHub disables scheduled workflows after 60 days without activity in
+# the repository. Keep retention-days longer than the time between runs.
 name: Shipshape
 
 on:
   schedule:
     - cron: "17 6 * * 1" # Mondays at 06:17 UTC
   workflow_dispatch:
+    inputs:
+      reset-baseline:
+        description: Do not compare this run; if it passes, it becomes the new baseline
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -42,6 +55,8 @@ jobs:
           organization: your-org
           token: ${{ secrets.SHIPSHAPE_TOKEN }}
           fail-on-new: high
+          # Scheduled runs have no inputs, so they always use the last passing run.
+          baseline: ${{ inputs.reset-baseline && 'none' || 'last-passing' }}
           # fail-on: critical          # also fail on anything critical, new or not
           # accept: .github/shipshape-accept.json
           # retention-days: 30         # keep longer than the time between runs
