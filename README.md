@@ -22,8 +22,10 @@ Then open `shipshape-reports/acme-demo-*/report.html` in the current folder: the
 fictional organization. [Install](#install) also covers Homebrew and scanning from the
 container.
 
-To scan your own organization, you need [Rust](https://rustup.rs) 1.85 or newer, a C compiler,
-and the [GitHub CLI](https://cli.github.com) to sign in (or [a token](#authentication)).
+To install Shipshape natively and scan your own organization, you need
+[Rust](https://rustup.rs) 1.85 or newer, a C compiler, and the [GitHub CLI](https://cli.github.com)
+to sign in (or [a token](#authentication)). To scan from the container instead, see
+[Docker](#docker-no-rust-needed).
 
 ```
 cargo install --locked --git https://github.com/Magellan-Security/shipshape
@@ -76,14 +78,17 @@ docker build -t shipshape https://github.com/Magellan-Security/shipshape.git
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/out" shipshape demo --no-pdf
 ```
 
-The image is about 60 MB: the binary on a distroless base, with no shell, running as a
-non-root user. Shipshape writes to `/out` in the container, so mount a folder there; the path it
-prints starts with `/out`, which above is the current folder. Keep
-`--user "$(id -u):$(id -g)"` on every run, so the reports belong to you: on Linux the
-image's own user (uid 65532) cannot write into your folder, and the files it wrote would be
-readable by that user only, since Shipshape makes reports owner-only. To build a fixed commit, add `?ref=` and the full 40-character SHA (a short SHA does not
-work): `docker build -t shipshape "https://github.com/Magellan-Security/shipshape.git?ref=SHA"`.
-Build again to update.
+- The image is about 60 MB: the binary on a distroless base, with no shell, running as a
+  non-root user.
+- Shipshape writes to `/out` in the container, so mount a host folder there. The path it prints
+  starts with `/out`, which above is the current folder.
+- Keep `--user "$(id -u):$(id -g)"` on every run, so the reports belong to you. On Linux the
+  image's own user (uid 65532) cannot write into your folder, and Shipshape makes reports
+  readable by their owner only. In Windows PowerShell, where `$(id -u)` does not work, leave
+  `--user` out.
+- To build a fixed commit, add `?ref=` and the full 40-character SHA (a short SHA does not work):
+  `docker build -t shipshape "https://github.com/Magellan-Security/shipshape.git?ref=SHA"`.
+  Build again to update.
 
 To scan an organization, pass the token in from your shell:
 

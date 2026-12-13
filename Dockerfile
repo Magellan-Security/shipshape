@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1
-#
 # Shipshape in a container, built from source. No image is published: build it yourself
 # from the Git repository (see Install in README.md), for example
 #
@@ -12,10 +10,12 @@
 FROM rust:1-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS build
 WORKDIR /src
 COPY . .
-# The runtime image has no shell, so the empty, non-root-owned /out is made here.
+# The runtime image has no shell, so the empty /out is made here, inside /rootfs: COPY of a
+# folder copies what is in it, so only a parent keeps /out's own mode. It is 1777 like /tmp,
+# so any --user can write to it; Shipshape keeps its own folders 0700 and its files 0600.
 RUN cargo build --release --locked \
  && cp target/release/shipshape /shipshape \
- && mkdir -m 0700 /out
+ && mkdir -p /rootfs/out && chmod 1777 /rootfs/out
 
 # distroless cc: glibc and libgcc only, no shell or package manager. The binary links
 # glibc dynamically and carries its own CA roots (webpki-roots), so nothing else is needed.
@@ -27,7 +27,7 @@ LABEL org.opencontainers.image.title="shipshape" \
 COPY --from=build /shipshape /usr/local/bin/shipshape
 # Reports land in /out: mount a host directory there. Without a mount the files are
 # written inside the container and removed with it.
-COPY --from=build --chown=65532:65532 /out /out
+COPY --from=build /rootfs/ /
 WORKDIR /out
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/shipshape"]
