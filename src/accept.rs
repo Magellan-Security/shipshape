@@ -538,6 +538,7 @@ mod tests {
             url: String::new(),
             detail: String::new(),
             reason: String::new(),
+            hits: Vec::new(),
         };
         let gate = crate::Gate { fail_on: None, fail_on_new: Some(Severity::High), fail_on_unknown: false, acceptance: Some(&acceptance) };
         let accepted_new = crate::baseline::Delta { new: vec![change("API")], ..Default::default() };

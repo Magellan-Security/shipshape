@@ -29,6 +29,14 @@ const FIRST_PARTY: &[&str] = &["actions", "github"];
 /// evidence per problem, as `(line, what)`; line 0 is the whole file. Each failing
 /// repository's item gets the first few as `detail` and all of them as `hits`.
 fn workflow_check(c: &Ctx, find: impl Fn(&Repo, &str, &Analysis) -> Vec<(usize, String)>) -> Outcome {
+    workflow_check_keyed(c, |r, path, a| find(r, path, a).into_iter().map(|(line, what)| (line, what, String::new())).collect())
+}
+
+/// [`workflow_check`] for a check whose `what` depends on more than the finding itself
+/// (the repository's visibility, the workflow's other triggers): `find` also returns a
+/// fixed `key` for each problem, so its code scanning alert is still matched when that
+/// context changes.
+fn workflow_check_keyed(c: &Ctx, find: impl Fn(&Repo, &str, &Analysis) -> Vec<(usize, String, String)>) -> Outcome {
     let found: RefCell<HashMap<String, Vec<Hit>>> = RefCell::default();
     let mut out = c.each_repo("No repositories with Actions enabled have workflow files.", |r| {
         // Workflows cannot run where Actions is switched off.
@@ -45,9 +53,9 @@ fn workflow_check(c: &Ctx, find: impl Fn(&Repo, &str, &Analysis) -> Vec<(usize, 
         let mut structured = Vec::new();
         for (path, analysis) in files {
             let short = path.rsplit('/').next().unwrap_or(path);
-            for (line, what) in find(r, path, analysis) {
+            for (line, what, key) in find(r, path, analysis) {
                 hits.push(if line == 0 { format!("{short}: {what}") } else { format!("{short}:{line} {what}") });
-                structured.push(Hit { path: path.clone(), line, what });
+                structured.push(Hit { path: path.clone(), line, what, key });
             }
         }
         if hits.is_empty() {
@@ -611,7 +619,7 @@ fn fork_pr_approval(c: &Ctx) -> Outcome {
 fn untrusted_checkouts(c: &Ctx) -> Outcome {
     let dotcom = crate::github::is_dotcom(&c.snap.api_url);
     let (refused, blocked) = (Cell::new(0), Cell::new(0));
-    let mut out = workflow_check(c, |r, _, a| {
+    let mut out = workflow_check_keyed(c, |r, _, a| {
         // With a lockfile, or where there may be one, an older actions/checkout than `uses:` names can run.
         let unlocked = r.files.as_ref().is_some_and(|f| f.actions_lock == Some(false));
         let counts = |l: &&usize| !(dotcom && unlocked && a.refused_checkouts.binary_search(l).is_ok());
@@ -631,7 +639,8 @@ fn untrusted_checkouts(c: &Ctx) -> Outcome {
                 ""
             }
         };
-        lines.into_iter().map(|l| (*l, format!("{what}{}", note(l)))).collect()
+        // The text names the triggers and whether GitHub blocks them; the finding is the checkout.
+        lines.into_iter().map(|l| (*l, format!("{what}{}", note(l)), "checkout of pull request code".to_string())).collect()
     });
     if blocked.get() > 0 {
         let these = plural(blocked.get(), "workflow listed here has", "workflows listed here have");

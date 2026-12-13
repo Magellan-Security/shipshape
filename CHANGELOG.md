@@ -50,6 +50,12 @@ Shipshape has not had a release yet. This section describes what is on `main` to
 - `--accept`: a file of accepted risks, each with a reason and an optional expiry date.
 - `--summary-md`: a Markdown job summary for GitHub Actions, without names of repositories or
   people.
+- `--sarif FILE` (and `--sarif-anchor PATH`): the findings as SARIF 2.1.0 for GitHub code
+  scanning or another SARIF reader, from `scan`, `report` and `demo`. Checks that could not be
+  fully assessed appear as notes under the rule `SHIP-COVERAGE`, accepted risks carry a
+  suppression, and with `--baseline` items that could not be confirmed keep their results.
+- `findings.json`: an item of a workflow check lists every place it was found as `hits`, and
+  what a run could not confirm counts as failing when its file is the next `--baseline`.
 - Plan awareness: findings whose fix needs a plan or paid product the organization does not
   have are tagged, for example "Needs GitHub Enterprise Cloud".
 - `--repo` to scope a run, `--api-url` for GitHub Enterprise Server, and `shipshape demo` to see

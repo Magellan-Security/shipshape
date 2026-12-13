@@ -104,7 +104,9 @@ time the data was collected (`--out DIR` picks another):
   a `baseline` section listing what is new, worse, fixed and could not be confirmed, and with
   `--accept` an `acceptance` section listing what the accept file covers, what expired and any
   warnings. An item of a workflow check also lists every place it was found, as `hits`
-  (`path`, `line`, `what`).
+  (`path`, `line`, `what`, and a fixed `key` where `what` also describes the surroundings), and
+  so does an item the comparison could not confirm. A later `--baseline` counts those
+  unconfirmed items as still failing until a run can see them.
 - `findings.csv`: one row per failing item for spreadsheets and trackers; cells that a
   spreadsheet would run as a formula are prefixed with `'`. With `--accept`, the `accepted`
   column is `yes` or `expired`, and the reason and date come from the matching entry, expired
@@ -234,7 +236,8 @@ access**:
 - Anyone with write access to the repository can see its code scanning alerts, and these alerts
   describe the whole organization's weak points.
 - Code scanning on a private repository needs GitHub Code Security, a paid product. It is free on
-  public repositories, but there the alerts, workflow logs and artifacts are public too.
+  public repositories, but there the workflow logs, artifacts and alerts shown on pull requests
+  are public (the list of alerts still needs write access).
 
 ```yaml
 permissions:
@@ -276,8 +279,9 @@ How the results appear:
   `SHIP-COVERAGE`, which closes once the data can be read; the Coverage gaps are also listed in
   the run's `toolExecutionNotifications`, which GitHub ignores. When data cannot be read, findings
   in it are missing and their alerts would close as fixed. With `--baseline`, Shipshape keeps
-  those results in the file, marked "not confirmed this run"; without it, Shipshape prints a
-  warning.
+  those results in the file, marked "not confirmed this run". This holds run after run when each
+  run's `findings.json` is the next run's baseline: what a run could not confirm counts as failing
+  in the next comparison. Without `--baseline`, Shipshape prints a warning.
 - **Alerts are matched across runs** by a fingerprint of the check, repository and item (for a
   workflow, the file and what was found there, not the line number), so editing a file does not
   reopen them.

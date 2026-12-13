@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::accept::Acceptance;
-use crate::baseline::{self, Delta, Prior};
+use crate::baseline::Delta;
 use crate::checks::{self, Audit, Check, Finding, Hit, Severity, Status};
 use crate::model::Snapshot;
 
@@ -47,7 +47,6 @@ pub struct Input<'a> {
     /// The anchor path, already checked and encoded by [`parse_anchor`].
     pub anchor: &'a str,
     pub delta: Option<&'a Delta>,
-    pub prior: Option<&'a Prior>,
     pub acceptance: Option<&'a Acceptance>,
 }
 
@@ -70,7 +69,20 @@ pub fn parse_anchor(path: &str) -> Result<String, String> {
     if path.chars().any(|c| c.is_control() || matches!(c, '?' | '#' | '%')) {
         return bad("the anchor path must not contain control characters, `?`, `#` or `%`");
     }
-    Ok(path.replace(' ', "%20"))
+    Ok(encode_path(path))
+}
+
+/// Percent-encodes everything but unreserved characters, sub-delimiters, `:`, `@` and `/`.
+fn encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// The anchor when `--sarif-anchor` is not given: the running workflow's file from
@@ -253,7 +265,7 @@ impl Results<'_> {
             props["shipshape/item"] = json!(name);
         }
         if !t.url.is_empty() {
-            props["shipshape/url"] = json!(t.url);
+            props["shipshape/url"] = json!(crate::terminal_line(t.url));
         }
         let who = match (repo.is_empty(), name.is_empty()) {
             (true, true) => format!("organization {}", clean(&self.org)),
@@ -270,7 +282,7 @@ impl Results<'_> {
                     props["shipshape/line"] = json!(hit.line);
                 }
                 let place = if hit.line > 0 { format!("{repo}/{path}:{}", hit.line) } else { format!("{repo}/{path}:") };
-                let key = vec![id.to_string(), lower.0, lower.1, hit.path.clone(), hit.what.clone(), occurrence.to_string()];
+                let key = vec![id.to_string(), lower.0, lower.1, hit.path.clone(), hit_key(hit).to_string(), occurrence.to_string()];
                 (format!("{title}: {place} {what}"), key)
             }
             None => {
@@ -291,11 +303,20 @@ impl Results<'_> {
         }
         let mut count: HashMap<(&str, &str), usize> = HashMap::new();
         for hit in hits {
-            let n = count.entry((hit.path.as_str(), hit.what.as_str())).or_default();
+            let n = count.entry((hit.path.as_str(), hit_key(hit))).or_default();
             let target = Target { hit: Some((hit, *n)), ..t };
             *n += 1;
             extra(self.item(id, title, sev, &target));
         }
+    }
+}
+
+/// What a hit is, for its fingerprint: never its line, and not the context `what` mentions.
+fn hit_key(hit: &Hit) -> &str {
+    if hit.key.is_empty() {
+        &hit.what
+    } else {
+        &hit.key
     }
 }
 
@@ -306,7 +327,7 @@ fn suppression(acceptance: Option<&Acceptance>, id: &str, repo: &str, name: &str
 
 /// The SARIF log for this run.
 pub fn render(input: &Input) -> Value {
-    let Input { snap, audit, anchor, delta, prior, acceptance } = *input;
+    let Input { snap, audit, anchor, delta, acceptance } = *input;
     let org = snap.org.get("login").and_then(|v| v.as_str()).unwrap_or("organization").to_string();
     let all = checks::all();
     let mut rules: Vec<Value> = all.iter().map(rule).collect();
@@ -330,14 +351,14 @@ pub fn render(input: &Input) -> Value {
     }
 
     // Failing in the baseline and not confirmed either way now: without a result, GitHub
-    // would close the alert as fixed.
+    // would close the alert as fixed. The baseline carries these forward run after run
+    // while the data stays unreadable (see `baseline::parse`).
     for c in delta.map(|d| d.unconfirmed.as_slice()).unwrap_or_default() {
         let Some(check) = all.iter().find(|k| k.id == c.id) else { continue };
-        let hits = prior.map(|p| prior_hits(p, &c.id, &c.repo, &c.name)).unwrap_or_default();
         let suffix = " (not confirmed this run: data could not be read)";
         let t = Target { repo: &c.repo, name: &c.name, url: &c.url, detail: &c.detail, hit: None, suffix };
         let status = |r: &mut Value| r["properties"]["shipshape-status"] = json!("not confirmed this run");
-        results.items(check.id, check.title, c.severity, t, &hits, &status);
+        results.items(check.id, check.title, c.severity, t, &c.hits, &status);
     }
 
     for f in audit.findings.iter().filter(|f| not_fully_assessed(f)) {
@@ -393,18 +414,6 @@ fn not_fully_assessed(f: &Finding) -> bool {
     f.status == Status::Unknown || f.unknown > 0
 }
 
-/// The hits an earlier findings.json recorded for an item.
-fn prior_hits(prior: &Prior, id: &str, repo: &str, name: &str) -> Vec<Hit> {
-    let want = baseline::key(id, repo, name);
-    prior
-        .findings
-        .iter()
-        .find(|f| f.id == id)
-        .and_then(|f| f.items.iter().find(|i| baseline::key(&f.id, &i.repo, &i.name) == want))
-        .map(|i| i.hits.clone())
-        .unwrap_or_default()
-}
-
 /// Warnings for the terminal about how GitHub will treat this file.
 pub fn warnings(input: &Input, log: &Value, bytes: usize) -> Vec<String> {
     let mut out = Vec::new();
@@ -439,7 +448,7 @@ mod tests {
 
     fn sarif(snap: &Snapshot, acceptance: Option<&Acceptance>) -> Value {
         let audit = checks::run(snap);
-        render(&Input { snap, audit: &audit, anchor: DEFAULT_ANCHOR, delta: None, prior: None, acceptance })
+        render(&Input { snap, audit: &audit, anchor: DEFAULT_ANCHOR, delta: None, acceptance })
     }
 
     fn results(log: &Value) -> &Vec<Value> {
@@ -498,7 +507,7 @@ mod tests {
 
     #[test]
     fn a_line_moving_does_not_change_a_hit_fingerprint() {
-        let hit = |line| Hit { path: ".github/workflows/ci.yml".into(), line, what: "`x`".into() };
+        let hit = |line| Hit { path: ".github/workflows/ci.yml".into(), line, what: "`x`".into(), key: String::new() };
         let fp = |h: &Hit| {
             let mut r = Results { org: "o".into(), anchor: DEFAULT_ANCHOR, index: HashMap::new(), seen: HashSet::new(), out: vec![] };
             let t = Target { repo: "r", name: "r", url: "", detail: "", hit: None, suffix: "" };
@@ -562,41 +571,72 @@ mod tests {
         assert_eq!(gaps.as_array().unwrap().len(), snap.gaps.len());
     }
 
+    /// A run's findings.json, read back as the next run's baseline.
+    fn findings_of(snap: &Snapshot, audit: &Audit, delta: Option<&Delta>) -> crate::baseline::Prior {
+        let text = serde_json::to_string(&crate::findings_json(snap, audit, delta, None)).unwrap();
+        crate::baseline::parse(&text, "last/findings.json").unwrap()
+    }
+
+    fn failing_fingerprints(log: &Value) -> HashSet<String> {
+        results(log)
+            .iter()
+            .filter(|r| r["ruleId"] != COVERAGE_RULE)
+            .map(|r| r["partialFingerprints"]["primaryLocationLineHash"].as_str().unwrap().to_string())
+            .collect()
+    }
+
     #[test]
-    fn unconfirmed_items_keep_their_alerts() {
-        let snap = demo();
-        let audit = checks::run(&snap);
-        let f = audit.failed().find(|f| f.items.iter().any(|i| !i.hits.is_empty())).unwrap();
-        let item = f.items.iter().find(|i| !i.hits.is_empty()).unwrap();
-        let mut findings = serde_json::to_value(&audit.findings).unwrap();
-        let prior_json = json!({"tool": "shipshape", "format": 1, "organization": "x", "findings": findings.take()});
-        let prior = baseline::parse(&prior_json.to_string(), "prior.json").unwrap();
-        let change = baseline::Change {
-            id: f.id.into(),
-            title: f.title.into(),
-            severity: f.severity,
-            repo: item.repo.clone(),
-            name: item.name.clone(),
-            url: String::new(),
-            detail: item.detail.clone(),
-            reason: String::new(),
+    fn unread_data_keeps_its_alerts_run_after_run() {
+        let first = demo();
+        let before = failing_fingerprints(&sarif(&first, None));
+        // From the second run on, web-app's workflow files cannot be read. Each run's
+        // findings.json is the next run's baseline, as in the README's CI setup.
+        let mut unread = crate::demo::snapshot();
+        unread.repos.iter_mut().find(|r| r.name == "web-app").unwrap().workflows = None;
+        checks::add_derived_gaps(&mut unread);
+        let mut baseline = findings_of(&first, &checks::run(&first), None);
+        for run in 2..=4 {
+            let audit = checks::run(&unread);
+            let delta = crate::baseline::compare(&baseline, &audit, &unread);
+            assert!(delta.new.is_empty() && delta.fixed.is_empty(), "run {run}: {delta:?}");
+            assert!(delta.unconfirmed.iter().any(|c| !c.hits.is_empty()), "run {run}: the hits are carried");
+            let log = render(&Input { snap: &unread, audit: &audit, anchor: DEFAULT_ANCHOR, delta: Some(&delta), acceptance: None });
+            let now = failing_fingerprints(&log);
+            let closed: Vec<&String> = before.difference(&now).collect();
+            assert!(closed.is_empty(), "run {run} would close {closed:?} as fixed");
+            let kept: Vec<&Value> =
+                results(&log).iter().filter(|r| r["properties"]["shipshape-status"] == "not confirmed this run").collect();
+            assert!(kept.iter().any(|r| r["properties"]["shipshape/path"].is_string()), "run {run}: one result per hit");
+            for r in kept {
+                assert!(r["message"]["text"].as_str().unwrap().ends_with("(not confirmed this run: data could not be read)"));
+            }
+            baseline = findings_of(&unread, &audit, Some(&delta));
+        }
+        // Readable again and still failing: nothing is new, fixed or unconfirmed.
+        let delta = crate::baseline::compare(&baseline, &checks::run(&first), &first);
+        assert!(delta.is_empty(), "{delta:?}");
+    }
+
+    #[test]
+    fn a_hit_keeps_its_fingerprint_when_its_context_changes() {
+        let act001 = |snap: &Snapshot| -> Vec<(String, String)> {
+            let log = sarif(snap, None);
+            results(&log)
+                .iter()
+                .filter(|r| r["ruleId"] == "ACT-001")
+                .map(|r| (r["partialFingerprints"]["primaryLocationLineHash"].to_string(), r["message"]["text"].to_string()))
+                .collect()
         };
-        let delta = Delta { unconfirmed: vec![change], ..Default::default() };
-        // As if the item were not failing now: drop it from this run.
-        let mut now = audit.clone();
-        for g in now.findings.iter_mut().filter(|g| g.id == f.id) {
-            g.items.retain(|i| i.repo != item.repo);
-        }
-        let input = Input { snap: &snap, audit: &now, anchor: DEFAULT_ANCHOR, delta: Some(&delta), prior: Some(&prior), acceptance: None };
-        let log = render(&input);
-        let kept: Vec<&Value> = results(&log).iter().filter(|r| r["properties"]["shipshape-status"] == "not confirmed this run").collect();
-        assert_eq!(kept.len(), item.hits.len());
-        let before = sarif(&snap, None);
-        let fp = |r: &Value| r["partialFingerprints"]["primaryLocationLineHash"].clone();
-        for r in kept {
-            assert!(r["message"]["text"].as_str().unwrap().ends_with("(not confirmed this run: data could not be read)"));
-            assert!(results(&before).iter().any(|b| fp(b) == fp(r)), "same fingerprint as when it failed");
-        }
+        let mut snap = demo();
+        let before = act001(&snap);
+        assert!(before.iter().any(|(_, text)| text.contains("GitHub blocks")), "{before:?}");
+        // Made private, the repository loses GitHub's default block, and the text changes.
+        let repo = checks::run(&snap).findings.iter().find(|f| f.id == "ACT-001").unwrap().items[0].repo.clone();
+        snap.repos.iter_mut().find(|r| r.name == repo).unwrap().visibility = "private".into();
+        let after = act001(&snap);
+        assert_ne!(before, after);
+        let fps = |v: &[(String, String)]| v.iter().map(|(f, _)| f.clone()).collect::<Vec<_>>();
+        assert_eq!(fps(&before), fps(&after));
     }
 
     #[test]
@@ -626,6 +666,7 @@ mod tests {
             assert!(parse_anchor(bad).is_err(), "{bad}");
         }
         assert_eq!(parse_anchor(".github/workflows/my scan.yml").unwrap(), ".github/workflows/my%20scan.yml");
+        assert_eq!(parse_anchor(".github/workflows/a<b>\"{é}.yml").unwrap(), ".github/workflows/a%3Cb%3E%22%7B%C3%A9%7D.yml");
         assert_eq!(default_anchor(Some("acme/sec/.github/workflows/audit.yml@refs/heads/main")), ".github/workflows/audit.yml");
         assert_eq!(default_anchor(Some("garbage")), DEFAULT_ANCHOR);
         assert_eq!(default_anchor(None), DEFAULT_ANCHOR);

@@ -88,7 +88,10 @@ mod closed_stdout {
         assert_eq!(mode, 0o600);
         assert!(stderr.contains("--baseline"), "warns that unread data may close alerts: {stderr}");
 
-        let result = run(&["demo", "--no-pdf", "--sarif", file.to_str().unwrap(), "--sarif-anchor", "../x"]);
+        // --no-open and --out, so a regression neither opens a browser nor writes into the repository.
+        let r = out.join("r").to_str().unwrap().to_string();
+        let result = run(&["demo", "--no-open", "--no-pdf", "--out", &r, "--sarif", file.to_str().unwrap(), "--sarif-anchor", "../x"]);
+        let _ = std::fs::remove_dir_all(&out);
         assert_eq!(result.status.code(), Some(64), "a bad anchor is a usage error");
     }
 }

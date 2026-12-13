@@ -160,6 +160,10 @@ pub struct Hit {
     pub line: usize,
     /// What was found there, as the detail text words it.
     pub what: String,
+    /// What the finding is, when `what` also describes its surroundings (which can change
+    /// while the finding stays). Empty means `what`. SARIF fingerprints use it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub key: String,
 }
 
 #[derive(Debug, Clone)]

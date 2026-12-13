@@ -302,14 +302,7 @@ fn finish(snap: &Snapshot, out: &OutputArgs, api_calls: Option<usize>, save_snap
     if let Some(path) = &out.sarif {
         let workflow_ref = std::env::var("GITHUB_WORKFLOW_REF").ok();
         let anchor = out.sarif_anchor.clone().unwrap_or_else(|| sarif::default_anchor(workflow_ref.as_deref()));
-        let input = sarif::Input {
-            snap,
-            audit: &audit,
-            anchor: &anchor,
-            delta: delta.as_ref(),
-            prior: out.baseline.as_ref(),
-            acceptance: acceptance.as_ref(),
-        };
+        let input = sarif::Input { snap, audit: &audit, anchor: &anchor, delta: delta.as_ref(), acceptance: acceptance.as_ref() };
         let log = sarif::render(&input);
         let text = serde_json::to_string(&log)?;
         write_private(path, text.as_bytes())?;
@@ -811,6 +804,7 @@ mod tests {
             url: String::new(),
             detail: String::new(),
             reason: String::new(),
+            hits: Vec::new(),
         }
     }
 

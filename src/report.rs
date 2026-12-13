@@ -1573,6 +1573,7 @@ mod tests {
             url: url.into(),
             detail: String::new(),
             reason: String::new(),
+            hits: Vec::new(),
         }
     }
 
