@@ -23,6 +23,10 @@ pub struct Prior {
     #[serde(default)]
     pub collected_at: String,
     pub findings: Vec<PriorFinding>,
+    /// The earlier run's own comparison with its baseline. Only what it could not confirm
+    /// is read, and [`parse`] folds that into `findings`.
+    #[serde(default)]
+    pub baseline: Option<PriorDelta>,
     /// The path it was read from, for error messages only. Never written to any output.
     #[serde(skip)]
     pub source: String,
@@ -51,6 +55,28 @@ pub struct PriorItem {
     pub detail: String,
     #[serde(default)]
     pub url: String,
+    /// A workflow check's places in workflow files (missing in older files). `--sarif`
+    /// uses them to keep the alerts for an item it could not confirm this run.
+    #[serde(default)]
+    pub hits: Vec<checks::Hit>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PriorDelta {
+    #[serde(default)]
+    pub unconfirmed: Vec<PriorChange>,
+}
+
+/// An item the earlier run could not confirm, as its `baseline.unconfirmed` lists it.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PriorChange {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub severity: String,
+    #[serde(flatten)]
+    pub item: PriorItem,
 }
 
 /// What changed since the baseline.
@@ -76,6 +102,10 @@ pub struct Change {
     pub detail: String,
     /// Why it is listed (worse / unconfirmed / check added), plain words.
     pub reason: String,
+    /// For an unconfirmed item of a workflow check: the places the baseline found it, so
+    /// `--sarif` keeps each one's alert, and the next run can carry them forward again.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hits: Vec<checks::Hit>,
 }
 
 impl Delta {
@@ -130,7 +160,39 @@ pub fn parse(text: &str, source: &str) -> Result<Prior, String> {
         return Err(newer(u64::from(prior.format)));
     }
     prior.source = source.to_string();
+    carry_unconfirmed(&mut prior);
     Ok(prior)
+}
+
+/// What the earlier run could not confirm was failing as far as anyone knows, so it
+/// counts as failing in the baseline. Otherwise, with each run's findings.json the next
+/// run's baseline, an item that stays unreadable is unconfirmed once and then forgotten:
+/// gone from the comparison, and its code scanning alert closed as fixed.
+fn carry_unconfirmed(prior: &mut Prior) {
+    let Some(carried) = prior.baseline.take() else { return };
+    for c in carried.unconfirmed {
+        let at = match prior.findings.iter().position(|f| f.id == c.id) {
+            Some(at) => at,
+            None => {
+                let (id, title, severity) = (c.id.clone(), c.title.clone(), c.severity.clone());
+                prior.findings.push(PriorFinding { id, title, severity, status: String::new(), items: vec![] });
+                prior.findings.len() - 1
+            }
+        };
+        let f = &mut prior.findings[at];
+        if f.status != "fail" {
+            // Unknown or not failing then: its items, if any, are not failing ones.
+            f.status = "fail".into();
+            f.items.clear();
+        } else if f.items.is_empty() {
+            // Failing as an organization setting: keep that key next to the item.
+            f.items.push(PriorItem::default());
+        }
+        if f.severity.is_empty() {
+            f.severity = c.severity;
+        }
+        f.items.push(c.item);
+    }
 }
 
 /// serde's "invalid type" and "invalid value" messages quote the value they found,
@@ -226,6 +288,7 @@ pub fn compare(prior: &Prior, audit: &Audit, snap: &Snapshot) -> Delta {
                 url: url.to_string(),
                 detail: detail.to_string(),
                 reason,
+                hits: Vec::new(),
             };
             let Some(before) = before else {
                 delta.new.push(change("check added since the baseline".into()));
@@ -284,6 +347,7 @@ pub fn compare(prior: &Prior, audit: &Audit, snap: &Snapshot) -> Delta {
                 url: item.url,
                 detail: item.detail,
                 reason: reason.to_string(),
+                hits: if fixed { Vec::new() } else { item.hits },
             };
             if fixed {
                 delta.fixed.push(change);
@@ -359,15 +423,55 @@ mod tests {
         prior.findings.iter_mut().find(|f| f.id == id).unwrap()
     }
 
+    /// findings.json gains keys over time (`incidents` on each finding); a baseline ignores them.
+    #[test]
+    fn findings_with_incidents_load_as_a_baseline() {
+        let snap = crate::demo::snapshot();
+        let json = crate::findings_json(&snap, &checks::run(&snap), None, None);
+        let act004 = json["findings"].as_array().unwrap().iter().find(|f| f["id"] == "ACT-004").unwrap();
+        assert_eq!(act004["incidents"], serde_json::json!(["tj-actions-changed-files"]));
+        let passing = json["findings"].as_array().unwrap().iter().find(|f| f["status"] == "pass").unwrap();
+        assert_eq!(passing["incidents"], serde_json::json!([]));
+        let prior = parse(&json.to_string(), "findings.json").unwrap();
+        assert_eq!(prior.findings.len(), json["findings"].as_array().unwrap().len());
+    }
+
     #[test]
     fn identical_runs_have_no_changes() {
         let snap = demo::snapshot();
         let prior = prior_of(&snap);
         assert_eq!(prior.format, FINDINGS_FORMAT);
-        assert_eq!(prior.organization, "acme-demo");
+        assert_eq!(prior.organization, "acme_fictional");
         let delta = compare(&prior, &checks::run(&snap), &snap);
         assert!(delta.is_empty(), "{delta:?}");
         assert_eq!(delta.since, snap.collected_at);
+    }
+
+    #[test]
+    fn what_a_baseline_could_not_confirm_still_counts_as_failing() {
+        let snap = demo::snapshot();
+        let mut file = crate::findings_json(&snap, &checks::run(&snap), None, None);
+        // The earlier run could assess neither of these, and listed them as not confirmed.
+        for f in file["findings"].as_array_mut().unwrap().iter_mut().filter(|f| f["id"] == "IAM-001" || f["id"] == "IAM-002") {
+            f["status"] = json!("unknown");
+            f["items"] = json!([]);
+        }
+        file["baseline"] = json!({"unconfirmed": [
+            {"id": "IAM-001", "severity": "high", "repo": "", "name": ""},
+            {"id": "IAM-002", "severity": "high", "repo": "", "name": "sam_fictional"},
+            {"id": "IAM-002", "severity": "high", "repo": "", "name": "contractor_fictional"},
+        ]});
+        let prior = parse(&file.to_string(), "last/findings.json").unwrap();
+        // Failing now, as before the gap: not new.
+        assert!(compare(&prior, &checks::run(&snap), &snap).is_empty());
+        // Still unreadable: still not confirmed, not forgotten.
+        let mut unread = checks::run(&snap);
+        for f in unread.findings.iter_mut().filter(|f| f.id == "IAM-001" || f.id == "IAM-002") {
+            f.status = Status::Unknown;
+            f.items.clear();
+        }
+        let delta = compare(&prior, &unread, &snap);
+        assert_eq!(keys(&delta.unconfirmed).len(), 3, "{delta:?}");
     }
 
     #[test]
@@ -376,8 +480,8 @@ mod tests {
         let expected = [
             ("IAM-001", "", ""),
             ("IAM-006", "", ""),
-            ("IAM-002", "", "sam-demo"),
-            ("IAM-002", "", "contractor-demo"),
+            ("IAM-002", "", "sam_fictional"),
+            ("IAM-002", "", "contractor_fictional"),
             ("SEC-001", "web-app", "web-app"),
         ];
         let delta = compare(&prior_of(&demo), &checks::run(&fixed), &fixed);
@@ -585,7 +689,7 @@ mod tests {
 
     #[test]
     fn parse_baseline_validates() {
-        let good = json!({"tool": "shipshape", "organization": "acme-demo", "findings": [], "extra": {"later": 1}});
+        let good = json!({"tool": "shipshape", "organization": "acme_fictional", "findings": [], "extra": {"later": 1}});
         let prior = parse(&good.to_string(), "a.json").expect("missing format and unknown keys are fine");
         assert_eq!(prior.format, 0);
         assert_eq!(prior.source, "a.json");
@@ -599,7 +703,7 @@ mod tests {
         assert_eq!(parse(&newer.to_string(), "a.json").unwrap_err(), "a.json uses findings format 2; this version reads format 1 or older");
 
         // A newer format whose shape changed still gets the format message.
-        let reshaped = json!({"tool": "shipshape", "format": 3, "organization": "acme-demo", "results": []});
+        let reshaped = json!({"tool": "shipshape", "format": 3, "organization": "acme_fictional", "results": []});
         assert!(parse(&reshaped.to_string(), "a.json").unwrap_err().contains("uses findings format 3"));
         let foreign = json!({"tool": "scoutsuite", "provider": "aws"});
         assert_eq!(parse(&foreign.to_string(), "a.json").unwrap_err(), "a.json was not written by Shipshape");
@@ -632,6 +736,7 @@ mod tests {
             url: String::new(),
             detail: String::new(),
             reason: String::new(),
+            hits: Vec::new(),
         };
         let delta = Delta {
             new: vec![c("BP-001", "Web-App", "Web-App"), c("ORG-001", "", ""), c("SEC-002", "api", "api")],

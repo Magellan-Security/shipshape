@@ -27,8 +27,15 @@ cargo test
 which is the quickest way to see a change to the report. When you work on Shipshape, test
 against the demo and unit tests, or against an organization you own.
 
-If you add a check or change a check's title, severity, area, or text, regenerate the check list
-and commit it with your change (CI fails if it is out of date):
+The same demo report is published at <https://magellan-security.github.io/shipshape/demo/>.
+`.github/workflows/pages.yml` renders it from `main` after every change to `src/`, `assets/`
+or `site/`, so nothing rendered is committed. `site/` holds the landing page, and
+`sh site/build.sh target/debug/shipshape /tmp/site` builds the whole site locally (CI runs it
+too). The demo is public: its accounts use logins GitHub cannot issue, its links go to the
+reserved `github.example` host, and a test fails if the report links to anything else.
+
+If you add a check or change a check's title, severity, area, or text, regenerate the check
+catalogue and commit it with your change (CI fails if it is out of date):
 
 ```
 cargo run -- checks --markdown > docs/checks.md
@@ -53,7 +60,29 @@ calls the network. A new check needs:
   default so that snapshots written by an older Shipshape still load (they report the new data
   as missing under Coverage rather than as a pass);
 - text that says what is wrong, why it matters and how to fix it, and an `https://` reference,
-  preferably GitHub's documentation.
+  preferably GitHub's documentation;
+- a new ID in the `ABC-123` form. Reports and job summaries link to `docs/checks.md#<id>`, so an
+  ID is never renamed or reused. To remove a check, add a stub to `RETIRED` in
+  `src/checks/mod.rs` so old links still land.
+
+## Adding an incident
+
+The report's "Seen in the wild" entries come from the table in `src/incidents.rs`. An incident
+there needs:
+
+- a primary source: the project's own post-mortem or issue, the package registry, the security
+  advisory, or a security vendor's analysis, with an `https://` link;
+- a summary and caveats that say only what the sources say, checked against them;
+- a mapping only to checks whose pattern played a part, worded as "the entry point used", "the
+  same pattern as" or "a setting that played a part", never as something Shipshape would have
+  stopped;
+- no personal names of researchers, attackers or maintainers.
+
+Then regenerate the incident list and add the incident to the table in `README.md`:
+
+```
+cargo run -- checks --incidents --markdown > docs/incidents.md
+```
 
 ## The rules
 

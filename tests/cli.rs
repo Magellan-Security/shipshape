@@ -69,4 +69,29 @@ mod closed_stdout {
             assert_eq!(result.status.code(), Some(0), "{args:?}: {stderr}");
         }
     }
+
+    #[test]
+    fn sarif_is_json_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let out = scratch("sarif");
+        let file = out.join("f.sarif");
+        std::fs::create_dir_all(&out).unwrap();
+        let result =
+            run(&["demo", "--no-open", "--no-pdf", "-q", "--sarif", file.to_str().unwrap(), "--out", out.join("r").to_str().unwrap()]);
+        let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+        assert_eq!(result.status.code(), Some(0), "{stderr}");
+        let text = std::fs::read_to_string(&file).expect("the SARIF file is written");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        let _ = std::fs::remove_dir_all(&out);
+        let log: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+        assert_eq!(log["version"], "2.1.0");
+        assert_eq!(mode, 0o600);
+        assert!(stderr.contains("--baseline"), "warns that unread data may close alerts: {stderr}");
+
+        // --no-open and --out, so a regression neither opens a browser nor writes into the repository.
+        let r = out.join("r").to_str().unwrap().to_string();
+        let result = run(&["demo", "--no-open", "--no-pdf", "--out", &r, "--sarif", file.to_str().unwrap(), "--sarif-anchor", "../x"]);
+        let _ = std::fs::remove_dir_all(&out);
+        assert_eq!(result.status.code(), Some(64), "a bad anchor is a usage error");
+    }
 }

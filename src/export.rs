@@ -111,8 +111,9 @@ pub fn summary_markdown(snap: &Snapshot, audit: &Audit, delta: Option<&Delta>, a
             let new = if new == 0 { String::new() } else { new.to_string() };
             let _ = writeln!(
                 m,
-                "| {} | {} | {} | {} | {new} |",
+                "| [{}]({}) | {} | {} | {} | {new} |",
                 f.id,
+                checks::doc_url(f.id),
                 f.severity.label(),
                 f.title.replace('|', "\\|"),
                 affected.replace('|', "\\|")
@@ -297,10 +298,11 @@ mod tests {
             title: String::new(),
             severity: Severity::High,
             repo: "web-app".into(),
-            name: "sam-demo".into(),
+            name: "sam_fictional".into(),
             url: String::new(),
             detail: String::new(),
             reason: String::new(),
+            hits: Vec::new(),
         }
     }
 
@@ -312,7 +314,16 @@ mod tests {
         assert!(failed > 0);
         let rows = failing_rows(&md);
         assert_eq!(rows.len(), failed.min(15));
-        assert!(rows[0].starts_with("| SEC-001 | Critical |"), "{}", rows[0]);
+        let mut failing: Vec<&Finding> = audit.failed().collect();
+        failing.sort_by_key(|f| report::priority(f));
+        assert!(
+            rows[0]
+                .starts_with("| [SEC-001](https://github.com/Magellan-Security/shipshape/blob/main/docs/checks.md#sec-001) | Critical |"),
+            "{}",
+            rows[0]
+        );
+        // Every check ID links to its section of the catalogue.
+        assert!(failing.iter().zip(&rows).all(|(f, r)| r.starts_with(&format!("| [{}]({}) |", f.id, checks::doc_url(f.id)))), "{rows:?}");
         let more = format!("…and {} more failing checks; see the report.", failed.saturating_sub(15));
         assert_eq!(md.contains(&more), failed > 15);
         // Every row has the five columns.
@@ -321,7 +332,7 @@ mod tests {
         for s in Severity::ALL {
             assert!(md.contains(&format!("\n| {} | {} |\n", s.label(), audit.failed_at(s))), "{}", s.label());
         }
-        assert!(md.starts_with("## Shipshape: acme\\-demo\n\n**Score "));
+        assert!(md.starts_with("## Shipshape: acme\\_fictional\n\n**Score "));
         assert!(md.contains("collected 2026-11-01 12:00 UTC"));
         assert!(md.trim_end().ends_with("</sub>"));
     }
@@ -331,7 +342,9 @@ mod tests {
         let (snap, audit) = demo_audit();
         let delta = Delta { since: "2026-10-01T00:00:00Z".into(), new: vec![change("SEC-001")], ..Default::default() };
         let md = summary_markdown(&snap, &audit, Some(&delta), None);
-        for name in ["web-app", "legacy-importer", "sam-demo", "contractor-demo", "former-intern", "ci-helper", "Amazon AWS"] {
+        for name in
+            ["web-app", "legacy-importer", "sam_fictional", "contractor_fictional", "former-intern", "ci-helper_fictional", "Amazon AWS"]
+        {
             assert!(!md.contains(name), "{name} is in the summary");
             assert!(!md.contains(&md_escape(name)), "{name} is in the summary");
         }
@@ -389,9 +402,9 @@ mod tests {
         assert!(md.contains("\n**Since the baseline of 2026-10-01:** 2 new, 0 worse, 1 fixed, 0 could not be confirmed.\n"), "{md}");
         assert!(md.contains("\n**Accepted risks:** 1. Accepted risks still count toward the score.\n"), "{md}");
         let rows = failing_rows(&md);
-        assert!(rows[0].starts_with("| SEC-001 |") && rows[0].ends_with(" | 2 |"), "{}", rows[0]);
+        assert!(rows[0].starts_with("| [SEC-001](") && rows[0].ends_with(" | 2 |"), "{}", rows[0]);
         assert!(rows[1..].iter().all(|r| r.ends_with(" |  |")), "{rows:?}");
-        let accepted_row = rows.iter().find(|r| r.starts_with(&format!("| {} |", org_wide.id))).expect("accepted row");
+        let accepted_row = rows.iter().find(|r| r.starts_with(&format!("| [{}](", org_wide.id))).expect("accepted row");
         assert!(accepted_row.contains("Organization setting (accepted)"), "{accepted_row}");
 
         // No changes, no accepted keys.

@@ -4,7 +4,7 @@
 
 mod access;
 mod actions;
-mod code;
+pub mod code;
 pub(crate) mod integrations;
 pub mod repos;
 
@@ -12,7 +12,7 @@ pub(crate) use access::{role_kind, RoleKind};
 
 use std::collections::HashMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::dates;
 use crate::model::{Gap, Repo, Snapshot};
@@ -137,13 +137,33 @@ impl Status {
 }
 
 /// One affected thing: a repository, a person, an app.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Item {
     pub name: String,
     pub url: String,
     pub detail: String,
     /// Repository this item belongs to, when there is one (drives the per-repository view).
     pub repo: String,
+    /// For a workflow check: each place in the repository's workflow files that failed it.
+    /// `detail` shows the first few of them as text; this is the full list, for SARIF.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hits: Vec<Hit>,
+}
+
+/// One place in a workflow file that fails a check.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hit {
+    /// The file's path in the repository, e.g. `.github/workflows/ci.yml`.
+    pub path: String,
+    /// 1-based line number; 0 when the finding is about the whole file.
+    pub line: usize,
+    /// What was found there, as the detail text words it.
+    pub what: String,
+    /// What the finding is, when `what` also describes its surroundings (which can change
+    /// while the finding stays). Empty means `what`. SARIF fingerprints use it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub key: String,
 }
 
 #[derive(Debug, Clone)]
@@ -302,7 +322,7 @@ impl<'a> Ctx<'a> {
 }
 
 pub fn repo_item(r: &Repo, detail: impl Into<String>) -> Item {
-    Item { name: r.name.clone(), url: r.html_url.clone(), detail: detail.into(), repo: r.name.clone() }
+    Item { name: r.name.clone(), url: r.html_url.clone(), detail: detail.into(), repo: r.name.clone(), ..Default::default() }
 }
 
 pub fn plural(n: usize, one: &str, many: &str) -> String {
@@ -342,6 +362,52 @@ const REQUIREMENTS: &[(&str, Needs, bool, &str)] = &[
     ("ACT-012", Needs::Environments, true, ""),
     ("BP-010", Needs::Plan("team"), true, "Required code owner review on private repositories needs GitHub Team or higher."),
 ];
+
+/// What a check's fix needs, as a fixed label for the check catalogue. Unlike
+/// `upgrade`, it does not depend on any organization's plan.
+pub(crate) fn plan_requirement(id: &str) -> Option<&'static str> {
+    let (_, needs, private_only, _) = REQUIREMENTS.iter().find(|(check, ..)| *check == id)?;
+    Some(match (needs, private_only) {
+        (Needs::Plan("team"), true) => "Needs GitHub Team or higher for private repositories",
+        (Needs::Plan("team"), false) => "Needs GitHub Team or higher",
+        (Needs::Plan("enterprise"), true) => "Needs GitHub Enterprise Cloud for private repositories",
+        (Needs::Plan("enterprise"), false) => "Needs GitHub Enterprise Cloud",
+        // An unknown plan name gets no label rather than a guessed one; the test
+        // `plan_requirements_cover_the_plan_table_exactly` then fails.
+        (Needs::Plan(_), _) => return None,
+        // Both are free on public repositories, which is why `upgrade` only fires for others.
+        // ORG-005 (not private-only) needs it only for its secret scanning default.
+        (Needs::SecretProtection, true) => "Needs GitHub Secret Protection (paid) for private and internal repositories",
+        (Needs::SecretProtection, false) => {
+            "The secret scanning default needs GitHub Secret Protection (paid) for private and internal repositories"
+        }
+        (Needs::CodeSecurity, _) => "Needs GitHub Code Security (paid) for private and internal repositories",
+        (Needs::Environments, _) => {
+            "Needs GitHub Team or higher for environments on private repositories; required reviewers there need GitHub Enterprise Cloud"
+        }
+    })
+}
+
+/// Where each check is documented: the generated catalogue in docs/checks.md, which has
+/// one anchor per check (`anchor`). `main` because there are no tagged releases yet.
+pub const CHECK_DOCS: &str = "https://github.com/Magellan-Security/shipshape/blob/main/docs/checks.md";
+
+/// A check's anchor in the catalogue. Derived from the ID only, never the title, so a
+/// link pasted into a ticket keeps working when a title changes.
+pub fn anchor(id: &str) -> String {
+    id.to_ascii_lowercase()
+}
+
+/// A check's documentation link.
+pub fn doc_url(id: &str) -> String {
+    format!("{CHECK_DOCS}#{}", anchor(id))
+}
+
+/// Checks that were removed, as (ID, what replaced it or why it went). A removed check
+/// keeps a stub here, rendered under "Retired checks" in the catalogue, so links to its
+/// anchor in old reports, job summaries and tickets still land somewhere that explains it.
+/// IDs are never reused.
+pub const RETIRED: &[(&str, &str)] = &[];
 
 /// Legacy plan names (`business`, `business_plus`) are left out on purpose:
 /// what they include is not documented, so nothing is claimed about them.
@@ -419,6 +485,68 @@ pub(crate) const AREA_ORG_ROLES: &str = "Organization roles";
 pub(crate) const AREA_ORG_ROLE_ASSIGNMENTS: &str = "Organization role assignments";
 pub(crate) const AREA_SELECTED_ACTIONS: &str = "Allowed actions list";
 pub(crate) const AREA_ORG_SELECTED_ACTIONS: &str = "Organization allowed actions list";
+/// Closed secret alerts from a push protection bypass (SEC-013).
+pub(crate) const AREA_BYPASSED_CLOSED: &str = "Secret scanning alerts (bypassed and closed)";
+/// Repositories whose security settings came back without the delegated bypass key (SEC-012).
+pub(crate) const AREA_DELEGATED_BYPASS: &str = "Delegated bypass setting";
+/// GitHub's advisory database for actions (ACT-017). No token permission reads it.
+pub(crate) const AREA_ACTION_ADVISORIES: &str = "Actions advisory database";
+/// Whether each action's repository is archived (ACT-018). One gap per action, named in the message.
+pub(crate) const AREA_ACTION_REPOS: &str = "Action repositories";
+/// Release tags of an action pinned to a commit, to tell which version the commit is.
+pub(crate) const AREA_ACTION_TAGS: &str = "Action release tags";
+/// Uses whose version could not be matched against the advisories naming the action.
+pub(crate) const AREA_ACTION_VERSIONS: &str = "Action versions";
+
+/// Whether any inspected workflow uses an action from another repository.
+fn uses_actions(snap: &Snapshot) -> bool {
+    let ctx = Ctx::new(snap);
+    snap.repos
+        .iter()
+        .filter(|r| r.active())
+        .filter_map(|r| ctx.workflows(r))
+        .flatten()
+        .any(|(_, a)| a.uses.iter().any(|(_, u)| matches!(u, crate::workflows::Uses::Action { .. })))
+}
+
+/// Per repository, the uses of an action with an advisory whose version could not be matched,
+/// and why, as Coverage rows; the collector records them. Nothing when the advisories
+/// themselves were not read.
+pub(crate) fn unmatched_versions(snap: &Snapshot) -> Vec<Gap> {
+    if snap.action_advisories.is_none() {
+        return Vec::new();
+    }
+    let ctx = Ctx::new(snap);
+    let mut out = Vec::new();
+    for r in snap.repos.iter().filter(|r| r.active() && actions::actions_enabled(r)) {
+        let mut why: Vec<String> = Vec::new();
+        for (_, a) in ctx.workflows(r).into_iter().flatten() {
+            for (_, u) in &a.uses {
+                let crate::workflows::Uses::Action { name, reference, pinned, .. } = u else { continue };
+                if let crate::actions_supply::Verdict::Unknown(reason) = crate::actions_supply::judge(snap, name, reference, *pinned) {
+                    let text = format!("{name}@{}: {reason}", reference.get(..12).unwrap_or(reference));
+                    if !why.contains(&text) {
+                        why.push(text);
+                    }
+                }
+            }
+        }
+        if !why.is_empty() {
+            let more = if why.len() > 3 { format!("; and {} more", why.len() - 3) } else { String::new() };
+            out.push(Gap {
+                area: AREA_ACTION_VERSIONS.into(),
+                repo: r.name.clone(),
+                status: 200,
+                message: format!(
+                    "These uses of an action with a published advisory could not be matched against its affected versions: {}{more}.",
+                    why.iter().take(3).cloned().collect::<Vec<_>>().join("; ")
+                ),
+                ..Default::default()
+            });
+        }
+    }
+    out
+}
 
 /// The gap the collector recorded for an area and repository (empty for the
 /// organization), leaving out the "not in this snapshot" rows added here.
@@ -457,6 +585,7 @@ pub(crate) fn org_not_in_snapshot(snap: &Snapshot) -> Vec<&'static str> {
     let actions = !actions::org_actions_off(snap);
     // ACT-016 needs the runner groups only when there are organization runners to place in them.
     let groups = actions && snap.runner_groups.is_none() && snap.org_runners.as_ref().is_some_and(|r| !r.is_empty());
+    let supply = actions && (snap.action_advisories.is_none() || snap.action_repos.is_none()) && uses_actions(snap);
     [
         (AREA_ORG_FORK_PRIVATE, actions && snap.org_fork_pr_private.is_none()),
         (AREA_ORG_FORK_APPROVAL, actions && snap.org_fork_pr_approval.is_none()),
@@ -466,6 +595,10 @@ pub(crate) fn org_not_in_snapshot(snap: &Snapshot) -> Vec<&'static str> {
         ),
         (AREA_RUNNER_GROUPS, groups),
         (AREA_ORG_ROLES, snap.org_roles.is_none()),
+        // The open alerts were read and this list was not: an older snapshot.
+        (AREA_BYPASSED_CLOSED, snap.bypassed_closed.is_none() && snap.secret_alerts.is_some()),
+        (AREA_ACTION_ADVISORIES, supply && snap.action_advisories.is_none()),
+        (AREA_ACTION_REPOS, supply && snap.action_repos.is_none()),
     ]
     .into_iter()
     .filter(|(area, missing)| *missing && recorded_gap(snap, area, "").is_none())
@@ -620,6 +753,23 @@ pub fn derived_gaps(snap: &Snapshot) -> Vec<Gap> {
                 ..Default::default()
             });
         }
+    }
+    // SEC-012 is unknown where push protection is on and GitHub left the setting out. No call
+    // failed, so the collector recorded nothing; without this row Coverage would not say why.
+    let unread = snap.repos.iter().filter(|r| code::delegated_bypass_unread(r)).count();
+    if unread > 0 && !has_gap(AREA_DELEGATED_BYPASS, "") {
+        out.push(Gap {
+            area: AREA_DELEGATED_BYPASS.into(),
+            repo: String::new(),
+            status: 200,
+            message: format!(
+                "GitHub returned the security settings of {} with push protection on, but without the delegated bypass setting, so SEC-012 could not assess {}. GitHub shows the setting to repository admins, organization owners and security managers; older GitHub Enterprise Server versions do not return it.",
+                plural(unread, "repository", "repositories"),
+                if unread == 1 { "it" } else { "them" }
+            ),
+            needed_scopes: String::new(),
+            ..Default::default()
+        });
     }
     if let Some((total, seen)) = private_repos_hidden(snap) {
         if !has_gap(AREA_PRIVATE, "") {
@@ -957,6 +1107,60 @@ mod tests {
     }
 
     #[test]
+    fn check_ids_have_one_format_so_anchors_stay_stable() {
+        // ^[A-Z]+-\d{3}$, without a regex crate.
+        let well_formed = |id: &str| {
+            id.split_once('-').is_some_and(|(prefix, num)| {
+                !prefix.is_empty()
+                    && prefix.chars().all(|c| c.is_ascii_uppercase())
+                    && num.len() == 3
+                    && num.chars().all(|c| c.is_ascii_digit())
+            })
+        };
+        let retired: Vec<&str> = RETIRED.iter().map(|(id, _)| *id).collect();
+        for id in all().iter().map(|c| c.id).chain(retired.iter().copied()) {
+            assert!(well_formed(id), "{id} does not match ^[A-Z]+-\\d{{3}}$");
+            assert_eq!(anchor(id), id.to_ascii_lowercase());
+            assert_eq!(doc_url(id), format!("{CHECK_DOCS}#{}", id.to_ascii_lowercase()));
+        }
+        assert!(!well_formed("ACT-02") && !well_formed("act-002") && !well_formed("ACT-0021") && !well_formed("-002"));
+        // A retired ID is never reused by a live check.
+        assert!(all().iter().all(|c| !retired.contains(&c.id)));
+    }
+
+    #[test]
+    fn plan_requirements_cover_the_plan_table_exactly() {
+        let labelled: HashSet<&str> = all().iter().map(|c| c.id).filter(|id| plan_requirement(id).is_some()).collect();
+        let table: HashSet<&str> = REQUIREMENTS.iter().map(|(id, ..)| *id).collect();
+        assert_eq!(labelled, table, "a check in the plan table has no label (unknown plan name?)");
+        assert_eq!(plan_requirement("IAM-008"), Some("Needs GitHub Enterprise Cloud"));
+        assert_eq!(plan_requirement("BP-001"), Some("Needs GitHub Team or higher for private repositories"));
+        assert_eq!(plan_requirement("IAM-001"), None);
+    }
+
+    #[test]
+    fn check_text_is_safe_to_put_in_markdown() {
+        // The catalogue puts why and fix text in paragraphs and titles in table cells and
+        // headings: none of it may start a block, hold raw HTML or break a line.
+        for c in all() {
+            for (field, text) in [("title", c.title), ("why", c.why), ("fix", c.fix)] {
+                assert!(!text.contains('\n'), "{} {field} has a line break", c.id);
+                let first = text.trim_start().chars().next().unwrap_or(' ');
+                assert!(!"#->+*=|".contains(first) && !first.is_ascii_digit(), "{} {field} starts with {first:?}", c.id);
+                let outside_code: String = text.split('`').step_by(2).collect();
+                assert!(!outside_code.contains('<'), "{} {field} has a `<` outside a code span", c.id);
+            }
+            for r in c.refs {
+                assert!(
+                    !r.contains(|ch: char| ch.is_whitespace() || ch == '<' || ch == '>'),
+                    "{} reference {r} cannot be an autolink",
+                    c.id
+                );
+            }
+        }
+    }
+
+    #[test]
     fn readme_check_count_matches_the_registry() {
         const README: &str = include_str!("../../README.md");
         let n = all().len().to_string();
@@ -994,9 +1198,7 @@ mod tests {
             fix: "",
             refs: &[],
             status,
-            items: (0..failing)
-                .map(|i| Item { name: format!("r{i}"), url: String::new(), detail: String::new(), repo: format!("r{i}") })
-                .collect(),
+            items: (0..failing).map(|i| Item { name: format!("r{i}"), repo: format!("r{i}"), ..Default::default() }).collect(),
             assessed,
             unknown: 0,
             note: String::new(),
@@ -1104,7 +1306,7 @@ mod tests {
         act.status = Status::Fail;
         act.assessed = 20;
         act.all_or_nothing = false;
-        act.items = vec![Item { name: "r0".into(), url: String::new(), detail: String::new(), repo: "r0".into() }];
+        act.items = vec![Item { name: "r0".into(), repo: "r0".into(), ..Default::default() }];
         assert_eq!(score(&a.findings).0, Some(99));
     }
 

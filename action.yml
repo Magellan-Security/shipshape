@@ -251,7 +251,7 @@ runs:
         # src/main.rs; CI checks that they match).
         SUPPORTED_FORMAT=1
         # The demo always renders the fictional organization in src/demo.rs.
-        if [[ "$INPUT_DEMO" == true ]]; then expect=acme-demo; else expect="$INPUT_ORG"; fi
+        if [[ "$INPUT_DEMO" == true ]]; then expect=acme_fictional; else expect="$INPUT_ORG"; fi
         expect=$(tr '[:upper:]' '[:lower:]' <<<"$expect")
         dir=$(mktemp -d "$RUNNER_TEMP/shipshape-baseline.XXXXXX")
         bin="$RUNNER_TEMP/shipshape/bin/shipshape"
