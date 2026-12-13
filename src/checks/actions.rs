@@ -3,7 +3,7 @@
 use super::{plural, Category, Check, Ctx, Hit, Item, Outcome, Severity, V};
 use crate::dates::human_age;
 use crate::model::{b, Repo, Runner, RunnerGroup, Secret, SelectedActions};
-use crate::workflows::{Analysis, Uses};
+use crate::workflows::{Analysis, ArtifactSource, ForkArtifacts, Uses};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
@@ -19,8 +19,15 @@ const DOC_RUNNER_GROUPS: &str = "https://docs.github.com/en/actions/hosting-your
 const DOC_ENV: &str =
     "https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-deployments/managing-environments-for-deployment";
 const DOC_SECRETS: &str = "https://docs.github.com/en/actions/security-for-github-actions/security-guides/using-secrets-in-github-actions";
+const DOC_ADVISORIES: &str = "https://docs.github.com/en/code-security/security-advisories/working-with-global-security-advisories-from-the-github-advisory-database/about-the-github-advisory-database";
+const DOC_ARCHIVED: &str = "https://docs.github.com/en/repositories/archiving-a-github-repository/archiving-repositories";
 const DOC_ORG_ACTIONS: &str =
     "https://docs.github.com/en/organizations/managing-organization-settings/disabling-or-limiting-github-actions-for-your-organization";
+const DOC_WORKFLOW_RUN: &str =
+    "https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run";
+const DOC_ARTIFACT_POISONING: &str = "https://codeql.github.com/codeql-query-help/actions/actions-artifact-poisoning-critical/";
+const GHSA_DOWNLOAD_ARTIFACT: &str = "https://github.com/advisories/GHSA-cxww-7g56-2vh6";
+const GHSA_DAWIDD6: &str = "https://github.com/advisories/GHSA-5xr6-xhww-33m4";
 
 /// Owners whose actions are maintained by GitHub itself.
 const FIRST_PARTY: &[&str] = &["actions", "github"];
@@ -1012,7 +1019,216 @@ pub fn checks() -> Vec<Check> {
             refs: &[DOC_RUNNER_GROUPS, DOC_RUNNERS],
             run: runner_groups,
         },
+        Check {
+            id: "ACT-017",
+            title: "Workflows use an action version that a published advisory lists as affected",
+            severity: Severity::High,
+            category: Category::Actions,
+            why: "GitHub's Advisory Database lists action versions with known problems, from leaking secrets into logs to tags that were briefly pointed at malicious code (tj-actions/changed-files and reviewdog/action-setup in March 2025). Many of those incidents were short and the tags are clean again today, but the advisory still lists the version as affected and names the release that fixes it. An action runs with the job's token and secrets, so this check is High whatever the advisory's own rating; each item shows that rating. Dependabot alerts already cover actions referenced by a version tag in repositories that have them on, and those items are marked. This check also covers actions pinned to a commit (matched through the release tag that points at the commit, never a `# v1.2.3` comment), repositories with Dependabot alerts off, and every severity. Like GitHub, Shipshape reads a short tag with zeros added: `@v4` is matched as 4.0.0, so it is listed when an advisory covers 4.0.0 even though `v4` usually points at a later 4.x release today; those items say so. A version that cannot be matched (a branch, a pre-release tag, a commit no release tag points at) is listed under Coverage, not passed. Only direct `uses:` references are seen: an action that uses a vulnerable action inside its own steps is not.",
+            fix: "Move each listed action to the first patched version its advisory names, or later, and pin that release by its full commit SHA with the version in a comment. For an item read from a short tag such as `@v4`, pin the full release (the first patched version or later, for example `v4.1.3`) or its commit SHA. Where the advisory names no patched version (a range such as `= 1` for a tag that was briefly replaced), move to a specific later release tag or to a commit SHA you have reviewed, not the moving tag. Read the advisory: some ask you to rotate secrets that a job could read during the affected window. The Actions inventory section links every advisory.",
+            refs: &[DOC_ADVISORIES, DOC_HARDEN],
+            run: advisory_hits,
+        },
+        Check {
+            id: "ACT-018",
+            title: "Workflows use an action from an archived repository",
+            severity: Severity::Low,
+            category: Category::Actions,
+            why: "An archived repository is read-only: its owner has stopped maintaining it, so a security problem found in the action later will not be fixed there. GitHub's own `actions/create-release`, `actions/upload-release-asset` and `actions/setup-ruby` are archived and still common. An action whose repository was not found or has been renamed is not judged.",
+            fix: "Replace each listed action with a maintained one; the archived repository's README usually names a successor (`ruby/setup-ruby` for `actions/setup-ruby`, the `gh release` command for releases). If you need to keep it, fork it into your organization, pin the fork to a commit and maintain it there.",
+            refs: &[DOC_ARCHIVED],
+            run: archived_actions,
+        },
+        Check {
+            id: "ACT-019",
+            title: "Privileged workflow unpacks another run's artifacts where later steps run",
+            severity: Severity::High,
+            category: Category::Actions,
+            why: "Handing work over through an artifact is the usual fix for a pwn request (ACT-001): an unprivileged run builds the pull request, and a workflow started by `workflow_run`, `pull_request_target` or `issue_comment` picks up the result with the repository's secrets. But the artifact was still made by the pull request's code. Unpacked into the workspace, it can overwrite files that a later step runs (a script, a `Makefile`, `package.json`, `.npmrc` or a local action) or, in the workspace root, the configuration an action reads. That step then runs the contributor's code with the secrets. A `branches:` filter on `workflow_run` does not keep forks out: it matches the head branch, whose name a fork picks. Each item also says when the release of the download action in use can write outside its folder or take the artifact from a run in a fork; the second is listed whatever starts the workflow. Shipshape reads the workflow text only: it does not see a download made from code such as `actions/github-script`, and it lists a download even when the later step only reads the files as data.",
+            fix: "Download to `${{ runner.temp }}/artifacts`, as GitHub's `workflow_run` example does, not into the workspace. Treat what is in it as data: read the values you need and check them (a pull request number is a number) instead of running, sourcing or building files from it. Use `actions/download-artifact@v4` (4.1.3 or later) rather than a pin to 4.0.0 to 4.1.2. Upgrade `dawidd6/action-download-artifact` to v6 or later and do not set `allow_forks: true`. Where only artifacts from this repository's own branches are needed, limit the job: on `workflow_run`, `if: github.event.workflow_run.head_repository.full_name == github.repository`.",
+            refs: &[DOC_WORKFLOW_RUN, DOC_PWN, DOC_ARTIFACT_POISONING, GHSA_DOWNLOAD_ARTIFACT, GHSA_DAWIDD6],
+            run: artifact_poisoning,
+        },
     ]
+}
+
+/// What a check says when the organization-level data it needs is missing: read and refused,
+/// or not in an older snapshot.
+fn supply_unread(c: &Ctx, area: &str, what: &str) -> String {
+    match super::recorded_gap(c.snap, area, "") {
+        Some(_) => format!("{what} could not be read (see Coverage)."),
+        None => format!("{what} is not in this snapshot, which was {}. Scan again to assess it (see Coverage).", super::OLDER_SHIPSHAPE),
+    }
+}
+
+/// One `uses:` of an action: (file name, line, path, ref, pinned).
+type ActionUse<'a> = (&'a str, usize, &'a str, &'a str, bool);
+
+/// Each `uses:` of an action in a repository's workflows. None when the workflows could not be
+/// read; empty when there are none.
+fn action_uses<'a>(c: &'a Ctx, r: &Repo) -> Option<Vec<ActionUse<'a>>> {
+    let files = c.workflows(r)?;
+    Some(
+        files
+            .iter()
+            .flat_map(|(path, a)| {
+                let short = path.rsplit('/').next().unwrap_or(path);
+                a.uses.iter().filter_map(move |(line, u)| match u {
+                    Uses::Action { name, reference, pinned, .. } => Some((short, *line, name.as_str(), reference.as_str(), *pinned)),
+                    _ => None,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Up to six pieces of evidence, then how many more.
+fn evidence(hits: &[String]) -> String {
+    let more = if hits.len() > 6 { format!(" · and {} more", hits.len() - 6) } else { String::new() };
+    format!("{}{more}", hits.iter().take(6).cloned().collect::<Vec<_>>().join(" · "))
+}
+
+/// ACT-017: uses of an action version that a published advisory lists as affected.
+fn advisory_hits(c: &Ctx) -> Outcome {
+    use crate::actions_supply::{judge, padded, plain, severity, Verdict};
+    let mut out = c.each_repo("No repositories with Actions enabled have workflow files.", |r| {
+        if !actions_enabled(r) {
+            return V::Skip;
+        }
+        let Some(uses) = action_uses(c, r) else { return V::Unknown };
+        if c.workflows(r).is_some_and(|f| f.is_empty()) {
+            return V::Skip;
+        }
+        let (mut hits, mut unknown) = (Vec::new(), 0);
+        for (file, line, name, reference, pinned) in uses {
+            match judge(c.snap, name, reference, pinned) {
+                Verdict::Clear => {}
+                Verdict::Unknown(_) => unknown += 1,
+                Verdict::Affected { advisories, tag } => {
+                    let shown = if pinned { reference.get(..12).unwrap_or(reference) } else { reference };
+                    // A short tag is read as X.0.0, as GitHub does; say so, since `@v4` usually runs a later 4.x.
+                    let version = tag.as_deref().unwrap_or(reference);
+                    let read_as = padded(version).map(|p| format!(", read as {p} as GitHub does")).unwrap_or_default();
+                    let tag = match &tag {
+                        Some(t) => format!(" (release `{}`{read_as})", plain(t)),
+                        None if !read_as.is_empty() => format!(" ({})", &read_as[2..]),
+                        None => String::new(),
+                    };
+                    // Dependabot raises version tags, not commit pins, where its alerts are on.
+                    let dependabot = if !pinned && r.vulnerability_alerts == Some(true) { ", also raised by Dependabot" } else { "" };
+                    for a in advisories {
+                        let patched = a
+                            .first_patched
+                            .as_deref()
+                            .map(|p| format!("first patched `{}`", plain(p)))
+                            .unwrap_or("no patched version".into());
+                        hits.push(format!(
+                            "{file}:{line} `{name}@{shown}`{tag}: {} ({} severity) lists `{}` as affected, {patched}{dependabot}",
+                            plain(&a.ghsa_id),
+                            severity(a),
+                            plain(&a.range)
+                        ));
+                    }
+                }
+            }
+        }
+        match (hits.is_empty(), unknown) {
+            (false, 0) => V::Fail(evidence(&hits)),
+            (false, n) => V::Fail(format!("{} · {} could not be matched (see Coverage)", evidence(&hits), plural(n, "use", "uses"))),
+            (true, 0) => V::Pass,
+            (true, _) => V::Unknown,
+        }
+    });
+    if c.snap.action_advisories.is_none() && out.unknown > 0 {
+        out.note = supply_unread(c, super::AREA_ACTION_ADVISORIES, "GitHub's advisory database for actions");
+    } else if out.unknown > 0 {
+        let text = "Some uses of an action with an advisory could not be matched against its affected versions: a branch, a pre-release tag, a commit no release tag points at, or workflows that could not be read. See Coverage.";
+        out.note = if out.status == super::Status::Unknown { text.into() } else { format!("{} {text}", out.note).trim().to_string() };
+    }
+    out
+}
+
+/// ACT-018: uses of an action whose repository is archived.
+fn archived_actions(c: &Ctx) -> Outcome {
+    let mut out = c.each_repo("No repositories with Actions enabled have workflow files.", |r| {
+        if !actions_enabled(r) {
+            return V::Skip;
+        }
+        let Some(uses) = action_uses(c, r) else { return V::Unknown };
+        if c.workflows(r).is_some_and(|f| f.is_empty()) {
+            return V::Skip;
+        }
+        let (mut hits, mut unknown) = (Vec::new(), 0);
+        for (file, line, name, reference, _) in uses {
+            match crate::actions_supply::archived(c.snap, name) {
+                Some(true) => hits.push(format!("{file}:{line} `{name}@{reference}`")),
+                Some(false) => {}
+                None => unknown += 1,
+            }
+        }
+        match (hits.is_empty(), unknown) {
+            (false, _) => V::Fail(evidence(&hits)),
+            (true, 0) => V::Pass,
+            (true, _) => V::Unknown,
+        }
+    });
+    if c.snap.action_repos.is_none() && out.unknown > 0 {
+        out.note = supply_unread(c, super::AREA_ACTION_REPOS, "Whether the actions' repositories are archived");
+    } else if out.unknown > 0 && out.status == super::Status::Unknown {
+        out.note = "Whether some actions' repositories are archived could not be read (see Coverage): a repository was not found, has been renamed, or the lookup failed.".into();
+    }
+    out
+}
+
+/// ACT-019.
+fn artifact_poisoning(c: &Ctx) -> Outcome {
+    workflow_check(c, |_, _, a| {
+        let forks = |why: ForkArtifacts| {
+            match why {
+            ForkArtifacts::Allowed => "`allow_forks: true` lets `dawidd6/action-download-artifact` take the artifact from a run in a fork",
+            ForkArtifacts::DefaultOn => {
+                "`dawidd6/action-download-artifact` before v4 takes artifacts from runs in forks unless `allow_forks: false` is set"
+            }
+            ForkArtifacts::NoInput => {
+                "`dawidd6/action-download-artifact` before v2.28.0 takes artifacts from runs in forks and has no `allow_forks` input to stop it"
+            }
+        }
+        };
+        let triggers: Vec<String> = a.privileged_triggers.iter().map(|t| format!("`{t}`")).collect();
+        let fork_lines: std::collections::HashMap<usize, ForkArtifacts> = a.fork_artifacts.iter().copied().collect();
+        let mut hits: Vec<(usize, String)> = a
+            .artifact_downloads
+            .iter()
+            .map(|d| {
+                let tool = match d.source {
+                    ArtifactSource::DownloadArtifact => "`actions/download-artifact`",
+                    ArtifactSource::Dawidd6 => "`dawidd6/action-download-artifact`",
+                    ArtifactSource::GhRunDownload => "`gh run download`",
+                };
+                let mut what = if d.temp {
+                    format!("unpacks another run's artifacts outside the workspace with {tool} in a workflow triggered by {}, but this release (4.0.0 to 4.1.2) can write outside that folder (CVE-2024-42471), so it can overwrite files the step at line {} runs", triggers.join(" / "), d.runs_at)
+                } else {
+                    format!("unpacks another run's artifacts into the workspace with {tool} in a workflow triggered by {}; they can overwrite files the step at line {} runs", triggers.join(" / "), d.runs_at)
+                };
+                if d.zip_slip && !d.temp {
+                    what += ", and this release (4.0.0 to 4.1.2) can also write outside its `path` (CVE-2024-42471)";
+                }
+                if d.literal_env {
+                    what += "; `$RUNNER_TEMP` is not expanded in `with:`, so the path is a folder in the workspace";
+                }
+                if let Some(why) = fork_lines.get(&d.line) {
+                    what = format!("{what}; {}", forks(*why));
+                } else if d.version_unknown {
+                    what += "; which release of it runs is not known here, so neither is whether it also takes artifacts from forks";
+                }
+                (d.line, what)
+            })
+            .collect();
+        let listed: std::collections::HashSet<usize> = hits.iter().map(|h| h.0).collect();
+        hits.extend(a.fork_artifacts.iter().filter(|(l, _)| !listed.contains(l)).map(|(l, why)| (*l, forks(*why).to_string())));
+        hits.sort_by_key(|h| h.0);
+        hits
+    })
 }
 
 /// Secrets unchanged for more than a year, as `(age in days, name)`, and how
@@ -2057,5 +2273,80 @@ mod allow_list_tests {
         let f = finding(&org_with(Some(SelectedActions::default())), "ACT-013");
         assert_eq!(f.status, Status::Unknown);
         assert!(f.note.contains("does not know: the list of allowed actions"), "{}", f.note);
+    }
+}
+
+#[cfg(test)]
+mod artifact_poisoning_tests {
+    use crate::checks::{self, Finding, Severity, Status};
+    use crate::demo::snapshot;
+
+    fn act019(workflow: &str) -> Finding {
+        let mut snap = snapshot();
+        for r in &mut snap.repos {
+            if let Some(files) = r.workflows.as_mut() {
+                files.retain(|f| !f.path.ends_with("publish-preview.yml"));
+            }
+        }
+        let web = snap.repos.iter_mut().find(|r| r.name == "web-app").unwrap();
+        web.workflows.as_mut().unwrap()[0].text = workflow.into();
+        checks::run(&snap).findings.into_iter().find(|f| f.id == "ACT-019").unwrap()
+    }
+
+    #[test]
+    fn act019_demo_lists_the_unsafe_handover_only() {
+        let f = checks::run(&snapshot()).findings.into_iter().find(|f| f.id == "ACT-019").unwrap();
+        assert_eq!((f.status, f.severity), (Status::Fail, Severity::High));
+        let names: Vec<&str> = f.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["web-app"], "infra downloads under runner.temp");
+        assert_eq!(
+            f.items[0].detail,
+            "publish-preview.yml:13 unpacks another run's artifacts into the workspace with `actions/download-artifact` in a workflow triggered by `workflow_run`; they can overwrite files the step at line 18 runs"
+        );
+        for r in ["GHSA-cxww-7g56-2vh6", "GHSA-5xr6-xhww-33m4", "actions-artifact-poisoning-critical", "#workflow_run"] {
+            assert!(f.refs.iter().any(|u| u.contains(r) && u.starts_with("https://")), "{r}");
+        }
+    }
+
+    #[test]
+    fn act019_fix_text_guard_is_accepted() {
+        let guard = "github.event.workflow_run.head_repository.full_name == github.repository";
+        let step =
+            "      - uses: dawidd6/action-download-artifact@v6\n        with:\n          run_id: ${{ github.event.workflow_run.id }}\n";
+        let f = act019(&format!("on: workflow_run\njobs:\n  a:\n    steps:\n{step}      - run: make\n"));
+        assert_eq!(f.status, Status::Fail);
+        assert!(f.fix.contains(&format!("`if: {guard}`")), "{}", f.fix);
+        let fixed = act019(&format!("on: workflow_run\njobs:\n  a:\n    if: {guard}\n    steps:\n{step}      - run: make\n"));
+        assert_eq!(fixed.status, Status::Pass, "{:?}", fixed.items);
+    }
+
+    #[test]
+    fn act019_names_fork_artifacts_on_any_trigger_and_merges_them_with_downloads() {
+        let push = act019("on: push\njobs:\n  a:\n    steps:\n      - uses: dawidd6/action-download-artifact@v3\n");
+        assert_eq!(
+            push.items[0].detail,
+            "preview.yml:5 `dawidd6/action-download-artifact` before v4 takes artifacts from runs in forks unless `allow_forks: false` is set"
+        );
+        let both = act019(
+            "on: workflow_run\njobs:\n  a:\n    steps:\n      - uses: dawidd6/action-download-artifact@v2.27.0\n      - run: make\n",
+        );
+        assert_eq!(both.items[0].detail.matches("preview.yml:5").count(), 1, "{}", both.items[0].detail);
+        assert!(both.items[0]
+            .detail
+            .ends_with("before v2.28.0 takes artifacts from runs in forks and has no `allow_forks` input to stop it"));
+        let sha = act019("on: workflow_run\njobs:\n  a:\n    steps:\n      - uses: dawidd6/action-download-artifact@bf251b5aa9c2f7eeb574a96ee720e24f801b7c11\n      - run: make\n");
+        assert!(sha.items[0]
+            .detail
+            .ends_with("which release of it runs is not known here, so neither is whether it also takes artifacts from forks"));
+        assert!(act019("on: push\njobs:\n  a:\n    steps:\n      - uses: dawidd6/action-download-artifact@bf251b5aa9c2f7eeb574a96ee720e24f801b7c11\n").status == Status::Pass);
+    }
+
+    #[test]
+    fn act019_zip_slip_note() {
+        let text = "on: workflow_run\njobs:\n  a:\n    steps:\n      - uses: actions/download-artifact@v4.1.2\n        with:\n          path: ${{ runner.temp }}/a\n          run-id: ${{ github.event.workflow_run.id }}\n          github-token: ${{ github.token }}\n      - uses: some-org/publish@v1\n";
+        let f = act019(text);
+        assert!(f.items[0].detail.contains("outside the workspace"), "{}", f.items[0].detail);
+        assert!(f.items[0].detail.contains("CVE-2024-42471"), "{}", f.items[0].detail);
+        assert_eq!(act019(&text.replace("@v4.1.2", "@v4")).status, Status::Pass);
     }
 }

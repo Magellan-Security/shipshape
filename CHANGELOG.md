@@ -12,7 +12,7 @@ Shipshape has not had a release yet. This section describes what is on `main` to
 ### Added
 
 - `shipshape scan <org>`: a read-only audit of a GitHub organization through the GitHub API
-  (`GET` requests and GraphQL queries only), with 61 checks in seven areas:
+  (`GET` requests and GraphQL queries only), with 66 checks in seven areas:
   - Identity & access: two-factor requirement and members without it, base permission, owner
     count, outside collaborators with admin, stale invitations, people and teams who are admins
     of every repository or CI/CD admins through organization roles.
@@ -50,17 +50,43 @@ Shipshape has not had a release yet. This section describes what is on `main` to
 - `--accept`: a file of accepted risks, each with a reason and an optional expiry date.
 - `--summary-md`: a Markdown job summary for GitHub Actions, without names of repositories or
   people.
-- `--sarif FILE` (and `--sarif-anchor PATH`): the findings as SARIF 2.1.0 for GitHub code
-  scanning or another SARIF reader, from `scan`, `report` and `demo`. Checks that could not be
-  fully assessed appear as notes under the rule `SHIP-COVERAGE`, accepted risks carry a
-  suppression, and with `--baseline` items that could not be confirmed keep their results.
-- `findings.json`: an item of a workflow check lists every place it was found as `hits`, and
-  what a run could not confirm counts as failing when its file is the next `--baseline`.
 - Plan awareness: findings whose fix needs a plan or paid product the organization does not
   have are tagged, for example "Needs GitHub Enterprise Cloud".
 - `--repo` to scope a run, `--api-url` for GitHub Enterprise Server, and `shipshape demo` to see
   the report for a fictional organization.
 - `shipshape checks` (and `--markdown`, which generates `docs/checks.md`).
+- A live demo report on GitHub Pages, rebuilt from `main` by `.github/workflows/pages.yml`
+  (landing page in `site/`). The demo organization names no real GitHub account: its logins
+  are ones GitHub cannot issue, and its links go to the reserved `github.example` host.
+- Running without a Rust toolchain: a `Dockerfile` (distroless, non-root) and a HEAD-only
+  Homebrew formula in `Formula/`, both building from this repository. Nothing is published.
+- `docs/checks.md` is a check catalogue: one section per check with why it matters, how to fix
+  it, the plan it needs and references, under an anchor that never changes. Each finding in the
+  report and each row of the job summary links its check ID to that section.
+- ACT-019: privileged workflows (`pull_request_target`, `workflow_run`, `issue_comment`) that
+  download another run's artifacts into the workspace and then run something there, including
+  `actions/download-artifact` 4.0.0 to 4.1.2 and `dawidd6/action-download-artifact` versions
+  that search forks' runs.
+- Actions supply chain: ACT-017 lists workflows that use an action version a published GitHub
+  advisory names as affected (matched as GitHub does, including actions pinned to a commit
+  through the release tag on that commit), and ACT-018 lists actions whose repository is
+  archived. The report gains an Actions inventory: each action, where it is used, how it is
+  pinned, whether it is archived and the advisories that name it.
+- Leaked secrets ranked by urgency: SEC-001 orders repositories by what GitHub reports about
+  their open secret alerts (active, publicly leaked, pushed past push protection, found in
+  several repositories) and shows it as tags. SEC-012 lists push protection that anyone with
+  write access can bypass, and SEC-013 lists secrets pushed past push protection and closed as
+  test values or false positives.
+- "Seen in the wild": failing checks whose pattern played a part in a public supply-chain
+  incident (Ultralytics, tj-actions/changed-files, Nx, PostHog) say so in the report, with
+  sources, and `findings.json` lists the incident ids. `shipshape checks --incidents
+  --markdown` generates `docs/incidents.md`.
+- `--sarif FILE` (and `--sarif-anchor PATH`): the findings as SARIF 2.1.0 for GitHub code
+  scanning or another SARIF reader, from `scan`, `report` and `demo`. Checks that could not be
+  fully assessed appear as notes under the rule `SHIP-COVERAGE`, accepted risks carry a
+  suppression, and with `--baseline` items that could not be confirmed keep their results. In
+  `findings.json`, an item of a workflow check lists every place it was found as `hits`, and
+  what a run could not confirm counts as failing when its file is the next `--baseline`.
 
 ### Security
 

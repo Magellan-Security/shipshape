@@ -159,6 +159,8 @@ fn rule(c: &Check) -> Value {
         "name": cap(&plain(c.title), 255),
         "shortDescription": {"text": cap(&plain(c.title), 1024)},
         "fullDescription": {"text": cap(&plain(c.why), 1024)},
+        // The check's section in docs/checks.md, as the report and job summary link it.
+        "helpUri": checks::doc_url(c.id),
         "help": {
             "text": format!("{}\n\nHow to fix: {}\n\nReferences:{refs}", plain(c.why), plain(c.fix)),
             "markdown": format!("{}\n\n**How to fix:** {}\n\n**References:**{refs}", c.why, c.fix),
@@ -477,6 +479,11 @@ mod tests {
             for key in ["shortDescription", "fullDescription", "help"] {
                 let text = rule[key]["text"].as_str().unwrap();
                 assert!(!text.is_empty() && (key == "help" || text.chars().count() <= 1024), "{}: {key}", rule["id"]);
+            }
+            // Each check's rule links to its section of the check catalogue.
+            let id = rule["id"].as_str().unwrap();
+            if id != COVERAGE_RULE {
+                assert_eq!(rule["helpUri"], json!(checks::doc_url(id)), "{id}");
             }
         }
     }

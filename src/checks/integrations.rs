@@ -369,7 +369,7 @@ mod tests {
             ]
         );
         let web = int005.items.iter().find(|i| i.name == "web-app webhook 22").unwrap();
-        assert_eq!(web.url, "https://github.com/acme-demo/web-app/settings/hooks/22");
+        assert_eq!(web.url, "https://github.example/acme_fictional/web-app/settings/hooks/22");
     }
 
     fn int004(snap: &Snapshot) -> Finding {

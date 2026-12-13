@@ -423,12 +423,25 @@ mod tests {
         prior.findings.iter_mut().find(|f| f.id == id).unwrap()
     }
 
+    /// findings.json gains keys over time (`incidents` on each finding); a baseline ignores them.
+    #[test]
+    fn findings_with_incidents_load_as_a_baseline() {
+        let snap = crate::demo::snapshot();
+        let json = crate::findings_json(&snap, &checks::run(&snap), None, None);
+        let act004 = json["findings"].as_array().unwrap().iter().find(|f| f["id"] == "ACT-004").unwrap();
+        assert_eq!(act004["incidents"], serde_json::json!(["tj-actions-changed-files"]));
+        let passing = json["findings"].as_array().unwrap().iter().find(|f| f["status"] == "pass").unwrap();
+        assert_eq!(passing["incidents"], serde_json::json!([]));
+        let prior = parse(&json.to_string(), "findings.json").unwrap();
+        assert_eq!(prior.findings.len(), json["findings"].as_array().unwrap().len());
+    }
+
     #[test]
     fn identical_runs_have_no_changes() {
         let snap = demo::snapshot();
         let prior = prior_of(&snap);
         assert_eq!(prior.format, FINDINGS_FORMAT);
-        assert_eq!(prior.organization, "acme-demo");
+        assert_eq!(prior.organization, "acme_fictional");
         let delta = compare(&prior, &checks::run(&snap), &snap);
         assert!(delta.is_empty(), "{delta:?}");
         assert_eq!(delta.since, snap.collected_at);
@@ -445,8 +458,8 @@ mod tests {
         }
         file["baseline"] = json!({"unconfirmed": [
             {"id": "IAM-001", "severity": "high", "repo": "", "name": ""},
-            {"id": "IAM-002", "severity": "high", "repo": "", "name": "sam-demo"},
-            {"id": "IAM-002", "severity": "high", "repo": "", "name": "contractor-demo"},
+            {"id": "IAM-002", "severity": "high", "repo": "", "name": "sam_fictional"},
+            {"id": "IAM-002", "severity": "high", "repo": "", "name": "contractor_fictional"},
         ]});
         let prior = parse(&file.to_string(), "last/findings.json").unwrap();
         // Failing now, as before the gap: not new.
@@ -467,8 +480,8 @@ mod tests {
         let expected = [
             ("IAM-001", "", ""),
             ("IAM-006", "", ""),
-            ("IAM-002", "", "sam-demo"),
-            ("IAM-002", "", "contractor-demo"),
+            ("IAM-002", "", "sam_fictional"),
+            ("IAM-002", "", "contractor_fictional"),
             ("SEC-001", "web-app", "web-app"),
         ];
         let delta = compare(&prior_of(&demo), &checks::run(&fixed), &fixed);
@@ -676,7 +689,7 @@ mod tests {
 
     #[test]
     fn parse_baseline_validates() {
-        let good = json!({"tool": "shipshape", "organization": "acme-demo", "findings": [], "extra": {"later": 1}});
+        let good = json!({"tool": "shipshape", "organization": "acme_fictional", "findings": [], "extra": {"later": 1}});
         let prior = parse(&good.to_string(), "a.json").expect("missing format and unknown keys are fine");
         assert_eq!(prior.format, 0);
         assert_eq!(prior.source, "a.json");
@@ -690,7 +703,7 @@ mod tests {
         assert_eq!(parse(&newer.to_string(), "a.json").unwrap_err(), "a.json uses findings format 2; this version reads format 1 or older");
 
         // A newer format whose shape changed still gets the format message.
-        let reshaped = json!({"tool": "shipshape", "format": 3, "organization": "acme-demo", "results": []});
+        let reshaped = json!({"tool": "shipshape", "format": 3, "organization": "acme_fictional", "results": []});
         assert!(parse(&reshaped.to_string(), "a.json").unwrap_err().contains("uses findings format 3"));
         let foreign = json!({"tool": "scoutsuite", "provider": "aws"});
         assert_eq!(parse(&foreign.to_string(), "a.json").unwrap_err(), "a.json was not written by Shipshape");
