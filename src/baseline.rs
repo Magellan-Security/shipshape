@@ -364,7 +364,7 @@ mod tests {
         let snap = demo::snapshot();
         let prior = prior_of(&snap);
         assert_eq!(prior.format, FINDINGS_FORMAT);
-        assert_eq!(prior.organization, "acme-demo");
+        assert_eq!(prior.organization, "acme_fictional");
         let delta = compare(&prior, &checks::run(&snap), &snap);
         assert!(delta.is_empty(), "{delta:?}");
         assert_eq!(delta.since, snap.collected_at);
@@ -376,8 +376,8 @@ mod tests {
         let expected = [
             ("IAM-001", "", ""),
             ("IAM-006", "", ""),
-            ("IAM-002", "", "sam-demo"),
-            ("IAM-002", "", "contractor-demo"),
+            ("IAM-002", "", "sam_fictional"),
+            ("IAM-002", "", "contractor_fictional"),
             ("SEC-001", "web-app", "web-app"),
         ];
         let delta = compare(&prior_of(&demo), &checks::run(&fixed), &fixed);
@@ -585,7 +585,7 @@ mod tests {
 
     #[test]
     fn parse_baseline_validates() {
-        let good = json!({"tool": "shipshape", "organization": "acme-demo", "findings": [], "extra": {"later": 1}});
+        let good = json!({"tool": "shipshape", "organization": "acme_fictional", "findings": [], "extra": {"later": 1}});
         let prior = parse(&good.to_string(), "a.json").expect("missing format and unknown keys are fine");
         assert_eq!(prior.format, 0);
         assert_eq!(prior.source, "a.json");
@@ -599,7 +599,7 @@ mod tests {
         assert_eq!(parse(&newer.to_string(), "a.json").unwrap_err(), "a.json uses findings format 2; this version reads format 1 or older");
 
         // A newer format whose shape changed still gets the format message.
-        let reshaped = json!({"tool": "shipshape", "format": 3, "organization": "acme-demo", "results": []});
+        let reshaped = json!({"tool": "shipshape", "format": 3, "organization": "acme_fictional", "results": []});
         assert!(parse(&reshaped.to_string(), "a.json").unwrap_err().contains("uses findings format 3"));
         let foreign = json!({"tool": "scoutsuite", "provider": "aws"});
         assert_eq!(parse(&foreign.to_string(), "a.json").unwrap_err(), "a.json was not written by Shipshape");

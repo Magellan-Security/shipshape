@@ -8,10 +8,27 @@
 A read-only security audit of a GitHub organization. One command, one binary, one
 self-contained HTML report that opens in your browser.
 
+**[See a live report](https://magellan-security.github.io/shipshape/demo/)** for a fictional
+organization, in your browser: no install, no token.
+
 ## Quick start
 
-You need [Rust](https://rustup.rs) 1.85 or newer, a C compiler, and the
-[GitHub CLI](https://cli.github.com) to sign in (or [a token](#authentication)).
+To see a report first, with [Docker](https://docs.docker.com/get-started/get-docker/) and no
+Rust, token or sign-in:
+
+```
+docker build -t shipshape https://github.com/Magellan-Security/shipshape.git
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/out" shipshape demo --no-pdf
+```
+
+Then open `shipshape-reports/acme_fictional-*/report.html` in the current folder: the report for a
+fictional organization. [Install](#install) also covers Homebrew and scanning from the
+container.
+
+To install Shipshape natively and scan your own organization, you need
+[Rust](https://rustup.rs) 1.85 or newer, a C compiler, and the [GitHub CLI](https://cli.github.com)
+to sign in (or [a token](#authentication)). To scan from the container instead, see
+[Docker](#docker-no-rust-needed).
 
 ```
 cargo install --locked --git https://github.com/Magellan-Security/shipshape
@@ -28,7 +45,7 @@ lists your organization's weak points, so do not commit it. The default `gh auth
 to start, and the report is most complete for an organization owner. Whatever could not be read is
 listed under Coverage with how to include it.
 
-![The Shipshape report for a fictional organization](docs/report.png)
+[![The Shipshape report for a fictional organization](docs/report.png)](https://magellan-security.github.io/shipshape/demo/)
 
 Shipshape reads your organization's settings, people, repositories, workflows, apps, keys and
 webhooks through the GitHub API, runs 62 checks, and tells you what to fix first and how. It
@@ -49,12 +66,64 @@ startups whose GitHub organization grew faster than anyone had time to configure
 | Apps, keys & webhooks | Apps with administrative write access, write deploy keys, unused keys, webhooks without TLS verification or a secret |
 | Repository hygiene | Dormant repositories, public repositories to confirm |
 
-The full list is in [docs/checks.md](docs/checks.md), or run `shipshape checks`.
+Every check has its own section in [docs/checks.md](docs/checks.md): why it matters, how to fix
+it, what it needs on GitHub's plans where that applies, and references. Each finding in the
+report and each row of the job summary links to that section, so the link can go straight into a
+ticket or a pull request. Run `shipshape checks` for the list in the terminal.
 
 ## Install
 
-Shipshape is a single Rust binary. Installing it needs [Rust](https://rustup.rs) 1.85 or newer
-and a C compiler:
+Nothing is published yet: there is no container image, Homebrew bottle or crates.io release.
+Each way below builds Shipshape from this Git repository, at the latest commit on `main` or at
+a commit you choose.
+
+### Docker (no Rust needed)
+
+```
+docker build -t shipshape https://github.com/Magellan-Security/shipshape.git
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/out" shipshape demo --no-pdf
+```
+
+- The image is about 60 MB: the binary on a distroless base, with no shell, running as a
+  non-root user.
+- Shipshape writes to `/out` in the container, so mount a host folder there. The path it prints
+  starts with `/out`, which above is the current folder.
+- Keep `--user "$(id -u):$(id -g)"` on every run, so the reports belong to you. On Linux the
+  image's own user (uid 65532) cannot write into your folder, and Shipshape makes reports
+  readable by their owner only. In Windows PowerShell, where `$(id -u)` does not work, leave
+  `--user` out.
+- To build a fixed commit, add `?ref=` and the full 40-character SHA (a short SHA does not work):
+  `docker build -t shipshape "https://github.com/Magellan-Security/shipshape.git?ref=SHA"`.
+  Build again to update.
+
+To scan an organization, pass the token in from your shell:
+
+```
+export SHIPSHAPE_TOKEN="$(gh auth token)"   # or a token you made, see Authentication
+docker run --rm --user "$(id -u):$(id -g)" -e SHIPSHAPE_TOKEN -v "$PWD:/out" shipshape scan your-org --no-pdf
+```
+
+`-e SHIPSHAPE_TOKEN` with no value copies the variable from your shell, so the token is not
+part of the command or your shell history. Do not put a token in the image or a build argument.
+The container has no GitHub CLI and no browser: it cannot sign in for you, open the report or
+make `report.pdf`, so `--no-pdf` skips that step.
+
+### Homebrew (builds from source)
+
+This repository is its own tap. The formula builds the latest commit on `main` and installs
+Rust as a build dependency:
+
+```
+brew tap magellan-security/shipshape https://github.com/Magellan-Security/shipshape
+brew install --HEAD magellan-security/shipshape/shipshape
+```
+
+Use the full name `magellan-security/shipshape/shipshape` as above. To update, run
+`brew upgrade --fetch-HEAD magellan-security/shipshape/shipshape`.
+
+### Cargo
+
+With [Rust](https://rustup.rs) 1.85 or newer and a C compiler:
 
 ```
 cargo install --locked --git https://github.com/Magellan-Security/shipshape
@@ -154,7 +223,7 @@ reviewed. `--accept` takes a JSON file naming them, each with a reason and, idea
 ```json
 {
   "accepted": [
-    {"check": "HYG-002", "repo": "web-app", "reason": "Public by design: this is the product's open-source front end.", "expires": "2027-06-30", "by": "robin-demo"},
+    {"check": "HYG-002", "repo": "web-app", "reason": "Public by design: this is the product's open-source front end.", "expires": "2027-06-30", "by": "robin_fictional"},
     {"check": "ORG-004", "reason": "Contractors work from forks; reviewed in November.", "expires": "2027-01-31"},
     {"check": "IAM-009", "item": "former-intern@example.com", "reason": "Invitation kept until the intern's start date is confirmed."}
   ]
@@ -184,10 +253,10 @@ or the repository name as `item`) match nothing after upgrading; use the new nam
 
 `--summary-md FILE` appends a short Markdown summary to `FILE`: the score, what changed since
 `--baseline`, how many risks are accepted, failing checks by severity and the first 15 failing
-checks with how many items each affects. It is only written when you ask for it. Job summaries
-can be read by anyone who can see the workflow run. Shipshape leaves out the names of
-repositories and people, but the score and failing checks are there, so use it in private
-repositories.
+checks with how many items each affects, each linked to its section in `docs/checks.md`. It is
+only written when you ask for it. Job summaries can be read by anyone who can see the workflow
+run. Shipshape leaves out the names of repositories and people, but the score and failing checks
+are there, so use it in private repositories.
 
 The steps below build Shipshape on the runner (GitHub's Ubuntu runners come with Rust). Replace
 `FULL_COMMIT_SHA` with the 40-character SHA of the Shipshape commit you want to run: a pinned

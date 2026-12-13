@@ -134,7 +134,7 @@ fn actions(meta: &Meta, org: &str, collected_at: &str) -> String {
         return String::new();
     }
     let theme = r###"<button class="btn js-only" id="theme" type="button">Theme</button>"###;
-    let safe: String = org.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    let safe: String = org.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
     let pdf = match &meta.pdf {
         Some(file) => format!(
             r###"{theme}<a class="btn" href="{}" download="shipshape-{safe}-{}.pdf">Save as PDF</a>"###,
@@ -832,7 +832,11 @@ fn finding(h: &mut String, f: &Finding, open: bool, marks: Option<&Marks>, accep
     for r in f.refs {
         let _ = write!(h, "<li>{}</li>", link(r, r.trim_start_matches("https://")));
     }
-    let _ = write!(h, r###"</ul><p class="muted">{} · {}</p></div></div></details>"###, esc(f.category_label), f.id);
+    // The check's section in the catalogue: a stable URL to paste into a ticket. Listed with
+    // the references so it is easy to find, and on the ID in the footer.
+    let docs = link(&checks::doc_url(f.id), f.id);
+    let _ = write!(h, "<li>{}</li>", link(&checks::doc_url(f.id), &format!("Shipshape documentation for {}", f.id)));
+    let _ = write!(h, r###"</ul><p class="muted">{} · {docs}</p></div></div></details>"###, esc(f.category_label));
     h.push('\n');
 }
 
@@ -1503,6 +1507,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_failing_finding_links_to_its_check_documentation() {
+        let snap = crate::demo::snapshot();
+        let audit = crate::checks::run(&snap);
+        let html = render(&snap, &audit, &Meta::default());
+        assert!(audit.findings.iter().any(|f| f.id == "SEC-001" && f.status == Status::Fail));
+        let docs = format!(
+            r#"· <a href="{}/blob/main/docs/checks.md#sec-001" target="_blank" rel="noopener noreferrer">SEC-001</a></p>"#,
+            "https://github.com/Magellan-Security/shipshape"
+        );
+        assert!(html.contains(&docs), "SEC-001 footer has no documentation link");
+        let item = format!(
+            r#"<li><a href="{}#sec-001" target="_blank" rel="noopener noreferrer">Shipshape documentation for SEC-001</a></li></ul>"#,
+            crate::checks::CHECK_DOCS
+        );
+        assert!(html.contains(&item), "SEC-001 references have no documentation item");
+    }
+
     fn fix_first_block(audit: &Audit) -> String {
         let snap = crate::demo::snapshot();
         let html = render(&snap, audit, &Meta::default());
@@ -1584,7 +1606,7 @@ mod tests {
         let hostile = "<img src=x onerror=alert(1)>";
         let delta = Delta {
             since: "2026-10-01T09:00:00Z".into(),
-            new: vec![change("ACT-001", "web-app", "web-app", "https://github.com/acme-demo/web-app")],
+            new: vec![change("ACT-001", "web-app", "web-app", "https://github.example/acme_fictional/web-app")],
             fixed: vec![change("<b>OLD-1</b>", hostile, hostile, "javascript:alert(1)")],
             ..Default::default()
         };
@@ -1644,7 +1666,7 @@ mod tests {
             &file(serde_json::json!([
                 {"check": "BP-001", "repo": "api", "reason": hostile, "expires": "2099-12-31", "by": "<b>robin</b>"},
                 {"check": "BP-002", "reason": "Old.", "expires": "2000-01-01"},
-                {"check": "IAM-001", "reason": "Enforced at the <i>identity provider</i>.", "by": "robin-demo"},
+                {"check": "IAM-001", "reason": "Enforced at the <i>identity provider</i>.", "by": "robin_fictional"},
             ])),
             today,
         );
@@ -1662,7 +1684,7 @@ mod tests {
         assert!(html.contains(r#"<span class="tag expired">expired 2000-01-01</span>"#));
         // The organization setting gets a note.
         assert!(html.contains(
-            "<strong>Accepted risk.</strong> Enforced at the &lt;i&gt;identity provider&lt;/i&gt;. Accepted by robin-demo. It still counts toward the score."
+            "<strong>Accepted risk.</strong> Enforced at the &lt;i&gt;identity provider&lt;/i&gt;. Accepted by robin_fictional. It still counts toward the score."
         ));
         assert!(html.contains("2 accepted risks from the accept file are marked on their findings; 1 expired acceptance counts again."));
         // Search finds them.
@@ -1696,7 +1718,7 @@ mod tests {
         let snap = crate::demo::snapshot();
         let audit = crate::checks::run(&snap);
         let csv = || Some("findings.csv".to_string());
-        let link = r#"<a class="btn" href="findings.csv" download="shipshape-acme-demo-2026-11-01.csv">Download CSV</a>"#;
+        let link = r#"<a class="btn" href="findings.csv" download="shipshape-acme_fictional-2026-11-01.csv">Download CSV</a>"#;
         let screen = render(&snap, &audit, &Meta { csv: csv(), ..Default::default() });
         assert!(screen.contains(link));
         // After the PDF button, whichever form it takes.
