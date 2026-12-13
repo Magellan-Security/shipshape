@@ -909,7 +909,6 @@ fn secret_alert(a: &Value) -> Alert {
         created_at: s(a, "created_at"),
         html_url: s(a, "html_url"),
         bypassed: b(a, "push_protection_bypassed"),
-        bypassed_at: s(a, "push_protection_bypassed_at"),
         validity: a["validity"].as_str().map(str::to_string),
         publicly_leaked: b(a, "publicly_leaked"),
         multi_repo: b(a, "multi_repo"),
@@ -917,13 +916,12 @@ fn secret_alert(a: &Value) -> Alert {
 }
 
 /// A closed alert from a push protection bypass: where, how it was closed and when. Nothing else.
+/// The request filters with `is_bypassed=true`, but GitHub Enterprise Server 3.21 and earlier do
+/// not document that parameter, so the alert's own `push_protection_bypassed` decides.
 fn bypassed_closed(a: &Value) -> Option<BypassedClosed> {
     let resolution = s(a, "resolution");
-    matches!(resolution.as_str(), "used_in_tests" | "false_positive").then(|| BypassedClosed {
-        repo: s(&a["repository"], "name"),
-        resolution,
-        resolved_at: s(a, "resolved_at"),
-    })
+    let kept = matches!(resolution.as_str(), "used_in_tests" | "false_positive") && b(a, "push_protection_bypassed") == Some(true);
+    kept.then(|| BypassedClosed { repo: s(&a["repository"], "name"), resolution, resolved_at: s(a, "resolved_at") })
 }
 
 fn hook(v: &Value) -> Hook {
@@ -1116,7 +1114,7 @@ mod tests {
         );
         let closed =
             bypassed_closed(&json!({"resolution": "used_in_tests", "resolved_at": "2026-02-01T00:00:00Z", "repository": {"name": "web"},
-            "secret": "sk_live_SECRETVALUE", "resolution_comment": "COMMENT-THREE", "push_protection_bypassed_by": user}))
+            "push_protection_bypassed": true, "secret": "sk_live_SECRETVALUE", "resolution_comment": "COMMENT-THREE", "push_protection_bypassed_by": user}))
             .unwrap();
         let snap = Snapshot { secret_alerts: Some(vec![a]), bypassed_closed: Some(vec![closed]), ..Default::default() };
         let text = serde_json::to_string(&snap).unwrap();
@@ -1127,7 +1125,14 @@ mod tests {
         assert_eq!(secret_alert(&json!({"validity": "unknown"})).validity.as_deref(), Some("unknown"));
         assert_eq!(secret_alert(&json!({})).publicly_leaked, None);
         // Only the two resolutions the check is about are kept.
-        assert!(bypassed_closed(&json!({"resolution": "revoked"})).is_none());
+        assert!(bypassed_closed(&json!({"resolution": "revoked", "push_protection_bypassed": true})).is_none());
+        // A server that ignores `is_bypassed` (GitHub Enterprise Server 3.21 and earlier) returns
+        // alerts a reviewer closed that were never bypassed. They are not kept.
+        for bypassed in [json!(false), Value::Null] {
+            let a = json!({"resolution": "false_positive", "resolved_at": "2026-02-01T00:00:00Z",
+                "repository": {"name": "web"}, "push_protection_bypassed": bypassed});
+            assert!(bypassed_closed(&a).is_none(), "{a}");
+        }
     }
 
     #[test]

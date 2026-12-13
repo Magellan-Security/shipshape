@@ -139,7 +139,7 @@ pub fn snapshot() -> Snapshot {
             {"repo": "web-app", "title": "Amazon AWS Access Key ID", "created_at": "2026-05-04T10:00:00Z", "html_url": format!("{hub}/web-app/security/secret-scanning/1"),
              "validity": "unknown", "publicly_leaked": true, "multi_repo": false, "bypassed": false},
             {"repo": "web-app", "title": "Stripe API Key", "created_at": "2026-10-20T10:00:00Z", "html_url": format!("{hub}/web-app/security/secret-scanning/2"),
-             "validity": "active", "publicly_leaked": false, "multi_repo": false, "bypassed": true, "bypassed_at": "2026-10-20T10:00:00Z"}
+             "validity": "active", "publicly_leaked": false, "multi_repo": false, "bypassed": true}
         ],
         "bypassed_closed": [
             {"repo": "billing", "resolution": "used_in_tests", "resolved_at": "2026-10-12T10:00:00Z"}

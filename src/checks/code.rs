@@ -264,7 +264,7 @@ pub fn checks() -> Vec<Check> {
                     }
                 });
                 if out.unknown > 0 && out.assessed == 0 {
-                    out.note = "GitHub did not return the delegated bypass setting. It shows it to repository admins, organization owners and security managers.".into();
+                    out.note = "GitHub did not return the delegated bypass setting. It shows it to repository admins, organization owners and security managers. See Coverage.".into();
                 }
                 out
             },
@@ -413,19 +413,28 @@ impl Triage {
         parts.iter().filter(|(n, ..)| *n > 0).map(|(n, pre, post)| format!("{pre}{n}{post}")).collect::<Vec<_>>().join(", ")
     }
 
-    /// Short labels for the report. Inactive and unknown validity get none.
-    pub fn tags(&self) -> Vec<&'static str> {
+    /// Short labels for the report, with a CSS class for their colour. Each says that at least one
+    /// of the repository's secrets is so, not all of them. Inactive and unknown validity get none.
+    pub fn tags(&self) -> Vec<(&'static str, &'static str)> {
         [
-            (self.active, "GitHub reports it active"),
-            (self.leaked, "publicly leaked"),
-            (self.bypassed, "pushed past push protection"),
-            (self.multi_repo, "found in several repositories"),
+            (self.active, "GitHub reports an active secret", "hot"),
+            (self.leaked, "publicly leaked secret", "hot"),
+            (self.bypassed, "pushed past push protection", "warn"),
+            (self.multi_repo, "found in several repositories", ""),
         ]
         .into_iter()
-        .filter(|(n, _)| *n > 0)
-        .map(|(_, label)| label)
+        .filter(|(n, ..)| *n > 0)
+        .map(|(_, label, class)| (label, class))
         .collect()
     }
+}
+
+/// Push protection is on and GitHub did not say whether delegated bypass is (SEC-012 unknown).
+pub(crate) fn delegated_bypass_unread(r: &Repo) -> bool {
+    r.active()
+        && feature(r, "secret_scanning") == Some(true)
+        && feature(r, "secret_scanning_push_protection") == Some(true)
+        && feature(r, "secret_scanning_delegated_bypass").is_none()
 }
 
 /// SEC-013: one item per repository with bypassed secrets closed as test values or false positives.
@@ -434,22 +443,21 @@ fn bypassed_closed(c: &Ctx, list: Option<&[BypassedClosed]>) -> Outcome {
         return Outcome::unknown("The closed secret scanning alerts could not be read with this token. See Coverage.");
     };
     let mut by_repo: BTreeMap<&str, Vec<&BypassedClosed>> = BTreeMap::new();
-    for a in list {
+    for a in list.iter().filter(|a| matches!(a.resolution.as_str(), "used_in_tests" | "false_positive")) {
         by_repo.entry(a.repo.as_str()).or_default().push(a);
     }
     let items: Vec<Item> = by_repo
         .into_iter()
         .map(|(name, found)| {
-            let tests = found.iter().filter(|a| a.resolution == "used_in_tests").count();
-            let mut parts = Vec::new();
-            if tests > 0 {
-                parts.push(format!("{tests} as used in tests"));
-            }
-            if found.len() > tests {
-                parts.push(format!("{} as a false positive", found.len() - tests));
-            }
+            let count = |resolution: &str| found.iter().filter(|a| a.resolution == resolution).count();
+            let parts: Vec<String> = [(count("used_in_tests"), "as used in tests"), (count("false_positive"), "as a false positive")]
+                .into_iter()
+                .filter(|(n, _)| *n > 0)
+                .map(|(n, how)| format!("{n} {how}"))
+                .collect();
             let mut detail = format!("{} closed: {}", plural(found.len(), "bypassed secret", "bypassed secrets"), parts.join(", "));
-            if let Some(days) = found.iter().filter_map(|a| c.age(&a.resolved_at)).min() {
+            // A date after the scan (a clock or a hand-edited snapshot) gets no age.
+            if let Some(days) = found.iter().filter_map(|a| c.age(&a.resolved_at)).filter(|d| *d >= 0).min() {
                 detail.push_str(&format!("; latest closed {} ago", human_age(days)));
             }
             match c.snap.repos.iter().find(|r| r.name == name) {
@@ -479,7 +487,7 @@ mod secret_triage_tests {
     use super::Triage;
     use crate::checks::{self, Finding, Status};
     use crate::demo::snapshot;
-    use crate::model::{Alert, Snapshot};
+    use crate::model::{Alert, BypassedClosed, Snapshot};
 
     fn find(snap: &Snapshot, id: &str) -> Finding {
         checks::run(snap).findings.into_iter().find(|f| f.id == id).expect("check runs")
@@ -528,9 +536,10 @@ mod secret_triage_tests {
         a.publicly_leaked = Some(true);
         a.bypassed = Some(true);
         a.multi_repo = Some(true);
+        let labels: Vec<&str> = Triage::of([&a]).tags().into_iter().map(|(label, _)| label).collect();
         assert_eq!(
-            Triage::of([&a]).tags(),
-            ["GitHub reports it active", "publicly leaked", "pushed past push protection", "found in several repositories"]
+            labels,
+            ["GitHub reports an active secret", "publicly leaked secret", "pushed past push protection", "found in several repositories"]
         );
         assert!(Triage::of([&Alert::default()]).summary().is_empty(), "an older snapshot says nothing extra");
     }
@@ -551,6 +560,12 @@ mod secret_triage_tests {
         // Half unread is too little to call clear.
         assert_eq!((f.status, f.assessed, f.unknown), (Status::Unknown, 1, 1));
         assert!(f.items.is_empty());
+        // ...and Coverage says why, once.
+        let gaps = checks::derived_gaps(&snap);
+        let row: Vec<_> = gaps.iter().filter(|g| g.area == checks::AREA_DELEGATED_BYPASS).collect();
+        assert_eq!(row.len(), 1);
+        assert!(row[0].message.starts_with("GitHub returned the security settings of 1 repository "), "{}", row[0].message);
+        assert!(!checks::derived_gaps(&crate::demo::snapshot()).iter().any(|g| g.area == checks::AREA_DELEGATED_BYPASS));
 
         // Push protection off: skipped, SEC-005 reports it.
         for r in snap.repos.iter_mut().filter(|r| r.name == "infra" || r.name == "billing") {
@@ -582,6 +597,16 @@ mod secret_triage_tests {
         assert_eq!((after.status, after.items.len()), (sec001.status, sec001.items.len()));
         snap.bypassed_closed = Some(vec![]);
         assert_eq!(find(&snap, "SEC-013").status, Status::Pass);
+        // A closing date after the scan gets no age, and only the two resolutions count.
+        let closed = |resolution: &str| BypassedClosed {
+            repo: "infra".into(),
+            resolution: resolution.into(),
+            resolved_at: "2099-01-01T00:00:00Z".into(),
+        };
+        snap.bypassed_closed = Some(vec![closed("false_positive"), closed("<b>other</b>")]);
+        let f = find(&snap, "SEC-013");
+        assert_eq!(f.items.len(), 1);
+        assert_eq!(f.items[0].detail, "1 bypassed secret closed: 1 as a false positive");
     }
 }
 

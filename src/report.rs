@@ -816,8 +816,8 @@ fn finding(h: &mut String, f: &Finding, snap: &Snapshot, open: bool, marks: Opti
             // SEC-001: what GitHub reports about the repository's open secrets, most urgent first.
             if f.id == "SEC-001" {
                 let alerts = snap.secret_alerts.iter().flatten().filter(|a| a.repo == i.repo);
-                for label in crate::checks::code::Triage::of(alerts).tags() {
-                    let _ = write!(tag, r###" <span class="tag triage">{}</span>"###, esc(label));
+                for (label, class) in crate::checks::code::Triage::of(alerts).tags() {
+                    let _ = write!(tag, r###" <span class="tag triage {}">{}</span>"###, esc(class), esc(label));
                 }
             }
             let _ = write!(
@@ -1588,10 +1588,12 @@ mod tests {
     fn secret_alert_triage_tags_only_what_github_reports() {
         let mut snap = crate::demo::snapshot();
         let html = render(&snap, &crate::checks::run(&snap), &Meta::default());
-        for label in ["GitHub reports it active", "publicly leaked", "pushed past push protection"] {
-            assert_eq!(html.matches(&format!(r#"<span class="tag triage">{label}</span>"#)).count(), 1, "{label}");
+        for (class, label) in
+            [("hot", "GitHub reports an active secret"), ("hot", "publicly leaked secret"), ("warn", "pushed past push protection")]
+        {
+            assert_eq!(html.matches(&format!(r#"<span class="tag triage {class}">{label}</span>"#)).count(), 1, "{label}");
         }
-        assert!(!html.contains(r#"<span class="tag triage">found in several"#));
+        assert!(!html.contains("found in several repositories</span>"));
         // Unknown and inactive validity, or an older snapshot with none of the fields: no tags.
         for a in snap.secret_alerts.iter_mut().flatten() {
             a.validity = Some(if a.title.starts_with("Stripe") { "unknown" } else { "inactive" }.into());

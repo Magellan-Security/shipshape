@@ -285,8 +285,6 @@ pub struct Alert {
     /// Secret alerts only, from here down. None when GitHub did not say, and in older snapshots.
     /// True when the secret was pushed past push protection.
     pub bypassed: Option<bool>,
-    /// When push protection was bypassed. Empty when it was not.
-    pub bypassed_at: String,
     /// `active`, `inactive` or `unknown`, as GitHub reports it. GitHub checks validity
     /// only for some token types, so `inactive` and `unknown` do not mean safe.
     pub validity: Option<String>,

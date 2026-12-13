@@ -12,7 +12,7 @@ Shipshape has not had a release yet. This section describes what is on `main` to
 ### Added
 
 - `shipshape scan <org>`: a read-only audit of a GitHub organization through the GitHub API
-  (`GET` requests and GraphQL queries only), with 61 checks in seven areas:
+  (`GET` requests and GraphQL queries only), with 63 checks in seven areas:
   - Identity & access: two-factor requirement and members without it, base permission, owner
     count, outside collaborators with admin, stale invitations, people and teams who are admins
     of every repository or CI/CD admins through organization roles.
@@ -20,8 +20,11 @@ Shipshape has not had a release yet. This section describes what is on `main` to
     transfer or fork; security defaults for new repositories; public Pages.
   - Branch protection: unprotected default branches, reviews, force pushes, administrator
     bypass (classic rules and ruleset bypass lists), status checks, stale approvals, code owners.
-  - Code security: open secret scanning, Dependabot and code scanning alerts; scanners and push
-    protection switched off; security policy and private vulnerability reporting on public
+  - Code security: open secret scanning, Dependabot and code scanning alerts, with leaked
+    secrets ranked by what GitHub reports (active, publicly leaked, pushed past push protection,
+    found in several repositories); scanners and push protection switched off; push protection
+    that anyone with write access can bypass; bypassed secrets closed as test values or false
+    positives; security policy and private vulnerability reporting on public
     repositories; no automated dependency updates (Dependabot or Renovate).
   - Actions & CI/CD: `pull_request_target` checkouts of untrusted code, script injection,
     unpinned third-party actions, writable default tokens, `write-all`, self-hosted runners on
