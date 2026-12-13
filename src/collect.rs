@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
-use crate::checks::{AREA_ORG_RUNNERS, AREA_RUNNER_GROUPS, AREA_RUNNER_GROUP_REPOS};
+use crate::checks::{AREA_BYPASSED_CLOSED, AREA_ORG_RUNNERS, AREA_RUNNER_GROUPS, AREA_RUNNER_GROUP_REPOS};
 use crate::dates;
 use crate::github::{GitHub, Resp};
 use crate::model::*;
@@ -362,6 +362,7 @@ pub fn collect(gh: &GitHub, org: &str, opts: &Options) -> Result<Snapshot> {
                     title: format!("{pkg}: {}", s(adv, "summary")),
                     created_at: s(a, "created_at"),
                     html_url: s(a, "html_url"),
+                    ..Default::default()
                 }
             })
             .collect()
@@ -370,13 +371,6 @@ pub fn collect(gh: &GitHub, org: &str, opts: &Options) -> Result<Snapshot> {
     // list leaves out generic patterns (private keys, connection strings,
     // passwords) unless they are asked for by name, so ask a second time.
     const GENERIC: &str = "http_basic_authentication_header,http_bearer_authentication_header,mongodb_connection_string,mysql_connection_url,openssh_private_key,pgp_private_key,postgres_connection_string,rsa_private_key,ec_private_key,generic_private_key,password";
-    let secret_alert = |a: &Value| Alert {
-        repo: s(&a["repository"], "name"),
-        severity: String::new(),
-        title: s(a, "secret_type_display_name"),
-        created_at: s(a, "created_at"),
-        html_url: s(a, "html_url"),
-    };
     let provider = c.list("", "Secret scanning alerts", &c.org_path("secret-scanning/alerts?state=open&hide_secret=true"), None);
     snap.secret_alerts = provider.and_then(|first| {
         let generic = c.list(
@@ -393,6 +387,16 @@ pub fn collect(gh: &GitHub, org: &str, opts: &Options) -> Result<Snapshot> {
         }
         Some(all)
     });
+    // Bypassing push protection as "used in tests" or "a false positive" opens no alert: GitHub
+    // records one already closed, which state=open does not list.
+    snap.bypassed_closed = c
+        .list(
+            "",
+            AREA_BYPASSED_CLOSED,
+            &c.org_path("secret-scanning/alerts?state=resolved&is_bypassed=true&resolution=used_in_tests,false_positive&hide_secret=true"),
+            None,
+        )
+        .map(|v| v.iter().filter_map(bypassed_closed).collect());
     snap.code_alerts = c.list("", "Code scanning alerts", &c.org_path("code-scanning/alerts?state=open"), None).map(|v| {
         v.iter()
             .map(|a| {
@@ -409,6 +413,7 @@ pub fn collect(gh: &GitHub, org: &str, opts: &Options) -> Result<Snapshot> {
                     title: if s(rule, "description").is_empty() { s(rule, "id") } else { s(rule, "description") },
                     created_at: s(a, "created_at"),
                     html_url: s(a, "html_url"),
+                    ..Default::default()
                 }
             })
             .collect()
@@ -426,6 +431,9 @@ pub fn collect(gh: &GitHub, org: &str, opts: &Options) -> Result<Snapshot> {
     let wanted = |name: &str| opts.only.is_empty() || opts.only.iter().any(|o| o.eq_ignore_ascii_case(name));
     // With --repo, organization-wide alert lists are narrowed to the same repositories.
     for list in [&mut snap.dependabot_alerts, &mut snap.secret_alerts, &mut snap.code_alerts].into_iter().flatten() {
+        list.retain(|a| wanted(&a.repo));
+    }
+    if let Some(list) = &mut snap.bypassed_closed {
         list.retain(|a| wanted(&a.repo));
     }
     for name in &opts.only {
@@ -479,6 +487,7 @@ pub fn collect(gh: &GitHub, org: &str, opts: &Options) -> Result<Snapshot> {
     snap.repos = slots.into_iter().filter_map(|m| m.into_inner().unwrap()).collect();
     snap.repos.sort_by_key(|r| r.name.to_lowercase());
     c.ruleset_bypass(&mut snap.repos, workers, &say);
+    actions_supply(&c, &mut snap, &say);
 
     snap.viewer.scopes = gh.scopes();
     snap.viewer.token_kind = gh.token_kind().map(str::to_string);
@@ -840,6 +849,171 @@ impl Collector<'_> {
     }
 }
 
+/// Whether an owner and repository name can be put in a request as they are.
+fn repo_name_ok(owner: &str, name: &str) -> bool {
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 100
+            && s != "."
+            && s != ".."
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    ok(owner) && ok(name)
+}
+
+/// One advisory as Shipshape keeps it: one entry per affected package, summary cut to 200
+/// characters. Withdrawn advisories and ids without GitHub's shape are left out.
+fn action_advisories(v: &Value) -> Vec<ActionAdvisory> {
+    let id = s(v, "ghsa_id");
+    if !v["withdrawn_at"].is_null() || !crate::actions_supply::ghsa_ok(&id) {
+        return Vec::new();
+    }
+    let vulns = v["vulnerabilities"].as_array().map(Vec::as_slice).unwrap_or_default();
+    vulns
+        .iter()
+        .filter(|x| x["package"]["ecosystem"].as_str().is_none_or(|e| e == "actions"))
+        .map(|x| ActionAdvisory {
+            ghsa_id: id.clone(),
+            cve_id: v["cve_id"].as_str().map(str::to_string),
+            severity: s(v, "severity"),
+            summary: s(v, "summary").chars().take(200).collect(),
+            package: s(&x["package"], "name"),
+            range: s(x, "vulnerable_version_range"),
+            first_patched: x["first_patched_version"].as_str().map(str::to_string),
+        })
+        .collect()
+}
+
+/// One repository in a batched query: `(nameWithOwner, isArchived)`, or why it was not read.
+type ArchivedAnswer = Result<(String, Option<bool>), &'static str>;
+
+/// Each alias `a0`..`a{n-1}` of a batched repository query: its `nameWithOwner` and `isArchived`,
+/// or why it was not read. A repository that does not resolve, or that this token may not read
+/// (an SSO-protected organization), comes back null beside an error whose path names its alias,
+/// and only that alias is unread. None when the whole batch is unread: a failed request, or an
+/// error without a path.
+fn archived_answers(status: u16, data: &Value, n: usize) -> Option<Vec<ArchivedAnswer>> {
+    let errors = data["errors"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let per_alias = status == 422 && data["data"].is_object() && errors.iter().all(|e| e["path"].is_array());
+    if !(200..300).contains(&status) && !per_alias {
+        return None;
+    }
+    let answer = |k: usize| {
+        let alias = format!("a{k}");
+        let node = &data["data"][&alias];
+        match errors.iter().find(|e| e["path"][0].as_str() == Some(&alias)) {
+            Some(e) if e["type"].as_str() != Some("NOT_FOUND") => Err("GitHub returned an error for this repository"),
+            _ if node.is_null() => Err("not found, or not visible to this token"),
+            _ => Ok((s(node, "nameWithOwner"), b(node, "isArchived"))),
+        }
+    };
+    Some((0..n).map(answer).collect())
+}
+
+/// ACT-017 and ACT-018: the published advisories for actions, whether each action's repository
+/// is archived, and for an action with an advisory that a workflow pins to a commit, which
+/// release tag points at that commit. Reads only public data; no permission is needed.
+fn actions_supply(c: &Collector, snap: &mut Snapshot, say: &dyn Fn(&str)) {
+    use crate::actions_supply::{names, repo_of, tag_for_commit};
+    use crate::checks::{AREA_ACTION_ADVISORIES, AREA_ACTION_REPOS, AREA_ACTION_TAGS};
+    let mut uses: Vec<(String, String, bool)> = Vec::new();
+    for f in snap.repos.iter().filter(|r| r.active()).flat_map(|r| r.workflows.iter().flatten()) {
+        for (_, u) in crate::workflows::analyze(&f.text).uses {
+            if let crate::workflows::Uses::Action { name, reference, pinned, .. } = u {
+                uses.push((name, reference, pinned));
+            }
+        }
+    }
+    if uses.is_empty() {
+        return;
+    }
+    say("actions: published advisories and archived repositories");
+    let note = |area: &str, status: u16, message: String| {
+        c.gaps.lock().unwrap().push(Gap { area: area.into(), status, message, ..Default::default() });
+    };
+    snap.action_advisories = c.list("", AREA_ACTION_ADVISORIES, "advisories?ecosystem=actions", None).and_then(|list| {
+        if list.is_empty() && !crate::github::is_dotcom(c.gh.api_url()) {
+            // Enterprise Server holds only the advisories synced from GitHub.com: empty is not "none".
+            note(AREA_ACTION_ADVISORIES, 200, "This server returned no advisories for actions. GitHub Enterprise Server only has the advisories synced from GitHub.com, so this does not mean there are none.".into());
+            return None;
+        }
+        let used = |pkg: &str| uses.iter().any(|(name, ..)| names(pkg, name));
+        Some(list.iter().flat_map(action_advisories).filter(|a| used(&a.package)).collect())
+    });
+
+    let mut repos: Vec<String> = uses.iter().map(|(name, ..)| repo_of(name)).collect();
+    repos.sort();
+    repos.dedup();
+    let mut out: Vec<ActionRepo> = repos.iter().map(|name| ActionRepo { name: name.clone(), ..Default::default() }).collect();
+    let valid: Vec<usize> = (0..out.len())
+        .filter(|i| {
+            let ok = out[*i].name.split_once('/').is_some_and(|(o, n)| repo_name_ok(o, n));
+            if !ok {
+                out[*i].note = "not a repository name Shipshape can look up".into();
+                note(AREA_ACTION_REPOS, 200, format!("`{}`: {}, so whether it is archived is unknown.", out[*i].name, out[*i].note));
+            }
+            ok
+        })
+        .collect();
+    for batch in valid.chunks(50) {
+        let (mut fields, mut params, mut vars) = (Vec::new(), Vec::new(), serde_json::Map::new());
+        for (k, i) in batch.iter().enumerate() {
+            let (owner, name) = out[*i].name.split_once('/').expect("checked above");
+            params.push(format!("$o{k}: String!, $n{k}: String!"));
+            fields.push(format!("a{k}: repository(owner: $o{k}, name: $n{k}) {{ isArchived nameWithOwner }}"));
+            vars.insert(format!("o{k}"), json!(owner));
+            vars.insert(format!("n{k}"), json!(name));
+        }
+        let resp = c.gh.graphql(&format!("query({}) {{ {} }}", params.join(", "), fields.join(" ")), Value::Object(vars));
+        let Some(answers) = archived_answers(resp.status, &resp.data, batch.len()) else {
+            c.gap("", AREA_ACTION_REPOS, &resp);
+            continue;
+        };
+        for (i, answer) in batch.iter().zip(answers) {
+            let r = &mut out[*i];
+            match answer {
+                Ok((actual, archived)) if actual.eq_ignore_ascii_case(&r.name) => r.archived = archived,
+                Ok((actual, _)) => {
+                    let shown =
+                        !actual.is_empty() && actual.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/'));
+                    r.note = if shown { format!("renamed to {actual}") } else { "renamed".into() };
+                }
+                Err(why) => r.note = why.into(),
+            }
+            if r.archived.is_none() {
+                if r.note.is_empty() {
+                    r.note = "GitHub did not say whether it is archived".into();
+                }
+                note(AREA_ACTION_REPOS, 200, format!("`{}`: {}, so whether it is archived is unknown.", r.name, r.note));
+            }
+        }
+    }
+
+    // Commit pins of an action with an advisory: which release tag points at the commit.
+    for r in out.iter_mut() {
+        let pins: Vec<String> = uses
+            .iter()
+            .filter(|(name, _, pinned)| *pinned && repo_of(name) == r.name)
+            .filter(|(name, ..)| snap.action_advisories.iter().flatten().any(|a| names(&a.package, name)))
+            .map(|(_, reference, _)| reference.to_ascii_lowercase())
+            .collect();
+        if pins.is_empty() || !r.note.is_empty() {
+            continue;
+        }
+        let resp = c.gh.paginate(&format!("repos/{}/tags", r.name), None, ALERT_LIMIT);
+        if !resp.ok() || resp.truncated {
+            let why = if resp.ok() { format!("more than {ALERT_LIMIT} tags") } else { resp.message.clone() };
+            note(AREA_ACTION_TAGS, if resp.ok() { 0 } else { resp.status }, format!("`{}`: {why}", r.name));
+            continue;
+        }
+        let list = resp.data.as_array().map(Vec::as_slice).unwrap_or_default();
+        let tags: Vec<(&str, &str)> = list.iter().filter_map(|t| Some((t["name"].as_str()?, t["commit"]["sha"].as_str()?))).collect();
+        r.pinned_tags = Some(pins.iter().map(|sha| (sha.clone(), tag_for_commit(&tags, sha).map(str::to_string))).collect());
+    }
+    snap.action_repos = Some(out);
+    c.gaps.lock().unwrap().extend(crate::checks::unmatched_versions(snap));
+}
+
 /// Keep only the organization fields the checks and the report read. The full
 /// object also carries the billing email and plan details, which are not needed.
 fn trim_org(org: &Value) -> Value {
@@ -889,6 +1063,31 @@ fn installation(v: &Value) -> Installation {
         updated_at: s(v, "updated_at"),
         suspended: !v["suspended_at"].is_null(),
     }
+}
+
+/// One open secret scanning alert. Fields are copied one by one, so nothing else GitHub sends
+/// is kept: not the secret, not who pushed or reviewed it, not any comment or location.
+fn secret_alert(a: &Value) -> Alert {
+    Alert {
+        repo: s(&a["repository"], "name"),
+        severity: String::new(),
+        title: s(a, "secret_type_display_name"),
+        created_at: s(a, "created_at"),
+        html_url: s(a, "html_url"),
+        bypassed: b(a, "push_protection_bypassed"),
+        validity: a["validity"].as_str().map(str::to_string),
+        publicly_leaked: b(a, "publicly_leaked"),
+        multi_repo: b(a, "multi_repo"),
+    }
+}
+
+/// A closed alert from a push protection bypass: where, how it was closed and when. Nothing else.
+/// The request filters with `is_bypassed=true`, but GitHub Enterprise Server 3.21 and earlier do
+/// not document that parameter, so the alert's own `push_protection_bypassed` decides.
+fn bypassed_closed(a: &Value) -> Option<BypassedClosed> {
+    let resolution = s(a, "resolution");
+    let kept = matches!(resolution.as_str(), "used_in_tests" | "false_positive") && b(a, "push_protection_bypassed") == Some(true);
+    kept.then(|| BypassedClosed { repo: s(&a["repository"], "name"), resolution, resolved_at: s(a, "resolved_at") })
 }
 
 fn hook(v: &Value) -> Hook {
@@ -1064,6 +1263,45 @@ mod tests {
     }
 
     #[test]
+    fn secret_alert_never_keeps_the_secret_names_or_comments() {
+        let user = json!({"login": "pusher-login"});
+        let raw = json!({"repository": {"name": "web"}, "secret_type_display_name": "Stripe API Key",
+            "created_at": "2026-01-01T00:00:00Z", "html_url": "https://github.com/o/web/security/secret-scanning/1",
+            "secret": "sk_live_SECRETVALUE", "validity": "active", "publicly_leaked": true, "multi_repo": false,
+            "push_protection_bypassed": true, "push_protection_bypassed_at": "2026-01-01T00:00:00Z",
+            "push_protection_bypassed_by": user, "push_protection_bypass_request_reviewer": {"login": "reviewer-login"},
+            "push_protection_bypass_request_comment": "COMMENT-ONE", "push_protection_bypass_request_reviewer_comment": "COMMENT-TWO",
+            "resolution_comment": "COMMENT-THREE", "closure_request_comment": "COMMENT-FOUR", "resolved_by": user,
+            "first_location_detected": {"path": "config/LOCATION.env"}});
+        let a = secret_alert(&raw);
+        assert_eq!(
+            (a.validity.as_deref(), a.publicly_leaked, a.multi_repo, a.bypassed),
+            (Some("active"), Some(true), Some(false), Some(true))
+        );
+        let closed =
+            bypassed_closed(&json!({"resolution": "used_in_tests", "resolved_at": "2026-02-01T00:00:00Z", "repository": {"name": "web"},
+            "push_protection_bypassed": true, "secret": "sk_live_SECRETVALUE", "resolution_comment": "COMMENT-THREE", "push_protection_bypassed_by": user}))
+            .unwrap();
+        let snap = Snapshot { secret_alerts: Some(vec![a]), bypassed_closed: Some(vec![closed]), ..Default::default() };
+        let text = serde_json::to_string(&snap).unwrap();
+        for never in ["SECRETVALUE", "pusher-login", "reviewer-login", "COMMENT", "LOCATION"] {
+            assert!(!text.contains(never), "{never} kept: {text}");
+        }
+        // Unknown validity is kept as GitHub said it, and a missing field stays unknown.
+        assert_eq!(secret_alert(&json!({"validity": "unknown"})).validity.as_deref(), Some("unknown"));
+        assert_eq!(secret_alert(&json!({})).publicly_leaked, None);
+        // Only the two resolutions the check is about are kept.
+        assert!(bypassed_closed(&json!({"resolution": "revoked", "push_protection_bypassed": true})).is_none());
+        // A server that ignores `is_bypassed` (GitHub Enterprise Server 3.21 and earlier) returns
+        // alerts a reviewer closed that were never bypassed. They are not kept.
+        for bypassed in [json!(false), Value::Null] {
+            let a = json!({"resolution": "false_positive", "resolved_at": "2026-02-01T00:00:00Z",
+                "repository": {"name": "web"}, "push_protection_bypassed": bypassed});
+            assert!(bypassed_closed(&a).is_none(), "{a}");
+        }
+    }
+
+    #[test]
     fn progress_lines_in_a_log_are_sparse() {
         assert_eq!(progress_line(1, 100, false), None);
         assert_eq!(progress_line(10, 100, false).as_deref(), Some("  inspecting repositories 10/100\n"));
@@ -1107,7 +1345,7 @@ mod tests {
     #[test]
     fn org_settings_reads_only_what_a_check_uses() {
         let gh = GitHub::offline();
-        let c = Collector { gh: &gh, org: "acme-demo", gaps: Mutex::new(Vec::new()) };
+        let c = Collector { gh: &gh, org: "acme_fictional", gaps: Mutex::new(Vec::new()) };
         let mut snap = Snapshot::default();
         org_settings(&c, &mut snap);
         assert_eq!(gh.calls(), 0, "nothing is sent");
@@ -1123,7 +1361,7 @@ mod tests {
     #[test]
     fn selected_actions_are_read_only_for_a_selected_policy() {
         let gh = GitHub::offline();
-        let c = Collector { gh: &gh, org: "acme-demo", gaps: Mutex::new(Vec::new()) };
+        let c = Collector { gh: &gh, org: "acme_fictional", gaps: Mutex::new(Vec::new()) };
         let path = c.org_path("actions/permissions/selected-actions");
         for policy in [None, Some(json!({"allowed_actions": "all"})), Some(json!({"allowed_actions": "local_only"}))] {
             assert!(c.selected_actions("", "Allowed", &path, policy.as_ref()).is_none());
@@ -1204,9 +1442,9 @@ mod tests {
 
     #[test]
     fn role_assignments_keep_logins_slugs_and_how_they_are_held() {
-        let u = role_user(&json!({"login": "noor-demo", "id": 5, "email": "x@example.com", "assignment": "indirect",
+        let u = role_user(&json!({"login": "noor_fictional", "id": 5, "email": "x@example.com", "assignment": "indirect",
             "inherited_from": [{"slug": "platform", "name": "Platform"}, {"name": "no slug"}]}));
-        assert_eq!((u.login.as_str(), u.assignment.as_str()), ("noor-demo", "indirect"));
+        assert_eq!((u.login.as_str(), u.assignment.as_str()), ("noor_fictional", "indirect"));
         assert_eq!(u.inherited_from, ["platform"]);
         assert!(role_user(&json!({"login": "a", "assignment": "direct"})).inherited_from.is_empty());
 
@@ -1240,5 +1478,74 @@ mod tests {
         let default_mode = parse_ruleset(&json!({"id": 9, "bypass_actors": [{"actor_type": "RepositoryRole", "actor_id": 5}]}));
         let a = &default_mode.actors.unwrap()[0];
         assert_eq!((a.actor_id, a.bypass_mode.as_str()), (Some(5), "always"));
+    }
+
+    #[test]
+    fn advisories_keep_only_what_the_checks_need() {
+        let long = "x".repeat(300);
+        let v = json!({"ghsa_id": "GHSA-r79c-pqj3-577x", "cve_id": null, "severity": "high", "summary": long,
+            "description": "full text", "withdrawn_at": null, "vulnerabilities": [
+                {"package": {"ecosystem": "actions", "name": "super-linter/super-linter"}, "vulnerable_version_range": ">= 6.0.0, < 8.3.1", "first_patched_version": "8.3.1"},
+                {"package": {"ecosystem": "actions", "name": "super-linter/super-linter/slim"}, "vulnerable_version_range": ">= 6.0.0, < 8.3.1", "first_patched_version": null}]});
+        let list = action_advisories(&v);
+        assert_eq!(
+            list.iter().map(|a| a.package.as_str()).collect::<Vec<_>>(),
+            ["super-linter/super-linter", "super-linter/super-linter/slim"]
+        );
+        assert_eq!((list[0].summary.len(), list[0].cve_id.as_deref(), list[1].first_patched.as_deref()), (200, None, None));
+        assert!(!serde_json::to_string(&list).unwrap().contains("full text"));
+        let mut withdrawn = v.clone();
+        withdrawn["withdrawn_at"] = json!("2025-01-01T00:00:00Z");
+        assert!(action_advisories(&withdrawn).is_empty());
+        let mut odd = v;
+        odd["ghsa_id"] = json!("GHSA-<b>");
+        assert!(action_advisories(&odd).is_empty());
+    }
+
+    #[test]
+    fn failed_supply_lookups_are_unknown_not_clear() {
+        let gh = GitHub::offline();
+        let c = Collector { gh: &gh, org: "acme-demo", gaps: Mutex::new(Vec::new()) };
+        let mut snap = crate::demo::snapshot();
+        snap.action_advisories = None;
+        snap.action_repos = None;
+        actions_supply(&c, &mut snap, &|_| {});
+        assert_eq!(gh.calls(), 0, "nothing is sent");
+        assert!(snap.action_advisories.is_none(), "a refused advisory list is unread, not empty");
+        let repos = snap.action_repos.as_ref().unwrap();
+        assert!(repos.iter().all(|r| r.archived.is_none()), "{repos:?}");
+        snap.gaps = c.gaps.into_inner().unwrap();
+        let areas: Vec<&str> = snap.gaps.iter().map(|g| g.area.as_str()).collect();
+        assert!(areas.contains(&"Actions advisory database") && areas.contains(&"Action repositories"), "{areas:?}");
+        let audit = crate::checks::run(&snap);
+        for id in ["ACT-017", "ACT-018"] {
+            let f = audit.findings.iter().find(|f| f.id == id).unwrap();
+            assert_eq!(f.status, crate::checks::Status::Unknown, "{id}");
+            assert!(f.note.contains("could not be read (see Coverage)"), "{id}: {}", f.note);
+            assert!(!f.note.contains("older version"), "{id}: {}", f.note);
+        }
+    }
+
+    #[test]
+    fn an_error_on_one_action_repository_leaves_the_rest_of_the_batch_read() {
+        let data = json!({"data": {"a0": {"nameWithOwner": "actions/create-release", "isArchived": true}, "a1": null, "a2": null,
+            "a3": {"nameWithOwner": "x/y", "isArchived": null}},
+            "errors": [{"type": "NOT_FOUND", "path": ["a1"]}, {"type": "FORBIDDEN", "path": ["a2"]}]});
+        let got = archived_answers(422, &data, 4).unwrap();
+        assert_eq!(got[0], Ok(("actions/create-release".to_string(), Some(true))));
+        assert_eq!(got[1], Err("not found, or not visible to this token"));
+        assert_eq!(got[2], Err("GitHub returned an error for this repository"));
+        assert_eq!(got[3], Ok(("x/y".to_string(), None)), "no answer is not archived=false");
+        let pathless = json!({"data": data["data"].clone(), "errors": [{"type": "RATE_LIMITED"}]});
+        assert!(archived_answers(422, &pathless, 4).is_none());
+        assert!(archived_answers(502, &json!({}), 4).is_none());
+    }
+
+    #[test]
+    fn action_repository_names_are_checked_before_a_request() {
+        assert!(repo_name_ok("tj-actions", "changed-files") && repo_name_ok("a", "b.c_d"));
+        for (o, n) in [("a", ".."), ("", "b"), ("a", "b c"), ("a", "b?x=1"), ("a", "b#c"), ("a\n", "b")] {
+            assert!(!repo_name_ok(o, n), "{o}/{n}");
+        }
     }
 }

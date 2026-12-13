@@ -34,4 +34,28 @@ jobs:
       - name: The incident list in docs/ is current
         run: cargo run --quiet --locked -- checks --incidents --markdown | diff - docs/incidents.md
       - name: The demo report renders
-        run: cargo run --quiet --locked -- demo --no-open --quiet --out /tmp/demo
+        run: |
+          cargo run --quiet --locked -- demo --no-open --quiet --out /tmp/demo
+          sh site/build.sh target/debug/shipshape /tmp/site
+
+  # The image people build from the Git URL (see Install in README.md). Built and run
+  # here only: no registry login, no push.
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the image
+        run: docker build --tag shipshape .
+      - name: Runs as non-root
+        run: test "$(docker image inspect --format '{{.Config.User}}' shipshape)" = "65532:65532"
+      - name: The check list prints
+        run: docker run --rm shipshape checks | grep -q '^IAM-001 '
+      - name: The demo report renders into a bind mount, as the README runs it
+        run: |
+          out="$(mktemp -d)"
+          docker run --rm --user "$(id -u):$(id -g)" -v "$out:/out" shipshape demo --no-pdf --quiet
+          test -s "$out"/shipshape-reports/acme_fictional-*/report.html
+          test -s "$out"/shipshape-reports/acme_fictional-*/findings.json

@@ -64,6 +64,11 @@ pub const INCIDENTS: &[Incident] = &[
                 "The chain began with the same pattern in another project: a `pull_request_target` workflow ran a build file changed by a pull request and leaked a maintainer's token.",
                 3,
             ),
+            (
+                "ACT-017",
+                "Related: GitHub's advisories for both actions list the versions affected by the attack, and this check lists workflows that use a version an advisory lists as affected.",
+                0,
+            ),
         ],
         caveat: Some(
             "Shipshape reads the `uses:` lines of your own workflows, not the code of the actions they call. An action can itself use another action by tag: the reviewdog advisory lists actions that were affected however they were pinned, because they used `reviewdog/action-setup@v1`.",
