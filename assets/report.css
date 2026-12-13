@@ -232,9 +232,10 @@ a.tile:hover { border-color: var(--accent); text-decoration: none; }
 #incidents { margin-top: 16px; }
 #incidents > p { font-size: 13px; margin: 0 0 4px; }
 .incidents { list-style: none; margin: 0; padding: 0; }
-.incidents > li { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 12px; padding: 12px 0; border-top: 1px solid var(--border); font-size: 14px; }
+.incidents > li { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 12px; padding: 8px 0; border-top: 1px solid var(--border); font-size: 14px; }
 .incidents > li:first-child { border-top: 0; }
 .incidents .when { font: 12px var(--mono); color: var(--muted); padding-top: 2px; }
+.incidents summary { cursor: pointer; }
 .incidents .checks { font: 12px var(--mono); margin-left: 6px; }
 .incidents p { margin: 4px 0; color: var(--ink-2); }
 .accepted-note { display: block; color: var(--muted); font-size: 13px; }

@@ -550,7 +550,7 @@ fn overview(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, failing
         );
     }
     h.push_str("</div></div></div>");
-    seen_in_the_wild(h, audit, meta.acceptance);
+    seen_in_the_wild(h, audit, meta.acceptance, meta.for_pdf);
     if let Some(d) = meta.delta {
         since(h, audit, d);
     }
@@ -558,12 +558,13 @@ fn overview(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, failing
 }
 
 /// The public incidents with at least one failing check that is not accepted in full.
-/// Nothing at all when there are none.
-fn seen_in_the_wild(h: &mut String, audit: &Audit, acceptance: Option<&Acceptance>) {
+/// Nothing at all when there are none. Each one opens to its summary, caveat and sources
+/// (always open in the PDF).
+fn seen_in_the_wild(h: &mut String, audit: &Audit, acceptance: Option<&Acceptance>, for_pdf: bool) {
     let open: Vec<&Finding> = audit.failed().filter(|f| !acceptance.is_some_and(|a| a.fully_accepted(f))).collect();
     let shown: Vec<_> = incidents::INCIDENTS
         .iter()
-        .map(|i| (i, open.iter().filter(|f| i.checks.iter().any(|(c, _)| *c == f.id)).collect::<Vec<_>>()))
+        .map(|i| (i, open.iter().filter(|f| i.checks.iter().any(|(c, ..)| *c == f.id)).collect::<Vec<_>>()))
         .filter(|(_, fs)| !fs.is_empty())
         .collect();
     if shown.is_empty() {
@@ -578,7 +579,8 @@ fn seen_in_the_wild(h: &mut String, audit: &Audit, acceptance: Option<&Acceptanc
         let sources: String = i.sources.iter().map(|u| format!("<li>{}</li>", link(u, u.trim_start_matches("https://")))).collect();
         let _ = write!(
             h,
-            r###"<li id="i-{id}"><span class="when">{date}</span><div><strong>{name}</strong> <span class="checks">{checks}</span><p>{summary}</p>{caveat}<ul class="refs">{sources}</ul></div></li>"###,
+            r###"<li id="i-{id}"><span class="when">{date}</span><details{open}><summary><strong>{name}</strong> <span class="checks">{checks}</span></summary><p>{summary}</p>{caveat}<ul class="refs">{sources}</ul></details></li>"###,
+            open = if for_pdf { " open" } else { "" },
             id = esc(i.id),
             date = esc(i.date),
             name = esc(i.name),
@@ -786,7 +788,10 @@ fn finding(h: &mut String, f: &Finding, open: bool, marks: Option<&Marks>, accep
     if expired > 0 {
         text.push("expired".into());
     }
-    for (i, _) in &seen {
+    if !seen.is_empty() {
+        text.push("seen in the wild incident".into());
+    }
+    for (i, ..) in &seen {
         text.push(i.name.to_string());
     }
     for i in &f.items {
@@ -871,15 +876,8 @@ fn finding(h: &mut String, f: &Finding, open: bool, marks: Option<&Marks>, accep
     }
     if !seen.is_empty() {
         h.push_str(r###"<div class="wide"><h4>Seen in the wild</h4><ul class="refs">"###);
-        for (i, rel) in &seen {
-            let _ = write!(
-                h,
-                "<li><strong>{}</strong> ({}): {} {}</li>",
-                esc(i.name),
-                esc(i.date),
-                rich(rel),
-                i.sources.first().map(|u| link(u, "Source")).unwrap_or_default()
-            );
+        for (i, rel, source) in &seen {
+            let _ = write!(h, "<li><strong>{}</strong> ({}): {} {}</li>", esc(i.name), esc(i.date), rich(rel), link(source, "Source"));
         }
         h.push_str("</ul></div>");
     }
@@ -1778,7 +1776,16 @@ mod tests {
         }
         assert!(panel.contains(r##"<a href="#f-ACT-004" data-open="f-ACT-004">ACT-004</a>"##));
         // It prints: the PDF variant has it too, and no print rule hides it.
-        assert!(incident_panel(&render(&snap, &audit, &Meta { for_pdf: true, ..Default::default() })).is_some());
+        // Collapsed on screen, open in the PDF.
+        assert!(panel.contains("<details><summary>") && !panel.contains("<details open>"));
+        let pdf = render(&snap, &audit, &Meta { for_pdf: true, ..Default::default() });
+        assert!(incident_panel(&pdf).unwrap().contains("<details open><summary>"));
+        // Each line on a finding links the source behind that line, not the incident's first one.
+        let act001 = finding_html(&html, "ACT-001");
+        assert!(act001.contains("unit42.paloaltonetworks.com") && !act001.contains("GHSA-mrrh-fwg8-r2c3"));
+        assert!(finding_html(&html, "ACT-004").contains("GHSA-mrrh-fwg8-r2c3"));
+        // Searching for the tag's own text finds the finding.
+        assert!(act001.split("data-sev").next().unwrap().contains("seen in the wild"));
         let print = &CSS[CSS.find("@media print").unwrap()..];
         assert!(print.contains(".incidents > li { break-inside: avoid"));
 

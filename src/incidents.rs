@@ -23,8 +23,9 @@ pub struct Incident {
     /// What happened, in one plain sentence.
     pub summary: &'static str,
     pub sources: &'static [&'static str],
-    /// Each related check, with how its pattern relates to the incident.
-    pub checks: &'static [(&'static str, &'static str)],
+    /// Each related check, with how its pattern relates to the incident and the index in
+    /// `sources` of the source that supports that line.
+    pub checks: &'static [(&'static str, &'static str, usize)],
     /// What Shipshape does not see about it.
     pub caveat: Option<&'static str>,
 }
@@ -34,21 +35,15 @@ pub const INCIDENTS: &[Incident] = &[
         id: "ultralytics",
         name: "Ultralytics",
         date: "2024-12",
-        summary: "Pull requests with crafted branch names set off a `pull_request_target` workflow that expanded the branch name into a shell script; from there the attacker poisoned the GitHub Actions cache used by the build, and malicious versions 8.3.41, 8.3.42, 8.3.45 and 8.3.46 reached PyPI, first through the project's own release workflow and then with a PyPI API token that had not been revoked.",
+        summary: "Pull requests with crafted branch names set off a workflow that expanded the branch name into a shell script; from there the attacker poisoned the GitHub Actions cache used by the build, and malicious versions 8.3.41, 8.3.42, 8.3.45 and 8.3.46 reached PyPI, first through the project's own release workflow and then with a PyPI API token that had not been revoked.",
         sources: &[
-            "https://github.com/ultralytics/ultralytics/issues/18027",
             "https://blog.pypi.org/posts/2024-12-11-ultralytics-attack-analysis/",
-            "https://github.com/advisories/GHSA-7x29-qqmq-v6qc",
+            "https://www.wiz.io/blog/ultralytics-ai-library-hacked-via-github-for-cryptomining",
+            "https://github.com/ultralytics/ultralytics/issues/18027",
         ],
-        checks: &[
-            ("ACT-002", "The same pattern as the entry point: a branch name (`github.head_ref`) expanded into a script."),
-            (
-                "ACT-011",
-                "A related pattern: the second round of releases was published with a long-lived PyPI API token that had not been revoked. Short-lived credentials leave no such token behind.",
-            ),
-        ],
+        checks: &[("ACT-002", "The same pattern as the entry point: a branch name (`github.head_ref`) expanded into a script.", 1)],
         caveat: Some(
-            "The injection sat in a composite action that the workflow called, not in the workflow file itself. Shipshape reads only the files in `.github/workflows` on the default branch and does not look inside the actions they call.",
+            "Shipshape finds this pattern in the files in `.github/workflows` on the default branch; the same injection inside an action that a workflow calls, composite actions included, does not show.",
         ),
     },
     Incident {
@@ -63,10 +58,11 @@ pub const INCIDENTS: &[Incident] = &[
             "https://unit42.paloaltonetworks.com/github-actions-supply-chain-attack/",
         ],
         checks: &[
-            ("ACT-004", "The entry point used: workflows referenced the actions by a tag, and the tags were moved to malicious commits."),
+            ("ACT-004", "The entry point used: workflows referenced the actions by a tag, and the tags were moved to malicious commits.", 0),
             (
                 "ACT-001",
                 "The chain began with the same pattern in another project: a `pull_request_target` workflow ran a build file changed by a pull request and leaked a maintainer's token.",
+                3,
             ),
         ],
         caveat: Some(
@@ -80,14 +76,15 @@ pub const INCIDENTS: &[Incident] = &[
         summary: "A `pull_request_target` workflow in the Nx repository expanded pull request titles into a bash script; through it an attacker took a read and write workflow token, ran the publish workflow on a branch whose script sent them the npm token, and published malicious Nx versions to npm.",
         sources: &["https://nx.dev/blog/s1ngularity-postmortem", "https://github.com/nrwl/nx/security/advisories/GHSA-cxm3-wv7p-598c"],
         checks: &[
-            ("ACT-002", "The entry point used: a pull request title expanded into a workflow script."),
+            ("ACT-002", "The entry point used: a pull request title expanded into a workflow script.", 0),
             (
                 "ACT-005",
                 "A setting that played a part: the repository's default workflow token could read and write, which let the attacker push a branch and start the publish workflow.",
+                0,
             ),
         ],
         caveat: Some(
-            "The vulnerable workflow had already been removed from the default branch, but older branches still had it, and `pull_request_target` runs the copy of the workflow on the branch a pull request targets. Shipshape reads workflow files on the default branch only, so fix or remove such a workflow on every branch.",
+            "The vulnerable workflow had already been removed from the default branch; the project believes the pull request targeted an older branch that still had it, and `pull_request_target` runs the copy of the workflow on the branch a pull request targets. Shipshape reads workflow files on the default branch only, so fix or remove such a workflow on every branch.",
         ),
     },
     Incident {
@@ -96,18 +93,18 @@ pub const INCIDENTS: &[Incident] = &[
         date: "2025-11",
         summary: "A `pull_request_target` workflow checked out a pull request's code and ran a script that the pull request had changed, which sent the secrets available to it, including a bot account's personal access token, to the attacker, who later used that token to collect the repository's other secrets and publish malicious PostHog packages to npm.",
         sources: &["https://posthog.com/handbook/company/post-mortems/2025-11-26-shai-hulud-attack"],
-        checks: &[("ACT-001", "The entry point used: a `pull_request_target` workflow that checked out and ran code from the pull request.")],
+        checks: &[("ACT-001", "The entry point used: a `pull_request_target` workflow that checked out and ran code from the pull request.", 0)],
         caveat: Some("This entry covers how the attacker first got into PostHog's repository, not how the wider Shai-Hulud 2.0 worm spread."),
     },
 ];
 
-/// The incidents related to a check, with how they relate.
-pub fn for_check(id: &str) -> impl Iterator<Item = (&'static Incident, &'static str)> + '_ {
-    INCIDENTS.iter().filter_map(move |i| i.checks.iter().find(|(c, _)| *c == id).map(|(_, rel)| (i, *rel)))
+/// The incidents related to a check, with how they relate and the source for that line.
+pub fn for_check(id: &str) -> impl Iterator<Item = (&'static Incident, &'static str, &'static str)> + '_ {
+    INCIDENTS.iter().filter_map(move |i| i.checks.iter().find(|(c, ..)| *c == id).map(|(_, rel, src)| (i, *rel, i.sources[*src])))
 }
 
 /// The incidents shown on a finding: only when it fails.
-pub fn for_finding(f: &Finding) -> Vec<(&'static Incident, &'static str)> {
+pub fn for_finding(f: &Finding) -> Vec<(&'static Incident, &'static str, &'static str)> {
     if f.status == Status::Fail {
         for_check(f.id).collect()
     } else {
@@ -117,7 +114,7 @@ pub fn for_finding(f: &Finding) -> Vec<(&'static Incident, &'static str)> {
 
 /// The ids for findings.json: empty unless the finding fails.
 pub fn ids(f: &Finding) -> Vec<&'static str> {
-    for_finding(f).into_iter().map(|(i, _)| i.id).collect()
+    for_finding(f).into_iter().map(|(i, ..)| i.id).collect()
 }
 
 /// docs/incidents.md.
@@ -135,13 +132,13 @@ pub fn markdown() -> String {
          | Incident | Date | Related checks |\n|---|---|---|\n",
     );
     for i in INCIDENTS {
-        let ids: Vec<&str> = i.checks.iter().map(|(c, _)| *c).collect();
+        let ids: Vec<&str> = i.checks.iter().map(|(c, ..)| *c).collect();
         let _ = writeln!(s, "| [{}](#{}) | {} | {} |", i.name, i.id, i.date, ids.join(", "));
     }
     for i in INCIDENTS {
         let _ = write!(s, "\n<a id=\"{}\"></a>\n\n## {}, {}\n\n{}\n\n", i.id, i.name, i.date, i.summary);
-        for (id, rel) in i.checks {
-            let _ = writeln!(s, "- **{id} · {}.** {rel}", title(id));
+        for (id, rel, src) in i.checks {
+            let _ = writeln!(s, "- **{id} · {}.** {rel} ([source]({}))", title(id), i.sources[*src]);
         }
         if let Some(c) = i.caveat {
             let _ = write!(s, "\n{c}\n");
@@ -160,7 +157,7 @@ mod tests {
 
     fn texts(i: &Incident) -> Vec<&'static str> {
         let mut v = vec![i.id, i.name, i.date, i.summary];
-        v.extend(i.checks.iter().map(|(_, r)| *r));
+        v.extend(i.checks.iter().map(|(_, r, _)| *r));
         v.extend(i.caveat);
         v
     }
@@ -183,9 +180,10 @@ mod tests {
             assert!(matches!(i.date[5..].parse::<u8>(), Ok(1..=12)), "{}: month", i.id);
             assert!(!i.sources.is_empty() && i.sources.iter().all(|u| u.starts_with("https://")), "{}: sources", i.id);
             assert!(!i.checks.is_empty(), "{}: no checks", i.id);
-            for (c, rel) in i.checks {
+            for (c, rel, src) in i.checks {
                 assert!(ids.contains(c), "{}: unknown check {c}", i.id);
                 assert!(!rel.is_empty());
+                assert!(*src < i.sources.len(), "{}: {c} cites source {src}, which is not in the list", i.id);
             }
             // One sentence, and nothing that breaks a Markdown table cell.
             assert_eq!(i.summary.matches(". ").count(), 0, "{}: summary is one sentence", i.id);
@@ -217,7 +215,7 @@ mod tests {
         for c in checks::all() {
             let text = words(&format!("{} {} {}", c.title, c.why, c.fix));
             for k in known.iter().filter(|k| text.iter().any(|w| w == *k)) {
-                let mapped = for_check(c.id).any(|(i, _)| texts(i).iter().any(|t| t.contains(k)));
+                let mapped = for_check(c.id).any(|(i, ..)| texts(i).iter().any(|t| t.contains(k)));
                 assert!(mapped, "{} names {k}, but no incident in the table for {} does", c.id, c.id);
             }
         }

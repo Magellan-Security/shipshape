@@ -8,7 +8,7 @@ Shipshape reads the workflow files in `.github/workflows` on each repository's d
 
 | Incident | Date | Related checks |
 |---|---|---|
-| [Ultralytics](#ultralytics) | 2024-12 | ACT-002, ACT-011 |
+| [Ultralytics](#ultralytics) | 2024-12 | ACT-002 |
 | [tj-actions/changed-files](#tj-actions-changed-files) | 2025-03 | ACT-004, ACT-001 |
 | [Nx (s1ngularity)](#nx-s1ngularity) | 2025-08 | ACT-002, ACT-005 |
 | [PostHog (Shai-Hulud 2.0)](#posthog-shai-hulud) | 2025-11 | ACT-001 |
@@ -17,18 +17,17 @@ Shipshape reads the workflow files in `.github/workflows` on each repository's d
 
 ## Ultralytics, 2024-12
 
-Pull requests with crafted branch names set off a `pull_request_target` workflow that expanded the branch name into a shell script; from there the attacker poisoned the GitHub Actions cache used by the build, and malicious versions 8.3.41, 8.3.42, 8.3.45 and 8.3.46 reached PyPI, first through the project's own release workflow and then with a PyPI API token that had not been revoked.
+Pull requests with crafted branch names set off a workflow that expanded the branch name into a shell script; from there the attacker poisoned the GitHub Actions cache used by the build, and malicious versions 8.3.41, 8.3.42, 8.3.45 and 8.3.46 reached PyPI, first through the project's own release workflow and then with a PyPI API token that had not been revoked.
 
-- **ACT-002 · Attacker-controlled text is expanded into a workflow script.** The same pattern as the entry point: a branch name (`github.head_ref`) expanded into a script.
-- **ACT-011 · Actions secrets unchanged for more than a year.** A related pattern: the second round of releases was published with a long-lived PyPI API token that had not been revoked. Short-lived credentials leave no such token behind.
+- **ACT-002 · Attacker-controlled text is expanded into a workflow script.** The same pattern as the entry point: a branch name (`github.head_ref`) expanded into a script. ([source](https://www.wiz.io/blog/ultralytics-ai-library-hacked-via-github-for-cryptomining))
 
-The injection sat in a composite action that the workflow called, not in the workflow file itself. Shipshape reads only the files in `.github/workflows` on the default branch and does not look inside the actions they call.
+Shipshape finds this pattern in the files in `.github/workflows` on the default branch; the same injection inside an action that a workflow calls, composite actions included, does not show.
 
 Sources:
 
-- <https://github.com/ultralytics/ultralytics/issues/18027>
 - <https://blog.pypi.org/posts/2024-12-11-ultralytics-attack-analysis/>
-- <https://github.com/advisories/GHSA-7x29-qqmq-v6qc>
+- <https://www.wiz.io/blog/ultralytics-ai-library-hacked-via-github-for-cryptomining>
+- <https://github.com/ultralytics/ultralytics/issues/18027>
 
 <a id="tj-actions-changed-files"></a>
 
@@ -36,8 +35,8 @@ Sources:
 
 Attackers pointed the version tags of the `tj-actions/changed-files` action, and before that the `v1` tag of `reviewdog/action-setup`, at malicious commits that printed the calling workflow's secrets into its build log, so workflows that used the actions by tag during the attack ran that code.
 
-- **ACT-004 · Third-party actions are not pinned to a commit.** The entry point used: workflows referenced the actions by a tag, and the tags were moved to malicious commits.
-- **ACT-001 · Privileged workflow checks out untrusted pull request code.** The chain began with the same pattern in another project: a `pull_request_target` workflow ran a build file changed by a pull request and leaked a maintainer's token.
+- **ACT-004 · Third-party actions are not pinned to a commit.** The entry point used: workflows referenced the actions by a tag, and the tags were moved to malicious commits. ([source](https://github.com/advisories/GHSA-mrrh-fwg8-r2c3))
+- **ACT-001 · Privileged workflow checks out untrusted pull request code.** The chain began with the same pattern in another project: a `pull_request_target` workflow ran a build file changed by a pull request and leaked a maintainer's token. ([source](https://unit42.paloaltonetworks.com/github-actions-supply-chain-attack/))
 
 Shipshape reads the `uses:` lines of your own workflows, not the code of the actions they call. An action can itself use another action by tag: the reviewdog advisory lists actions that were affected however they were pinned, because they used `reviewdog/action-setup@v1`.
 
@@ -54,10 +53,10 @@ Sources:
 
 A `pull_request_target` workflow in the Nx repository expanded pull request titles into a bash script; through it an attacker took a read and write workflow token, ran the publish workflow on a branch whose script sent them the npm token, and published malicious Nx versions to npm.
 
-- **ACT-002 · Attacker-controlled text is expanded into a workflow script.** The entry point used: a pull request title expanded into a workflow script.
-- **ACT-005 · Workflow token defaults to read and write.** A setting that played a part: the repository's default workflow token could read and write, which let the attacker push a branch and start the publish workflow.
+- **ACT-002 · Attacker-controlled text is expanded into a workflow script.** The entry point used: a pull request title expanded into a workflow script. ([source](https://nx.dev/blog/s1ngularity-postmortem))
+- **ACT-005 · Workflow token defaults to read and write.** A setting that played a part: the repository's default workflow token could read and write, which let the attacker push a branch and start the publish workflow. ([source](https://nx.dev/blog/s1ngularity-postmortem))
 
-The vulnerable workflow had already been removed from the default branch, but older branches still had it, and `pull_request_target` runs the copy of the workflow on the branch a pull request targets. Shipshape reads workflow files on the default branch only, so fix or remove such a workflow on every branch.
+The vulnerable workflow had already been removed from the default branch; the project believes the pull request targeted an older branch that still had it, and `pull_request_target` runs the copy of the workflow on the branch a pull request targets. Shipshape reads workflow files on the default branch only, so fix or remove such a workflow on every branch.
 
 Sources:
 
@@ -70,7 +69,7 @@ Sources:
 
 A `pull_request_target` workflow checked out a pull request's code and ran a script that the pull request had changed, which sent the secrets available to it, including a bot account's personal access token, to the attacker, who later used that token to collect the repository's other secrets and publish malicious PostHog packages to npm.
 
-- **ACT-001 · Privileged workflow checks out untrusted pull request code.** The entry point used: a `pull_request_target` workflow that checked out and ran code from the pull request.
+- **ACT-001 · Privileged workflow checks out untrusted pull request code.** The entry point used: a `pull_request_target` workflow that checked out and ran code from the pull request. ([source](https://posthog.com/handbook/company/post-mortems/2025-11-26-shai-hulud-attack))
 
 This entry covers how the attacker first got into PostHog's repository, not how the wider Shai-Hulud 2.0 worm spread.
 
