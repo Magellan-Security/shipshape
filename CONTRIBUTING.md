@@ -36,6 +36,12 @@ cargo run -- checks --markdown > docs/checks.md
 
 If you add a check, also update the "runs N checks" count in `README.md` (a test compares it).
 
+If you change `action.yml`, keep inputs out of `run:` blocks: map each one through `env:` and
+quote it in the shell (`"$INPUT_ORG"`). An expression inside `run:` is pasted into the script
+before the shell runs it, so a value with shell syntax in it would run as code: the same script
+injection that ACT-002 looks for in workflows. The `action` job in CI checks this and runs the
+action on the demo organization; it never scans a real one.
+
 ## Adding a check
 
 Checks live in `src/checks/`. A check is a pure function of a snapshot (`src/model.rs`): it never

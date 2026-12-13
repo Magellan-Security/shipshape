@@ -46,4 +46,6 @@ src/export.rs      CI outputs: --summary-md job summary and findings.csv
 src/dates.rs       day-precision date handling ("how old is this")
 tests/cli.rs       end-to-end tests of the built binary
 docs/checks.md     generated: `cargo run -- checks --markdown`
+action.yml         composite GitHub Action; no `${{ }}` inside `run:` blocks (CI checks)
+examples/workflows/  copy-ready workflows that use the action
 ```
