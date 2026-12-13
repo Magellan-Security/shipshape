@@ -4,11 +4,13 @@
 //! Nothing here describes a real organization.
 //!
 //! The demo is published, so it must not name or link to a real account.
-//! Logins contain an underscore, which a GitHub organization or personal
-//! account cannot have; the text after it is longer than the 3 to 8 characters
-//! of an Enterprise Managed User shortcode, so no managed user can have it
-//! either. Web links go to `github.example`, a name reserved by RFC 2606.
-//! Build new URLs from `hub` and the existing logins.
+//! Every account name (the organization, people, apps, and the owner of a
+//! third-party action) ends in `_fictional`. A GitHub organization or personal
+//! account cannot contain an underscore, and `fictional` is longer than the 3
+//! to 8 characters of an Enterprise Managed User shortcode, so no managed user
+//! can have the name either. Teams are named inside the organization. Web
+//! links go to `github.example`, a name reserved by RFC 2606; build new URLs
+//! from `hub`. A test fails if the report names a URL outside its allow-list.
 
 use serde_json::json;
 
@@ -29,7 +31,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           allow-unsafe-pr-checkout: true
-      - uses: some-vendor/deploy-preview@v2
+      - uses: some-vendor_fictional/deploy-preview@v2
       - run: |
           echo "Building ${{ github.event.pull_request.title }}"
           npm ci && npm run build
@@ -43,7 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
-      - uses: docker://ghcr.io/example/linter:latest
+      - uses: docker://registry.example/linter:latest
       - run: pnpm install && pnpm test
 "#;
 
@@ -54,7 +56,7 @@ fn wf_pinned() -> String {
 }
 
 pub fn snapshot() -> Snapshot {
-    let hub = "https://github.example/acme_demo";
+    let hub = "https://github.example/acme_fictional";
     let secure = json!({
         "secret_scanning": {"status": "enabled"},
         "secret_scanning_push_protection": {"status": "enabled"},
@@ -72,7 +74,7 @@ pub fn snapshot() -> Snapshot {
         "api_url": "https://api.github.com",
         "viewer": {"login": "robin_fictional", "role": "admin", "scopes": "admin:org_hook, read:org, repo"},
         "org": {
-            "login": "acme_demo",
+            "login": "acme_fictional",
             "plan": "team",
             "name": "Acme Demo (fictional)",
             "html_url": hub,
@@ -114,11 +116,11 @@ pub fn snapshot() -> Snapshot {
         "code_security": {"repositories": 0, "committers": 0},
         "invitations": [{"invitee": "former-intern@example.com", "role": "direct_member", "created_at": "2026-07-20T09:00:00Z", "inviter": "robin_fictional"}],
         "installations": [
-            {"app_slug": "ci-helper", "app_id": 1001, "repository_selection": "all", "created_at": "2024-02-11T10:00:00Z", "updated_at": "2026-01-05T10:00:00Z",
+            {"app_slug": "ci-helper_fictional", "app_id": 1001, "repository_selection": "all", "created_at": "2024-02-11T10:00:00Z", "updated_at": "2026-01-05T10:00:00Z",
              "permissions": {"administration": "write", "contents": "write", "workflows": "write", "metadata": "read"}},
-            {"app_slug": "autofix-bot", "app_id": 1002, "repository_selection": "all", "created_at": "2025-06-01T10:00:00Z", "updated_at": "2026-06-01T10:00:00Z",
+            {"app_slug": "autofix-bot_fictional", "app_id": 1002, "repository_selection": "all", "created_at": "2025-06-01T10:00:00Z", "updated_at": "2026-06-01T10:00:00Z",
              "permissions": {"contents": "write", "pull_requests": "write", "metadata": "read"}},
-            {"app_slug": "compliance-reader", "app_id": 1003, "repository_selection": "selected", "created_at": "2025-01-15T10:00:00Z", "updated_at": "2026-03-01T10:00:00Z",
+            {"app_slug": "compliance-reader_fictional", "app_id": 1003, "repository_selection": "selected", "created_at": "2025-01-15T10:00:00Z", "updated_at": "2026-03-01T10:00:00Z",
              "permissions": {"members": "read", "metadata": "read", "administration": "read"}}
         ],
         "org_hooks": [
@@ -150,7 +152,7 @@ pub fn snapshot() -> Snapshot {
         ],
         "repos": [
             {
-                "name": "web-app", "full_name": "acme_demo/web-app", "html_url": format!("{hub}/web-app"), "visibility": "public",
+                "name": "web-app", "full_name": "acme_fictional/web-app", "html_url": format!("{hub}/web-app"), "visibility": "public",
                 "default_branch": "main", "description": "Customer-facing web application", "language": "TypeScript",
                 "created_at": "2023-01-10T10:00:00Z", "pushed_at": "2026-10-30T10:00:00Z", "deep": true, "viewer_admin": true,
                 "security": {"secret_scanning": {"status": "enabled"}, "secret_scanning_push_protection": {"status": "disabled"}, "dependabot_security_updates": {"status": "disabled"}},
@@ -180,7 +182,7 @@ pub fn snapshot() -> Snapshot {
                 "files": {"codeowners": false, "security_md": false, "dependabot_yml": false, "renovate": false}, "fork_pr_approval": {"approval_policy": "first_time_contributors_new_to_github"}
             },
             {
-                "name": "api", "full_name": "acme_demo/api", "html_url": format!("{hub}/api"), "visibility": "private",
+                "name": "api", "full_name": "acme_fictional/api", "html_url": format!("{hub}/api"), "visibility": "private",
                 "default_branch": "main", "description": "Core API", "language": "Go",
                 "created_at": "2023-01-12T10:00:00Z", "pushed_at": "2026-10-31T10:00:00Z", "deep": true, "viewer_admin": true,
                 "security": {"secret_scanning": {"status": "disabled"}, "secret_scanning_push_protection": {"status": "disabled"}, "dependabot_security_updates": {"status": "disabled"}},
@@ -193,7 +195,7 @@ pub fn snapshot() -> Snapshot {
                 "files": {"codeowners": false, "security_md": false, "dependabot_yml": true, "renovate": false}, "fork_pr_private": {"run_workflows_from_fork_pull_requests": true, "send_write_tokens_to_workflows": true, "send_secrets_and_variables": true, "require_approval_for_fork_pr_workflows": false}
             },
             {
-                "name": "infra", "full_name": "acme_demo/infra", "html_url": format!("{hub}/infra"), "visibility": "private",
+                "name": "infra", "full_name": "acme_fictional/infra", "html_url": format!("{hub}/infra"), "visibility": "private",
                 "default_branch": "main", "description": "Terraform for production", "language": "HCL",
                 "created_at": "2023-05-01T10:00:00Z", "pushed_at": "2026-09-15T10:00:00Z", "deep": true, "viewer_admin": true,
                 "security": secure,
@@ -210,7 +212,7 @@ pub fn snapshot() -> Snapshot {
                 "files": {"codeowners": true, "security_md": false, "dependabot_yml": true, "renovate": false}, "fork_pr_private": {"run_workflows_from_fork_pull_requests": false, "send_write_tokens_to_workflows": false, "send_secrets_and_variables": false, "require_approval_for_fork_pr_workflows": false}
             },
             {
-                "name": "billing", "full_name": "acme_demo/billing", "html_url": format!("{hub}/billing"), "visibility": "private",
+                "name": "billing", "full_name": "acme_fictional/billing", "html_url": format!("{hub}/billing"), "visibility": "private",
                 "default_branch": "main", "description": "Billing service", "language": "Python",
                 "created_at": "2024-02-01T10:00:00Z", "pushed_at": "2026-10-28T10:00:00Z", "deep": true, "viewer_admin": true,
                 "security": secure,
@@ -225,14 +227,14 @@ pub fn snapshot() -> Snapshot {
                 "vulnerability_alerts": true, "code_scanning_default_setup": "unavailable",
                 "actions_permissions": strict_actions, "actions_workflow": read_token,
                 // An allow-list in name only: `*` lets every action through but the one excluded.
-                "selected_actions": {"github_owned_allowed": true, "verified_allowed": false, "patterns_allowed": ["*", "!untrusted-demo/*"]},
+                "selected_actions": {"github_owned_allowed": true, "verified_allowed": false, "patterns_allowed": ["*", "!untrusted_fictional/*"]},
                 "secrets": [{"name": "PAYMENTS_SANDBOX_KEY", "created_at": "2026-09-01T10:00:00Z", "updated_at": "2026-09-01T10:00:00Z"}],
                 "runners": [], "environments": [],
                 "workflows": [{"path": ".github/workflows/ci.yml", "text": wf_pinned()}],
                 "files": {"codeowners": true, "security_md": false, "dependabot_yml": true, "renovate": false}, "fork_pr_private": {"run_workflows_from_fork_pull_requests": true, "send_write_tokens_to_workflows": false, "send_secrets_and_variables": false, "require_approval_for_fork_pr_workflows": true}
             },
             {
-                "name": "legacy-importer", "full_name": "acme_demo/legacy-importer", "html_url": format!("{hub}/legacy-importer"), "visibility": "private",
+                "name": "legacy-importer", "full_name": "acme_fictional/legacy-importer", "html_url": format!("{hub}/legacy-importer"), "visibility": "private",
                 "default_branch": "master", "description": "One-off data import from the old system", "language": "Ruby",
                 "created_at": "2023-02-01T10:00:00Z", "pushed_at": "2024-01-20T10:00:00Z", "deep": true, "viewer_admin": true,
                 "security": {"secret_scanning": {"status": "disabled"}, "secret_scanning_push_protection": {"status": "disabled"}, "dependabot_security_updates": {"status": "disabled"}},
@@ -244,7 +246,7 @@ pub fn snapshot() -> Snapshot {
                 "files": {"codeowners": false, "security_md": false, "dependabot_yml": false, "renovate": false}, "fork_pr_private": {"run_workflows_from_fork_pull_requests": false, "send_write_tokens_to_workflows": false, "send_secrets_and_variables": false, "require_approval_for_fork_pr_workflows": false}
             },
             {
-                "name": "old-marketing-site", "full_name": "acme_demo/old-marketing-site", "html_url": format!("{hub}/old-marketing-site"), "visibility": "private",
+                "name": "old-marketing-site", "full_name": "acme_fictional/old-marketing-site", "html_url": format!("{hub}/old-marketing-site"), "visibility": "private",
                 "archived": true, "default_branch": "main", "description": "Replaced in 2024", "language": "HTML",
                 "created_at": "2022-06-01T10:00:00Z", "pushed_at": "2024-03-01T10:00:00Z", "deep": false
             }
@@ -319,7 +321,7 @@ mod tests {
         assert!(pdf.contains(r#"data-status="fail" data-repos="web-app" open>"#));
         assert!(!pdf.contains("Save as PDF"));
         let screen = report::render(&snap, &audit, &report::Meta { pdf: Some("report.pdf".into()), ..Default::default() });
-        assert!(screen.contains(r#"href="report.pdf" download="shipshape-acme_demo-2026-11-01.pdf""#));
+        assert!(screen.contains(r#"href="report.pdf" download="shipshape-acme_fictional-2026-11-01.pdf""#));
         assert!(!screen.contains(r#"id="print""#));
     }
 
@@ -544,15 +546,55 @@ mod tests {
         assert!(detail.contains("ruleset `x y  [31mRED ]8;;http://evil link`: repository admins can always bypass it"), "{detail:?}");
     }
 
-    /// Hosts the demo may link to: the reserved demo host and the reference pages checks cite.
+    /// Hosts the demo may name besides reserved ones: the API it says it read, the reference
+    /// pages checks cite, and Magellan's site.
     const LINK_HOSTS: &[&str] =
-        &["github.example", "docs.github.com", "securitylab.github.com", "docs.renovatebot.com", "www.magellansec.com"];
+        &["api.github.com", "docs.github.com", "securitylab.github.com", "docs.renovatebot.com", "www.magellansec.com"];
     const REPOSITORY: &str = "https://github.com/Magellan-Security/shipshape";
+
+    /// Whether `host` is under a name reserved for examples by RFC 2606.
+    fn reserved_host(host: &str) -> bool {
+        let host = host.to_ascii_lowercase();
+        let host = host.split(':').next().unwrap_or_default();
+        [".example", ".test", ".invalid"].iter().any(|tld| host.ends_with(tld))
+            || ["example.com", "example.org", "example.net"].iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))
+    }
 
     /// Whether the text at the start of `url` is a link the published demo may carry.
     fn allowed_link(url: &str) -> bool {
-        let host = url.strip_prefix("https://").and_then(|rest| rest.split(['/', '?', '#', '"', ' ']).next());
-        url.starts_with(REPOSITORY) || host.is_some_and(|h| LINK_HOSTS.contains(&h))
+        // The repository itself, not a look-alike such as `.../shipshape-fork` or `.../shipshapeX`.
+        if let Some(rest) = url.strip_prefix(REPOSITORY) {
+            return !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        }
+        let (secure, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+            (Some(rest), _) => (true, rest),
+            (_, Some(rest)) => (false, rest),
+            _ => return false,
+        };
+        let host = rest.split(['/', '?', '#', '"', '\'', ' ', '<', ')', ',', '\n']).next().unwrap_or_default();
+        reserved_host(host) || (secure && LINK_HOSTS.contains(&host))
+    }
+
+    #[test]
+    fn the_link_allow_list_refuses_look_alikes() {
+        for ok in [
+            REPOSITORY,
+            "https://github.com/Magellan-Security/shipshape/blob/main/README.md",
+            "https://github.example/acme_fictional",
+            "http://jenkins.internal.example:8080",
+        ] {
+            assert!(allowed_link(ok), "{ok}");
+        }
+        for bad in [
+            "https://github.com/Magellan-Security/shipshape-anything",
+            "https://github.com/Magellan-Security/shipshapeX",
+            "https://github.com/acme_fictional",
+            "http://docs.github.com/x",
+            "https://example.com.evil.net/",
+            "github.com/someone",
+        ] {
+            assert!(!allowed_link(bad), "{bad}");
+        }
     }
 
     #[test]
@@ -561,7 +603,7 @@ mod tests {
         let audit = checks::run(&snap);
         let screen = report::render(&snap, &audit, &report::Meta { csv: Some("findings.csv".into()), ..Default::default() });
         let pdf = report::render(&snap, &audit, &report::Meta { for_pdf: true, ..Default::default() });
-        for html in [screen, pdf] {
+        for html in [&screen, &pdf] {
             let hrefs: Vec<&str> = html.split("href=\"").skip(1).filter_map(|s| s.split('"').next()).collect();
             assert!(hrefs.iter().filter(|h| h.starts_with("https://github.example/")).count() > 50, "demo items should link");
             for href in hrefs {
@@ -569,15 +611,31 @@ mod tests {
                 assert!(relative || allowed_link(href), "the demo links to {href}");
             }
         }
-        // The CSV and the job summary carry the same URLs as plain text.
+        // Every URL and every `github.com/...` in the published files, links or plain text.
         let csv = crate::export::findings_csv(&audit, None, None);
         let md = crate::export::summary_markdown(&snap, &audit, None, None);
-        for text in [csv, md] {
-            for (at, _) in text.match_indices("github.com") {
-                let start = text[..at].rfind(|c: char| c.is_whitespace() || matches!(c, '"' | '(' | ',' | '<')).map_or(0, |i| i + 1);
+        let json = serde_json::to_string_pretty(&crate::findings_json(&snap, &audit, None, None)).unwrap();
+        let mut urls = 0;
+        for text in [screen, pdf, csv, md, json] {
+            for (at, _) in text.match_indices("://") {
+                let start = text[..at].rfind(|c: char| !c.is_ascii_alphanumeric()).map_or(0, |i| i + 1);
+                let url = &text[start..];
+                // Copy such as "use an `https://` URL" names a scheme, not a host.
+                let has_host = text[at + 3..].starts_with(|c: char| c.is_ascii_alphanumeric());
+                if url.starts_with("http") && has_host {
+                    urls += 1;
+                    assert!(allowed_link(url), "{}", &url[..60.min(url.len())]);
+                }
+            }
+            for (at, _) in text.match_indices("github.com/") {
+                if text[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')) {
+                    continue; // a subdomain such as docs.github.com, not an account page
+                }
+                let start = text[..at].rfind(|c: char| c.is_whitespace() || matches!(c, '"' | '(' | ',' | '<' | '>')).map_or(0, |i| i + 1);
                 assert!(allowed_link(&text[start..]), "{}", &text[start..(at + 40).min(text.len())]);
             }
         }
+        assert!(urls > 100, "the scan should see the demo's URLs");
     }
 
     #[test]

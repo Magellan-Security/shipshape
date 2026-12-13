@@ -13,8 +13,8 @@ product: it should be clean, modern and readable by someone who is not a securit
   it finds on the machine. To try a change, use the tests and `cargo run -- demo --no-open`.
 - **No real organization data in the repository.** Never commit `shipshape-reports/`, snapshots or
   screenshots of a real scan. Screenshots, fixtures and examples use the fictional organization in
-  `src/demo.rs` only. The demo is published, so it names no real account: logins contain an
-  underscore and links go to `https://github.example`; build new demo URLs from `hub`.
+  `src/demo.rs` only. The demo is published, so it names no real account: logins end in
+  `_fictional` and links go to `https://github.example`; build new demo URLs from `hub`.
 - **Data from GitHub is hostile input.** Everything rendered into the report goes through
   `esc`/`rich`/`link` in `src/report.rs`. Keep the Content-Security-Policy strict: no inline
   `style=` attributes, no external resources, no `eval`.

@@ -1107,7 +1107,7 @@ mod tests {
     #[test]
     fn org_settings_reads_only_what_a_check_uses() {
         let gh = GitHub::offline();
-        let c = Collector { gh: &gh, org: "acme_demo", gaps: Mutex::new(Vec::new()) };
+        let c = Collector { gh: &gh, org: "acme_fictional", gaps: Mutex::new(Vec::new()) };
         let mut snap = Snapshot::default();
         org_settings(&c, &mut snap);
         assert_eq!(gh.calls(), 0, "nothing is sent");
@@ -1123,7 +1123,7 @@ mod tests {
     #[test]
     fn selected_actions_are_read_only_for_a_selected_policy() {
         let gh = GitHub::offline();
-        let c = Collector { gh: &gh, org: "acme_demo", gaps: Mutex::new(Vec::new()) };
+        let c = Collector { gh: &gh, org: "acme_fictional", gaps: Mutex::new(Vec::new()) };
         let path = c.org_path("actions/permissions/selected-actions");
         for policy in [None, Some(json!({"allowed_actions": "all"})), Some(json!({"allowed_actions": "local_only"}))] {
             assert!(c.selected_actions("", "Allowed", &path, policy.as_ref()).is_none());

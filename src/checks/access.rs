@@ -872,14 +872,14 @@ mod org_role_tests {
     fn the_demo_fails_on_a_user_and_a_team_and_notes_the_maintain_team() {
         let f = iam010(&snapshot());
         assert_eq!(f.status, Status::Fail);
-        assert_eq!(names(&f), ["acme_demo/platform", "noor_fictional"]);
+        assert_eq!(names(&f), ["acme_fictional/platform", "noor_fictional"]);
         assert_eq!(f.items[0].detail, "team: All-repository admin");
-        assert_eq!(f.items[0].url, "https://github.example/orgs/acme_demo/teams/platform");
+        assert_eq!(f.items[0].url, "https://github.example/orgs/acme_fictional/teams/platform");
         assert_eq!(f.items[1].detail, "All-repository admin");
         assert_eq!(f.items[1].url, "https://github.example/noor_fictional");
         // lee_fictional is an owner and holds the role through the team: neither listed nor counted.
         assert!(f.note.contains("left out, since they have this access anyway: lee_fictional."), "{}", f.note);
-        assert!(f.note.contains("team acme_demo/docs (All-repository maintain)"), "{}", f.note);
+        assert!(f.note.contains("team acme_fictional/docs (All-repository maintain)"), "{}", f.note);
         assert!(f.note.starts_with("Owners"), "a failure is not called a pass: {}", f.note);
     }
 
@@ -915,7 +915,7 @@ mod org_role_tests {
         custom.source = "Organization".into();
         let f = iam010(&with_roles(vec![role("ci_cd_admin", "", vec![], vec![team("build", "direct", "")]), custom]));
         assert_eq!(f.status, Status::Fail);
-        assert_eq!(names(&f), ["acme_demo/build", "noor_fictional"]);
+        assert_eq!(names(&f), ["acme_fictional/build", "noor_fictional"]);
         assert_eq!(f.items[0].detail, "team: CI/CD admin");
         assert_eq!(f.items[1].detail, "custom role `Release  crew` (based on admin)");
     }
@@ -937,7 +937,7 @@ mod org_role_tests {
         ]));
         assert_eq!(f.status, Status::Fail);
         // `web` holds it only through `platform`; ari_fictional and jo_fictional only through the teams.
-        assert_eq!(names(&f), ["acme_demo/platform", "mo_fictional"]);
+        assert_eq!(names(&f), ["acme_fictional/platform", "mo_fictional"]);
         assert_eq!(f.items[0].detail, "team: All-repository admin; CI/CD admin; 2 members who are not owners hold it through this team");
         assert_eq!(f.items[1].detail, "All-repository admin (directly and through team `platform`)");
 
@@ -1027,7 +1027,7 @@ mod org_role_tests {
         snap.members = None;
         let f = iam010(&snap);
         assert_eq!(f.status, Status::Fail);
-        assert_eq!(names(&f), ["acme_demo/platform", "noor_fictional"]);
+        assert_eq!(names(&f), ["acme_fictional/platform", "noor_fictional"]);
         // lee_fictional, an owner, can no longer be told apart and is counted under the team.
         assert_eq!(f.items[0].detail, "team: All-repository admin; 1 member holds it through this team");
         assert!(f.note.contains("owner list could not be read"), "{}", f.note);

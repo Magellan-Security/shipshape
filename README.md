@@ -31,9 +31,6 @@ lists your organization's weak points, so do not commit it. The default `gh auth
 to start, and the report is most complete for an organization owner. Whatever could not be read is
 listed under Coverage with how to include it.
 
-[See a live report](https://magellan-security.github.io/shipshape/demo/): the full, clickable
-report for the demo organization.
-
 [![The Shipshape report for a fictional organization](docs/report.png)](https://magellan-security.github.io/shipshape/demo/)
 
 Shipshape reads your organization's settings, people, repositories, workflows, apps, keys and

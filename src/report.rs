@@ -1584,7 +1584,7 @@ mod tests {
         let hostile = "<img src=x onerror=alert(1)>";
         let delta = Delta {
             since: "2026-10-01T09:00:00Z".into(),
-            new: vec![change("ACT-001", "web-app", "web-app", "https://github.example/acme_demo/web-app")],
+            new: vec![change("ACT-001", "web-app", "web-app", "https://github.example/acme_fictional/web-app")],
             fixed: vec![change("<b>OLD-1</b>", hostile, hostile, "javascript:alert(1)")],
             ..Default::default()
         };
@@ -1696,7 +1696,7 @@ mod tests {
         let snap = crate::demo::snapshot();
         let audit = crate::checks::run(&snap);
         let csv = || Some("findings.csv".to_string());
-        let link = r#"<a class="btn" href="findings.csv" download="shipshape-acme_demo-2026-11-01.csv">Download CSV</a>"#;
+        let link = r#"<a class="btn" href="findings.csv" download="shipshape-acme_fictional-2026-11-01.csv">Download CSV</a>"#;
         let screen = render(&snap, &audit, &Meta { csv: csv(), ..Default::default() });
         assert!(screen.contains(link));
         // After the PDF button, whichever form it takes.
