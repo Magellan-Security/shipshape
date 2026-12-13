@@ -2,6 +2,15 @@
 //!
 //! It powers `shipshape demo`, the screenshots in the README and the tests.
 //! Nothing here describes a real organization.
+//!
+//! The demo is published, so it must not name or link to a real account.
+//! Every account name (the organization, people, apps, and the owner of a
+//! third-party action) ends in `_fictional`. A GitHub organization or personal
+//! account cannot contain an underscore, and `fictional` is longer than the 3
+//! to 8 characters of an Enterprise Managed User shortcode, so no managed user
+//! can have the name either. Teams are named inside the organization. Web
+//! links go to `github.example`, a name reserved by RFC 2606; build new URLs
+//! from `hub`. A test fails if the report names a URL outside its allow-list.
 
 use serde_json::json;
 
@@ -22,7 +31,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           allow-unsafe-pr-checkout: true
-      - uses: some-vendor/deploy-preview@v2
+      - uses: some-vendor_fictional/deploy-preview@v2
       - run: |
           echo "Building ${{ github.event.pull_request.title }}"
           npm ci && npm run build
@@ -36,8 +45,55 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
-      - uses: docker://ghcr.io/example/linter:latest
+      - uses: docker://registry.example/linter:latest
       - run: pnpm install && pnpm test
+"#;
+
+/// ACT-019: a pull request's artifact is unpacked over the checkout, then a script from it runs.
+const WF_PUBLISH_PREVIEW: &str = r#"name: Publish preview
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+permissions:
+  contents: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: preview
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - run: ./scripts/deploy.sh
+        env:
+          DEPLOY_TOKEN: ${{ secrets.PREVIEW_DEPLOY_TOKEN }}
+"#;
+
+/// The same handover done safely: unpacked under runner.temp and read as data.
+const WF_PREVIEW_REPORT: &str = r#"name: Preview report
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+permissions:
+  contents: read
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: preview
+          path: ${{ runner.temp }}/artifacts
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - run: |
+          number=$(cat "$RUNNER_TEMP/artifacts/pr-number")
+          [[ "$number" =~ ^[0-9]+$ ]] || exit 1
+          echo "Preview built for pull request $number"
 "#;
 
 fn wf_pinned() -> String {
@@ -47,12 +103,16 @@ fn wf_pinned() -> String {
 }
 
 pub fn snapshot() -> Snapshot {
-    let hub = "https://github.com/acme-demo";
+    let hub = "https://github.example/acme_fictional";
     let secure = json!({
         "secret_scanning": {"status": "enabled"},
         "secret_scanning_push_protection": {"status": "enabled"},
+        "secret_scanning_delegated_bypass": {"status": "enabled"},
         "dependabot_security_updates": {"status": "enabled"}
     });
+    // The same, except that anyone with write access can bypass push protection (SEC-012).
+    let mut open_bypass = secure.clone();
+    open_bypass["secret_scanning_delegated_bypass"] = json!({"status": "disabled"});
     let strict_actions = json!({"enabled": true, "allowed_actions": "selected"});
     let read_token = json!({"default_workflow_permissions": "read", "can_approve_pull_request_reviews": false});
     let loose_actions = json!({"enabled": true, "allowed_actions": "all"});
@@ -63,9 +123,9 @@ pub fn snapshot() -> Snapshot {
         "tool_version": env!("CARGO_PKG_VERSION"),
         "collected_at": "2026-11-01T12:00:00Z",
         "api_url": "https://api.github.com",
-        "viewer": {"login": "robin-demo", "role": "admin", "scopes": "admin:org_hook, read:org, repo"},
+        "viewer": {"login": "robin_fictional", "role": "admin", "scopes": "admin:org_hook, read:org, repo"},
         "org": {
-            "login": "acme-demo",
+            "login": "acme_fictional",
             "plan": "team",
             "name": "Acme Demo (fictional)",
             "html_url": hub,
@@ -82,36 +142,36 @@ pub fn snapshot() -> Snapshot {
             "secret_scanning_push_protection_enabled_for_new_repositories": false
         },
         "members": [
-            {"login": "robin-demo", "html_url": "https://github.com/robin-demo", "role": "admin"},
-            {"login": "sam-demo", "html_url": "https://github.com/sam-demo", "role": "admin"},
-            {"login": "lee-demo", "html_url": "https://github.com/lee-demo", "role": "admin"},
-            {"login": "kai-demo", "html_url": "https://github.com/kai-demo", "role": "admin"},
-            {"login": "noor-demo", "html_url": "https://github.com/noor-demo", "role": "member"}
+            {"login": "robin_fictional", "html_url": "https://github.example/robin_fictional", "role": "admin"},
+            {"login": "sam_fictional", "html_url": "https://github.example/sam_fictional", "role": "admin"},
+            {"login": "lee_fictional", "html_url": "https://github.example/lee_fictional", "role": "admin"},
+            {"login": "kai_fictional", "html_url": "https://github.example/kai_fictional", "role": "admin"},
+            {"login": "noor_fictional", "html_url": "https://github.example/noor_fictional", "role": "member"}
         ],
         "org_roles": [
             {"name": "All-repository admin", "base_role": "admin", "source": "Predefined",
              "users": [
-                {"login": "noor-demo", "assignment": "direct"},
-                {"login": "lee-demo", "assignment": "indirect", "inherited_from": ["platform"]}
+                {"login": "noor_fictional", "assignment": "direct"},
+                {"login": "lee_fictional", "assignment": "indirect", "inherited_from": ["platform"]}
              ],
              "teams": [{"slug": "platform", "assignment": "direct"}]},
             {"name": "CI/CD admin", "base_role": "", "source": "Predefined", "users": [], "teams": []},
             {"name": "All-repository maintain", "base_role": "maintain", "source": "Predefined", "users": [], "teams": [{"slug": "docs", "assignment": "direct"}]},
             {"name": "All-repository write", "base_role": "write", "source": "Predefined", "users": [], "teams": []}
         ],
-        "two_factor_disabled": ["sam-demo"],
-        "two_factor_insecure": ["lee-demo"],
-        "outside_collaborators": [{"login": "contractor-demo", "html_url": "https://github.com/contractor-demo"}],
-        "outside_two_factor_disabled": ["contractor-demo"],
+        "two_factor_disabled": ["sam_fictional"],
+        "two_factor_insecure": ["lee_fictional"],
+        "outside_collaborators": [{"login": "contractor_fictional", "html_url": "https://github.example/contractor_fictional"}],
+        "outside_two_factor_disabled": ["contractor_fictional"],
         "secret_protection": {"repositories": 1, "committers": 4},
         "code_security": {"repositories": 0, "committers": 0},
-        "invitations": [{"invitee": "former-intern@example.com", "role": "direct_member", "created_at": "2026-07-20T09:00:00Z", "inviter": "robin-demo"}],
+        "invitations": [{"invitee": "former-intern@example.com", "role": "direct_member", "created_at": "2026-07-20T09:00:00Z", "inviter": "robin_fictional"}],
         "installations": [
-            {"app_slug": "ci-helper", "app_id": 1001, "repository_selection": "all", "created_at": "2024-02-11T10:00:00Z", "updated_at": "2026-01-05T10:00:00Z",
+            {"app_slug": "ci-helper_fictional", "app_id": 1001, "repository_selection": "all", "created_at": "2024-02-11T10:00:00Z", "updated_at": "2026-01-05T10:00:00Z",
              "permissions": {"administration": "write", "contents": "write", "workflows": "write", "metadata": "read"}},
-            {"app_slug": "autofix-bot", "app_id": 1002, "repository_selection": "all", "created_at": "2025-06-01T10:00:00Z", "updated_at": "2026-06-01T10:00:00Z",
+            {"app_slug": "autofix-bot_fictional", "app_id": 1002, "repository_selection": "all", "created_at": "2025-06-01T10:00:00Z", "updated_at": "2026-06-01T10:00:00Z",
              "permissions": {"contents": "write", "pull_requests": "write", "metadata": "read"}},
-            {"app_slug": "compliance-reader", "app_id": 1003, "repository_selection": "selected", "created_at": "2025-01-15T10:00:00Z", "updated_at": "2026-03-01T10:00:00Z",
+            {"app_slug": "compliance-reader_fictional", "app_id": 1003, "repository_selection": "selected", "created_at": "2025-01-15T10:00:00Z", "updated_at": "2026-03-01T10:00:00Z",
              "permissions": {"members": "read", "metadata": "read", "administration": "read"}}
         ],
         "org_hooks": [
@@ -132,8 +192,13 @@ pub fn snapshot() -> Snapshot {
             {"repo": "api", "severity": "medium", "title": "tinyyaml: denial of service", "created_at": "2026-10-01T10:00:00Z", "html_url": format!("{hub}/api/security/dependabot/3")}
         ],
         "secret_alerts": [
-            {"repo": "web-app", "title": "Amazon AWS Access Key ID", "created_at": "2026-05-04T10:00:00Z", "html_url": format!("{hub}/web-app/security/secret-scanning/1")},
-            {"repo": "web-app", "title": "Stripe API Key", "created_at": "2026-10-20T10:00:00Z", "html_url": format!("{hub}/web-app/security/secret-scanning/2")}
+            {"repo": "web-app", "title": "Amazon AWS Access Key ID", "created_at": "2026-05-04T10:00:00Z", "html_url": format!("{hub}/web-app/security/secret-scanning/1"),
+             "validity": "unknown", "publicly_leaked": true, "multi_repo": false, "bypassed": false},
+            {"repo": "web-app", "title": "Stripe API Key", "created_at": "2026-10-20T10:00:00Z", "html_url": format!("{hub}/web-app/security/secret-scanning/2"),
+             "validity": "active", "publicly_leaked": false, "multi_repo": false, "bypassed": true}
+        ],
+        "bypassed_closed": [
+            {"repo": "billing", "resolution": "used_in_tests", "resolved_at": "2026-10-12T10:00:00Z"}
         ],
         "code_alerts": [
             {"repo": "web-app", "severity": "high", "title": "Database query built from user-controlled sources", "created_at": "2026-08-15T10:00:00Z", "html_url": format!("{hub}/web-app/security/code-scanning/1")}
@@ -143,7 +208,7 @@ pub fn snapshot() -> Snapshot {
         ],
         "repos": [
             {
-                "name": "web-app", "full_name": "acme-demo/web-app", "html_url": format!("{hub}/web-app"), "visibility": "public",
+                "name": "web-app", "full_name": "acme_fictional/web-app", "html_url": format!("{hub}/web-app"), "visibility": "public",
                 "default_branch": "main", "description": "Customer-facing web application", "language": "TypeScript",
                 "created_at": "2023-01-10T10:00:00Z", "pushed_at": "2026-10-30T10:00:00Z", "deep": true, "viewer_admin": true,
                 "security": {"secret_scanning": {"status": "enabled"}, "secret_scanning_push_protection": {"status": "disabled"}, "dependabot_security_updates": {"status": "disabled"}},
@@ -160,7 +225,7 @@ pub fn snapshot() -> Snapshot {
                 "hooks": [
                     {"id": 21, "active": true, "events": ["push"], "target": "http://jenkins.internal.example:8080", "insecure_ssl": false, "has_secret": false, "last_status": 502}
                 ],
-                "outside_collaborators": [{"login": "contractor-demo", "role": "admin"}],
+                "outside_collaborators": [{"login": "contractor_fictional", "role": "admin"}],
                 "vulnerability_alerts": true, "private_vulnerability_reporting": false, "code_scanning_default_setup": "not-configured",
                 "actions_permissions": loose_actions, "actions_workflow": write_token,
                 "secrets": [
@@ -169,11 +234,11 @@ pub fn snapshot() -> Snapshot {
                 ],
                 "runners": [{"name": "preview-runner", "os": "linux", "status": "online"}],
                 "environments": [{"name": "production", "required_reviewers": false, "wait_timer": false, "branch_policy": false, "admins_can_bypass": true}],
-                "workflows": [{"path": ".github/workflows/preview.yml", "text": WF_PR_TARGET}, {"path": ".github/workflows/ci.yml", "text": WF_CI_UNPINNED}],
+                "workflows": [{"path": ".github/workflows/preview.yml", "text": WF_PR_TARGET}, {"path": ".github/workflows/ci.yml", "text": WF_CI_UNPINNED}, {"path": ".github/workflows/publish-preview.yml", "text": WF_PUBLISH_PREVIEW}],
                 "files": {"codeowners": false, "security_md": false, "dependabot_yml": false, "renovate": false}, "fork_pr_approval": {"approval_policy": "first_time_contributors_new_to_github"}
             },
             {
-                "name": "api", "full_name": "acme-demo/api", "html_url": format!("{hub}/api"), "visibility": "private",
+                "name": "api", "full_name": "acme_fictional/api", "html_url": format!("{hub}/api"), "visibility": "private",
                 "default_branch": "main", "description": "Core API", "language": "Go",
                 "created_at": "2023-01-12T10:00:00Z", "pushed_at": "2026-10-31T10:00:00Z", "deep": true, "viewer_admin": true,
                 "security": {"secret_scanning": {"status": "disabled"}, "secret_scanning_push_protection": {"status": "disabled"}, "dependabot_security_updates": {"status": "disabled"}},
@@ -186,7 +251,7 @@ pub fn snapshot() -> Snapshot {
                 "files": {"codeowners": false, "security_md": false, "dependabot_yml": true, "renovate": false}, "fork_pr_private": {"run_workflows_from_fork_pull_requests": true, "send_write_tokens_to_workflows": true, "send_secrets_and_variables": true, "require_approval_for_fork_pr_workflows": false}
             },
             {
-                "name": "infra", "full_name": "acme-demo/infra", "html_url": format!("{hub}/infra"), "visibility": "private",
+                "name": "infra", "full_name": "acme_fictional/infra", "html_url": format!("{hub}/infra"), "visibility": "private",
                 "default_branch": "main", "description": "Terraform for production", "language": "HCL",
                 "created_at": "2023-05-01T10:00:00Z", "pushed_at": "2026-09-15T10:00:00Z", "deep": true, "viewer_admin": true,
                 "security": secure,
@@ -196,17 +261,17 @@ pub fn snapshot() -> Snapshot {
                 "deploy_keys": [], "hooks": [], "outside_collaborators": [],
                 "vulnerability_alerts": true, "code_scanning_default_setup": "unavailable",
                 "actions_permissions": strict_actions, "actions_workflow": read_token,
-                "selected_actions": {"github_owned_allowed": true, "verified_allowed": false, "patterns_allowed": ["example-vendor/*"]},
+                "selected_actions": {"github_owned_allowed": true, "verified_allowed": false, "patterns_allowed": ["example-vendor_fictional/*"]},
                 "secrets": [], "runners": [],
                 "environments": [{"name": "production", "required_reviewers": true, "wait_timer": false, "branch_policy": true, "admins_can_bypass": false}],
-                "workflows": [{"path": ".github/workflows/ci.yml", "text": wf_pinned()}],
+                "workflows": [{"path": ".github/workflows/ci.yml", "text": wf_pinned()}, {"path": ".github/workflows/preview-report.yml", "text": WF_PREVIEW_REPORT}],
                 "files": {"codeowners": true, "security_md": false, "dependabot_yml": true, "renovate": false}, "fork_pr_private": {"run_workflows_from_fork_pull_requests": false, "send_write_tokens_to_workflows": false, "send_secrets_and_variables": false, "require_approval_for_fork_pr_workflows": false}
             },
             {
-                "name": "billing", "full_name": "acme-demo/billing", "html_url": format!("{hub}/billing"), "visibility": "private",
+                "name": "billing", "full_name": "acme_fictional/billing", "html_url": format!("{hub}/billing"), "visibility": "private",
                 "default_branch": "main", "description": "Billing service", "language": "Python",
                 "created_at": "2024-02-01T10:00:00Z", "pushed_at": "2026-10-28T10:00:00Z", "deep": true, "viewer_admin": true,
-                "security": secure,
+                "security": open_bypass,
                 "protection_state": "unprotected",
                 "rules": [
                     {"type": "pull_request", "ruleset_id": 4101, "parameters": {"required_approving_review_count": 1, "dismiss_stale_reviews_on_push": false}},
@@ -218,14 +283,14 @@ pub fn snapshot() -> Snapshot {
                 "vulnerability_alerts": true, "code_scanning_default_setup": "unavailable",
                 "actions_permissions": strict_actions, "actions_workflow": read_token,
                 // An allow-list in name only: `*` lets every action through but the one excluded.
-                "selected_actions": {"github_owned_allowed": true, "verified_allowed": false, "patterns_allowed": ["*", "!untrusted-demo/*"]},
+                "selected_actions": {"github_owned_allowed": true, "verified_allowed": false, "patterns_allowed": ["*", "!untrusted_fictional/*"]},
                 "secrets": [{"name": "PAYMENTS_SANDBOX_KEY", "created_at": "2026-09-01T10:00:00Z", "updated_at": "2026-09-01T10:00:00Z"}],
                 "runners": [], "environments": [],
                 "workflows": [{"path": ".github/workflows/ci.yml", "text": wf_pinned()}],
                 "files": {"codeowners": true, "security_md": false, "dependabot_yml": true, "renovate": false}, "fork_pr_private": {"run_workflows_from_fork_pull_requests": true, "send_write_tokens_to_workflows": false, "send_secrets_and_variables": false, "require_approval_for_fork_pr_workflows": true}
             },
             {
-                "name": "legacy-importer", "full_name": "acme-demo/legacy-importer", "html_url": format!("{hub}/legacy-importer"), "visibility": "private",
+                "name": "legacy-importer", "full_name": "acme_fictional/legacy-importer", "html_url": format!("{hub}/legacy-importer"), "visibility": "private",
                 "default_branch": "master", "description": "One-off data import from the old system", "language": "Ruby",
                 "created_at": "2023-02-01T10:00:00Z", "pushed_at": "2024-01-20T10:00:00Z", "deep": true, "viewer_admin": true,
                 "security": {"secret_scanning": {"status": "disabled"}, "secret_scanning_push_protection": {"status": "disabled"}, "dependabot_security_updates": {"status": "disabled"}},
@@ -237,13 +302,74 @@ pub fn snapshot() -> Snapshot {
                 "files": {"codeowners": false, "security_md": false, "dependabot_yml": false, "renovate": false}, "fork_pr_private": {"run_workflows_from_fork_pull_requests": false, "send_write_tokens_to_workflows": false, "send_secrets_and_variables": false, "require_approval_for_fork_pr_workflows": false}
             },
             {
-                "name": "old-marketing-site", "full_name": "acme-demo/old-marketing-site", "html_url": format!("{hub}/old-marketing-site"), "visibility": "private",
+                "name": "old-marketing-site", "full_name": "acme_fictional/old-marketing-site", "html_url": format!("{hub}/old-marketing-site"), "visibility": "private",
                 "archived": true, "default_branch": "main", "description": "Replaced in 2024", "language": "HTML",
                 "created_at": "2022-06-01T10:00:00Z", "pushed_at": "2024-03-01T10:00:00Z", "deep": false
             }
         ]
     });
-    serde_json::from_value(value).expect("the demo snapshot matches the model")
+    let mut snap: Snapshot = serde_json::from_value(value).expect("the demo snapshot matches the model");
+    actions_supply(&mut snap);
+    snap
+}
+
+/// A commit that a fictional action's release tag points at.
+const VENDOR_SHA: &str = "5f3c9a1e2b7d4c6f8a0e1d2c3b4a5f6e7d8c9b0a";
+
+/// ACT-017 and ACT-018: a release workflow in `web-app`, and advisories that are as fictional as the
+/// actions they name (ids of GitHub's shape that no real advisory has). Real actions get no advisory.
+fn actions_supply(snap: &mut Snapshot) {
+    let release = format!(
+        "name: Release\non:\n  push:\n    tags: ['v*']\npermissions:\n  contents: write\njobs:\n  release:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{SHA} # v4.2.2\n      - uses: example-vendor_fictional/sign-artifacts@{VENDOR_SHA} # v1.3.0\n      - uses: example-vendor_fictional/legacy-upload@v1\n      - uses: example-vendor_fictional/notify@main\n"
+    );
+    if let Some(web) = snap.repos.iter_mut().find(|r| r.name == "web-app") {
+        web.workflows
+            .get_or_insert_with(Vec::new)
+            .push(crate::model::WorkflowFile { path: ".github/workflows/release.yml".into(), text: release });
+    }
+    let fictional = |id: &str, sev: &str, what: &str, package: &str, range: &str, patched: Option<&str>| json!({"ghsa_id": id, "severity": sev, "summary": format!("Fictional advisory for the demo: {what}"), "package": package, "range": range, "first_patched": patched});
+    snap.action_advisories = serde_json::from_value(json!([
+        fictional(
+            "GHSA-2222-2222-2222",
+            "high",
+            "the v2 tag pointed at a malicious commit for two hours; it has been restored.",
+            "some-vendor_fictional/deploy-preview",
+            "= 2",
+            None
+        ),
+        fictional(
+            "GHSA-3333-3333-3333",
+            "medium",
+            "signing keys are written to the job log.",
+            "example-vendor_fictional/sign-artifacts",
+            ">= 1.0.0, < 1.4.1",
+            Some("1.4.1")
+        ),
+        fictional(
+            "GHSA-4444-4444-4444",
+            "low",
+            "webhook URLs are written to the job log.",
+            "example-vendor_fictional/notify",
+            "< 3.1.0",
+            Some("3.1.0")
+        ),
+    ]))
+    .ok();
+    let repo = |name: &str, archived: bool| json!({"name": name, "archived": archived});
+    snap.action_repos = serde_json::from_value(json!([
+        repo("actions/checkout", false),
+        repo("actions/download-artifact", false),
+        repo("pnpm/action-setup", false),
+        repo("some-vendor_fictional/deploy-preview", false),
+        repo("example-vendor_fictional/legacy-upload", true),
+        repo("example-vendor_fictional/notify", false),
+        {"name": "example-vendor_fictional/sign-artifacts", "archived": false, "pinned_tags": {VENDOR_SHA: "v1.3.0"}},
+    ]))
+    .ok();
+    // `example-vendor_fictional/notify@main` is a branch: recorded under Coverage, as the collector does.
+    let unmatched = crate::checks::unmatched_versions(snap);
+    snap.gaps.extend(unmatched);
+    snap.gaps.sort_by(|a, b| (&a.area, &a.repo).cmp(&(&b.area, &b.repo)));
 }
 
 #[cfg(test)]
@@ -312,7 +438,7 @@ mod tests {
         assert!(pdf.contains(r#"data-status="fail" data-repos="web-app" open>"#));
         assert!(!pdf.contains("Save as PDF"));
         let screen = report::render(&snap, &audit, &report::Meta { pdf: Some("report.pdf".into()), ..Default::default() });
-        assert!(screen.contains(r#"href="report.pdf" download="shipshape-acme-demo-2026-11-01.pdf""#));
+        assert!(screen.contains(r#"href="report.pdf" download="shipshape-acme_fictional-2026-11-01.pdf""#));
         assert!(!screen.contains(r#"id="print""#));
     }
 
@@ -412,6 +538,8 @@ mod tests {
     fn older_snapshot() -> Snapshot {
         let mut snap = snapshot();
         snap.org_roles = None;
+        snap.action_advisories = None;
+        snap.action_repos = None;
         snap.org_fork_pr_private = None;
         snap.org_fork_pr_approval = None;
         snap.runner_groups = None;
@@ -455,6 +583,8 @@ mod tests {
             ("Organization fork pull request approval policy", ""),
             ("Organization runner groups", ""),
             ("Organization roles", ""),
+            ("Actions advisory database", ""),
+            ("Action repositories", ""),
         ] {
             assert!(rows.contains(&want), "{want:?} missing from Coverage: {rows:?}");
         }
@@ -467,7 +597,7 @@ mod tests {
         assert_eq!((act7.assessed, act7.unknown), (3, 2), "{}", act7.note);
         assert!(!act7.note.contains("could not be read with this token"), "{}", act7.note);
         assert!(act7.note.contains("2 repositories have no list of allowed actions in this snapshot"), "{}", act7.note);
-        for id in ["ACT-014", "ACT-015", "ACT-016", "IAM-010"] {
+        for id in ["ACT-014", "ACT-015", "ACT-016", "ACT-017", "ACT-018", "IAM-010"] {
             let f = get(id);
             assert_eq!(f.status, Status::Unknown, "{id}");
             assert!(!f.note.contains("admin:org"), "{id} blames a scope the token has: {}", f.note);
@@ -487,6 +617,11 @@ mod tests {
         let html = report::render(&snap, &audit, &report::Meta::default());
         assert!(!html.contains("GitHub refused no request outright"));
         assert!(html.contains("scan again with this version of Shipshape"));
+        // Unread advisories are not "none" in the inventory, and the header names both gaps.
+        let inventory = html.split(r#"<section id="actions-inventory""#).nth(1).unwrap().split("</section>").next().unwrap();
+        assert!(!inventory.contains(">none<"), "{inventory}");
+        assert!(inventory.contains(">not read<"), "{inventory}");
+        assert!(inventory.contains("The advisory database and whether repositories are archived were not read"), "{inventory}");
 
         // A gap the collector recorded keeps its own row and its scope advice.
         let mut refused = older_snapshot();
@@ -535,5 +670,248 @@ mod tests {
         assert_eq!(detail.matches('`').count(), 4, "{detail:?}");
         assert!(detail.chars().all(|c| crate::terminal_safe(&c)), "{detail:?}");
         assert!(detail.contains("ruleset `x y  [31mRED ]8;;http://evil link`: repository admins can always bypass it"), "{detail:?}");
+    }
+
+    #[test]
+    fn demo_shows_advisories_archived_actions_and_the_inventory() {
+        let snap = snapshot();
+        let audit = checks::run(&snap);
+        let get = |id: &str| audit.findings.iter().find(|f| f.id == id).unwrap();
+        let act17 = get("ACT-017");
+        assert_eq!(act17.status, Status::Fail);
+        let web = &act17.items.iter().find(|i| i.repo == "web-app").unwrap().detail;
+        // A version tag where Dependabot alerts are on, and a commit pin mapped through its release tag.
+        assert!(web.contains("preview.yml:14 `some-vendor_fictional/deploy-preview@v2` (read as 2.0.0 as GitHub does): GHSA-2222-2222-2222 (high severity) lists `= 2` as affected, no patched version, also raised by Dependabot"), "{web}");
+        assert!(web.contains("`example-vendor_fictional/sign-artifacts@5f3c9a1e2b7d` (release `v1.3.0`): GHSA-3333-3333-3333 (medium severity) lists `>= 1.0.0, < 1.4.1` as affected, first patched `1.4.1`"), "{web}");
+        assert!(!web.contains("1.4.1`, also raised"), "Dependabot does not alert on commit pins: {web}");
+        assert!(web.contains("1 use could not be matched (see Coverage)"), "{web}");
+        assert!(!web.to_lowercase().contains("compromised code"));
+        let act18 = get("ACT-018");
+        assert_eq!(act18.status, Status::Fail);
+        assert_eq!(
+            act18.items.iter().map(|i| i.detail.as_str()).collect::<Vec<_>>(),
+            ["release.yml:13 `example-vendor_fictional/legacy-upload@v1`"]
+        );
+        // The branch ref is listed under Coverage, not passed.
+        let gap = snap.gaps.iter().find(|g| g.area == "Action versions").expect("a Coverage row");
+        assert_eq!(gap.repo, "web-app");
+        assert!(gap.message.contains("example-vendor_fictional/notify@main: not a release version"), "{}", gap.message);
+
+        let html = report::render(&snap, &audit, &report::Meta::default());
+        assert!(html.contains(r##"<a href="#actions-inventory">Actions inventory <span class="count">7</span></a>"##));
+        assert!(html.contains(r#"<a href="https://github.com/advisories/GHSA-3333-3333-3333" target="_blank""#));
+        assert!(html.contains(r#"<span class="tag hit">1 use in range</span>"#));
+        assert!(html.contains("Nothing to change on the token. Use a release tag"));
+    }
+
+    #[test]
+    fn inventory_without_actions_and_too_many_tags_say_what_is_true() {
+        let mut snap = snapshot();
+        for r in &mut snap.repos {
+            r.workflows = Some(Vec::new());
+        }
+        (snap.action_advisories, snap.action_repos) = (None, None);
+        snap.gaps.retain(|g| !g.area.starts_with("Action"));
+        snap.gaps.push(crate::model::Gap {
+            area: checks::AREA_ACTION_TAGS.into(),
+            status: 0,
+            message: "`x/y`: more than 5000 tags".into(),
+            ..Default::default()
+        });
+        let html = report::render(&snap, &checks::run(&snap), &report::Meta::default());
+        assert!(html.contains("No actions from other repositories were found"));
+        assert!(!html.contains("was not read") && !html.contains("were not read"), "no Coverage row backs it");
+        assert!(html.contains("running the scan again will not help"));
+    }
+
+    #[test]
+    fn advisory_text_is_escaped_and_odd_ids_are_not_linked() {
+        let mut snap = snapshot();
+        let adv = &mut snap.action_advisories.as_mut().unwrap()[0];
+        adv.summary = r#"<img src=x onerror=alert(1)> "quoted""#.into();
+        adv.range = "= 2<script>".into();
+        adv.first_patched = Some("<b>3</b>".into());
+        adv.ghsa_id = r#"GHSA-2222-2222-2222" onclick="x"#.into();
+        let html = report::render(&snap, &checks::run(&snap), &report::Meta::default());
+        assert!(html.contains("&lt;img src=x onerror=alert(1)&gt; &quot;quoted&quot;"));
+        assert!(html.contains("<code>= 2&lt;script&gt;</code>") && html.contains("<code>&lt;b&gt;3&lt;/b&gt;</code>"));
+        assert!(!html.contains("<img src=x") && !html.contains("<b>3</b>") && !html.contains(r#"" onclick="x"#));
+        assert!(!html.contains("advisories/GHSA-2222"), "an id without GitHub's shape is not linked");
+
+        // The patched version cannot break the detail's code spans or reach a terminal.
+        let mut snap = snapshot();
+        let adv = snap.action_advisories.as_mut().unwrap().iter_mut().find(|a| a.ghsa_id == "GHSA-3333-3333-3333").unwrap();
+        adv.first_patched = Some("1.4.1`<img src=x>`\u{1b}[31m\u{202e}".into());
+        let f = checks::run(&snap).findings.into_iter().find(|f| f.id == "ACT-017").unwrap();
+        let detail = &f.items.iter().find(|i| i.repo == "web-app").unwrap().detail;
+        assert!(detail.chars().all(|c| crate::terminal_safe(&c)), "{detail:?}");
+        assert!(detail.contains("lists `>= 1.0.0, < 1.4.1` as affected, first patched `1.4.1 <img src=x>  [31m`"), "{detail:?}");
+    }
+
+    /// Hosts the demo may name besides reserved ones: the API it says it read, the reference
+    /// pages checks cite, and Magellan's site.
+    const LINK_HOSTS: &[&str] = &[
+        "api.github.com",
+        "docs.github.com",
+        "securitylab.github.com",
+        "codeql.github.com",
+        "docs.renovatebot.com",
+        "www.magellansec.com",
+    ];
+    const REPOSITORY: &str = "https://github.com/Magellan-Security/shipshape";
+    /// GitHub's advisory database, which check references cite. `advisories` is not an account.
+    const ADVISORIES: &str = "https://github.com/advisories/GHSA-";
+
+    /// Whether `host` is under a name reserved for examples by RFC 2606.
+    fn reserved_host(host: &str) -> bool {
+        let host = host.to_ascii_lowercase();
+        let host = host.split(':').next().unwrap_or_default();
+        [".example", ".test", ".invalid"].iter().any(|tld| host.ends_with(tld))
+            || ["example.com", "example.org", "example.net"].iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))
+    }
+
+    /// Whether the text at the start of `url` is a link the published demo may carry.
+    fn allowed_link(url: &str) -> bool {
+        // The repository itself, not a look-alike such as `.../shipshape-fork` or `.../shipshapeX`.
+        if let Some(rest) = url.strip_prefix(REPOSITORY) {
+            return !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        }
+        // As a link, or as the link text the report shows without the scheme.
+        if url.starts_with(ADVISORIES) || url.starts_with(ADVISORIES.trim_start_matches("https://")) {
+            return true;
+        }
+        // GitHub's page for a new fine-grained token, prefilled with read permissions (Coverage).
+        if url.starts_with(&format!("{}?", crate::advice::TOKEN_TEMPLATE_BASE)) {
+            return true;
+        }
+        // The sources of the public incidents in "Seen in the wild": fixed, reviewed references
+        // like the checks' own, not demo data. Matched in full, not by host, with or without the
+        // scheme as the report shows them.
+        if crate::incidents::INCIDENTS
+            .iter()
+            .flat_map(|i| i.sources)
+            .any(|s| url.starts_with(s) || url.starts_with(s.trim_start_matches("https://")))
+        {
+            return true;
+        }
+        let (secure, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+            (Some(rest), _) => (true, rest),
+            (_, Some(rest)) => (false, rest),
+            _ => return false,
+        };
+        let host = rest.split(['/', '?', '#', '"', '\'', ' ', '<', ')', ',', '\n']).next().unwrap_or_default();
+        reserved_host(host) || (secure && LINK_HOSTS.contains(&host))
+    }
+
+    #[test]
+    fn the_link_allow_list_refuses_look_alikes() {
+        for ok in [
+            REPOSITORY,
+            "https://github.com/Magellan-Security/shipshape/blob/main/README.md",
+            "https://github.example/acme_fictional",
+            "http://jenkins.internal.example:8080",
+            "https://github.com/advisories/GHSA-cxww-7g56-2vh6",
+            "github.com/advisories/GHSA-cxww-7g56-2vh6",
+            "https://github.com/ultralytics/ultralytics/issues/18027",
+            "https://github.com/settings/personal-access-tokens/new?name=shipshape-read-only&amp;expires_in=7",
+        ] {
+            assert!(allowed_link(ok), "{ok}");
+        }
+        for bad in [
+            "https://github.com/Magellan-Security/shipshape-anything",
+            "https://github.com/Magellan-Security/shipshapeX",
+            "https://github.com/acme_fictional",
+            "http://docs.github.com/x",
+            "https://example.com.evil.net/",
+            "github.com/someone",
+            "https://github.com/advisories-fork/x",
+            "https://github.com/ultralytics",
+            "https://github.com/settings/personal-access-tokens/newer",
+        ] {
+            assert!(!allowed_link(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_published_demo_links_to_no_real_account() {
+        let snap = snapshot();
+        let audit = checks::run(&snap);
+        let screen = report::render(&snap, &audit, &report::Meta { csv: Some("findings.csv".into()), ..Default::default() });
+        let pdf = report::render(&snap, &audit, &report::Meta { for_pdf: true, ..Default::default() });
+        for html in [&screen, &pdf] {
+            let hrefs: Vec<&str> = html.split("href=\"").skip(1).filter_map(|s| s.split('"').next()).collect();
+            assert!(hrefs.iter().filter(|h| h.starts_with("https://github.example/")).count() > 50, "demo items should link");
+            for href in hrefs {
+                let relative = !href.contains(':') && !href.starts_with("//");
+                assert!(relative || allowed_link(href), "the demo links to {href}");
+            }
+        }
+        // Every URL and every `github.com/...` in the published files, links or plain text.
+        let csv = crate::export::findings_csv(&audit, None, None);
+        let md = crate::export::summary_markdown(&snap, &audit, None, None);
+        let json = serde_json::to_string_pretty(&crate::findings_json(&snap, &audit, None, None)).unwrap();
+        let mut urls = 0;
+        for text in [screen, pdf, csv, md, json] {
+            for (at, _) in text.match_indices("://") {
+                let start = text[..at].rfind(|c: char| !c.is_ascii_alphanumeric()).map_or(0, |i| i + 1);
+                let url = &text[start..];
+                // Copy such as "use an `https://` URL" names a scheme, not a host.
+                let has_host = text[at + 3..].starts_with(|c: char| c.is_ascii_alphanumeric());
+                if url.starts_with("http") && has_host {
+                    urls += 1;
+                    assert!(allowed_link(url), "{}", &url[..60.min(url.len())]);
+                }
+            }
+            for (at, _) in text.match_indices("github.com/") {
+                if text[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')) {
+                    continue; // a subdomain such as docs.github.com, not an account page
+                }
+                let start = text[..at].rfind(|c: char| c.is_whitespace() || matches!(c, '"' | '(' | ',' | '<' | '>')).map_or(0, |i| i + 1);
+                assert!(allowed_link(&text[start..]), "{}", &text[start..(at + 40).min(text.len())]);
+            }
+        }
+        assert!(urls > 100, "the scan should see the demo's URLs");
+    }
+
+    #[test]
+    fn the_pages_landing_page_is_strict_and_says_the_demo_is_fictional() {
+        let page = include_str!("../site/index.html");
+        let csp = r#"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'none'">"#;
+        assert!(page.contains(csp));
+        let lower = page.to_lowercase();
+        for banned in ["style=", "<style", "<script", "<img", "<iframe", "javascript:", "http://"] {
+            assert!(!lower.contains(banned), "the landing page contains {banned}");
+        }
+        assert!(page.contains("<strong>a fictional organization</strong>"));
+        for linked in [r#"href="demo/""#, r#"href="site.css""#, &format!(r#"href="{REPOSITORY}""#)] {
+            assert!(page.contains(linked), "{linked}");
+        }
+        for href in page.split("href=\"").skip(1).filter_map(|s| s.split('"').next()) {
+            let relative = !href.contains(':') && !href.starts_with("//");
+            assert!(relative || allowed_link(href), "the landing page links to {href}");
+        }
+    }
+
+    #[test]
+    fn the_action_expects_the_demo_organization_in_a_demo_baseline() {
+        let login = snapshot().org["login"].as_str().unwrap().to_ascii_lowercase();
+        let action = include_str!("../action.yml");
+        assert!(action.contains(&format!("then expect={login}; else")), "action.yml must expect {login} as a demo baseline's organization");
+    }
+
+    #[test]
+    fn shipshape_s_own_workflows_pass_its_workflow_checks() {
+        let ours = [("ci.yml", include_str!("../.github/workflows/ci.yml")), ("pages.yml", include_str!("../.github/workflows/pages.yml"))];
+        for (path, text) in ours {
+            let a = crate::workflows::analyze(text);
+            assert!(a.has_permissions && !a.write_all && !a.self_hosted, "{path}");
+            assert!(a.injections.is_empty() && a.privileged_triggers.is_empty(), "{path}: {:?}", a.injections);
+            assert!(!a.uses.is_empty(), "{path}");
+            for (line, uses) in &a.uses {
+                // `uses: ./` is the action in this repository (action.yml), tested at the same commit.
+                let ok = matches!(uses, crate::workflows::Uses::Action { pinned: true, .. } | crate::workflows::Uses::Local);
+                assert!(ok, "{path}:{line} {uses:?}");
+            }
+        }
     }
 }

@@ -85,6 +85,7 @@ const AREA_PERMISSIONS: &[(&str, &str)] = &[
     ("Dependabot alerts", "vulnerability_alerts"),
     ("Secret scanning alerts", "secret_scanning_alerts"),
     ("Secret scanning alerts (generic patterns)", "secret_scanning_alerts"),
+    ("Secret scanning alerts (bypassed and closed)", "secret_scanning_alerts"),
     ("Code scanning alerts", "security_events"),
     // Repository
     ("Repository settings", "metadata"),
@@ -106,6 +107,29 @@ const AREA_PERMISSIONS: &[(&str, &str)] = &[
     ("Fork pull request settings", "administration"),
     ("Deployment environments", "actions"),
 ];
+
+/// Coverage areas that no scope or permission would let a scan read, with what to do instead.
+/// They read public data: GitHub's advisory database, and the repositories and tags of actions.
+const NO_TOKEN_FIX: &[(&str, &str)] = &[
+    (
+        crate::checks::AREA_ACTION_ADVISORIES,
+        "Nothing to change on the token: the advisory database needs no permission. If it was not reachable, run the scan again. On GitHub Enterprise Server it only holds what has been synced from GitHub.com; check the actions by hand at github.com/advisories.",
+    ),
+    (
+        crate::checks::AREA_ACTION_REPOS,
+        "Nothing to change on the token for a public action. Check the `uses:` reference: the repository may have been renamed, deleted or made private.",
+    ),
+    (crate::checks::AREA_ACTION_TAGS, "Nothing to change on the token for a public action; run the scan again."),
+    (
+        crate::checks::AREA_ACTION_VERSIONS,
+        "Nothing to change on the token. Use a release tag, or pin a commit that a release tag points at, or compare the version with the advisory by hand.",
+    ),
+];
+
+/// What to do about a gap in an area no token change fixes; None for other areas.
+pub fn no_token_fix(area: &str) -> Option<&'static str> {
+    NO_TOKEN_FIX.iter().find(|(a, _)| *a == area).map(|(_, text)| *text)
+}
 
 /// What to tell someone whose token looks like the workflow's `GITHUB_TOKEN`, which cannot
 /// be given the permissions. That is a likelihood, not a fact (a GitHub App's installation
@@ -145,6 +169,7 @@ pub fn is_refusal(gap: &Gap) -> bool {
         && !message.contains("saml")
         && !matches!(gap.status, 0 | 200)
         && gap.status < 500
+        && no_token_fix(&gap.area).is_none()
 }
 
 /// The fine-grained permission sets that would have allowed a refused read, any one of them
@@ -537,7 +562,7 @@ mod tests {
         Snapshot {
             api_url: "https://api.github.com".into(),
             viewer: Viewer {
-                login: "robin-demo".into(),
+                login: "robin_fictional".into(),
                 role: Some("admin".into()),
                 scopes: scopes.map(str::to_string),
                 token_kind: kind.map(str::to_string),
@@ -598,6 +623,14 @@ mod tests {
         limited.message = "API rate limit exceeded until 12:00 UTC".into();
         assert!(gap_permissions(&limited).is_empty());
         assert!(gap_permissions(&gap("Organization webhooks", 502, "", "")).is_empty());
+    }
+
+    #[test]
+    fn public_data_gaps_are_not_blamed_on_the_token() {
+        for area in ["Actions advisory database", "Action repositories", "Action release tags", "Action versions"] {
+            assert!(!is_refusal(&gap(area, 404, "", "")), "{area}");
+            assert!(no_token_fix(area).is_some_and(|t| t.starts_with("Nothing to change on the token")), "{area}");
+        }
     }
 
     #[test]

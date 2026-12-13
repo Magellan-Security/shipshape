@@ -13,7 +13,8 @@ product: it should be clean, modern and readable by someone who is not a securit
   it finds on the machine. To try a change, use the tests and `cargo run -- demo --no-open`.
 - **No real organization data in the repository.** Never commit `shipshape-reports/`, snapshots or
   screenshots of a real scan. Screenshots, fixtures and examples use the fictional organization in
-  `src/demo.rs` only.
+  `src/demo.rs` only. The demo is published, so it names no real account: logins end in
+  `_fictional` and links go to `https://github.example`; build new demo URLs from `hub`.
 - **Data from GitHub is hostile input.** Everything rendered into the report goes through
   `esc`/`rich`/`link` in `src/report.rs`. Keep the Content-Security-Policy strict: no inline
   `style=` attributes, no external resources, no `eval`.
@@ -30,20 +31,29 @@ product: it should be clean, modern and readable by someone who is not a securit
 ## Layout
 
 ```
-src/main.rs        CLI: scan, report, demo, checks
+src/main.rs        CLI: scan, report, demo, checks, token
 src/github.rs      read-only API client (ureq)
 src/collect.rs     organization -> Snapshot; records what it could not read as gaps
 src/model.rs       the Snapshot types
 src/workflows.rs   line-based workflow file analysis
+src/actions_supply.rs  advisory version matching and the Actions inventory (ACT-017, ACT-018)
 src/checks/        the checks (pure functions of a Snapshot) and the score
 src/report.rs      HTML rendering; assets/report.css and assets/report.js are inlined
 src/pdf.rs         report.pdf via an installed Chromium-family browser (headless, offline)
 src/demo.rs        fictional organization: demo command and main test fixture
 src/baseline.rs    --baseline / --fail-on-new: compare with an earlier findings.json
 src/accept.rs      --accept: accepted risks with a reason and an expiry
-src/advice.rs      which scope or fine-grained permission to add for a Coverage gap
+src/advice.rs      which scope or fine-grained permission to add for a Coverage gap; prefilled read-only token links
 src/export.rs      CI outputs: --summary-md job summary and findings.csv
+src/sarif.rs       --sarif: SARIF 2.1.0 for GitHub code scanning
 src/dates.rs       day-precision date handling ("how old is this")
+src/incidents.rs   "Seen in the wild": public incidents mapped to the checks they relate to
 tests/cli.rs       end-to-end tests of the built binary
 docs/checks.md     generated: `cargo run -- checks --markdown`
+docs/incidents.md  generated: `cargo run -- checks --incidents --markdown`
+Dockerfile         container build from source (distroless, non-root); smoke-tested in CI
+Formula/           HEAD-only Homebrew formula; the repository is its own tap
+site/              the GitHub Pages landing page; site/build.sh adds the demo report (pages.yml)
+action.yml         composite GitHub Action; no `${{ }}` inside `run:` blocks (CI checks)
+examples/workflows/  copy-ready workflows that use the action
 ```

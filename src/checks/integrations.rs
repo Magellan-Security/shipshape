@@ -41,7 +41,13 @@ fn app_items(c: &Ctx, pick: impl Fn(&Installation) -> Option<String>) -> Outcome
     let items = live
         .iter()
         .filter_map(|a| {
-            pick(a).map(|detail| Item { name: a.app_slug.clone(), url: format!("{web}/apps/{}", a.app_slug), detail, repo: String::new() })
+            pick(a).map(|detail| Item {
+                name: a.app_slug.clone(),
+                url: format!("{web}/apps/{}", a.app_slug),
+                detail,
+                repo: String::new(),
+                ..Default::default()
+            })
         })
         .collect();
     Outcome::from_items(items, live.len(), 0, "No GitHub Apps are installed.")
@@ -68,7 +74,13 @@ fn hook_items(c: &Ctx, bad: impl Fn(&Hook) -> Option<String>) -> Outcome {
             for h in hooks.iter().filter(|h| h.active) {
                 assessed += 1;
                 if let Some(detail) = bad(h) {
-                    items.push(Item { name: hook_name("organization", h), url: String::new(), detail, repo: String::new() });
+                    items.push(Item {
+                        name: hook_name("organization", h),
+                        url: String::new(),
+                        detail,
+                        repo: String::new(),
+                        ..Default::default()
+                    });
                 }
             }
         }
@@ -357,7 +369,7 @@ mod tests {
             ]
         );
         let web = int005.items.iter().find(|i| i.name == "web-app webhook 22").unwrap();
-        assert_eq!(web.url, "https://github.com/acme-demo/web-app/settings/hooks/22");
+        assert_eq!(web.url, "https://github.example/acme_fictional/web-app/settings/hooks/22");
     }
 
     fn int004(snap: &Snapshot) -> Finding {

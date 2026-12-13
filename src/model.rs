@@ -53,6 +53,11 @@ pub struct Snapshot {
     /// Organization runner groups, including ones inherited from an enterprise (needs admin:org).
     /// None when not read, or in snapshots written before they were read.
     pub runner_groups: Option<Vec<RunnerGroup>>,
+    /// Published advisories (GitHub's `actions` ecosystem) for actions the workflows use. None
+    /// when the advisory database was not read, and in snapshots written before it was.
+    pub action_advisories: Option<Vec<ActionAdvisory>>,
+    /// The repositories of the actions the workflows use. None when not read, and in older snapshots.
+    pub action_repos: Option<Vec<ActionRepo>>,
     /// Code security configurations applied to new repositories by default.
     pub code_security_defaults: Option<Vec<Value>>,
     /// Use of the paid GitHub Secret Protection product, from the billing API.
@@ -61,6 +66,9 @@ pub struct Snapshot {
     pub code_security: Option<ProductUse>,
     pub dependabot_alerts: Option<Vec<Alert>>,
     pub secret_alerts: Option<Vec<Alert>>,
+    /// Closed secret alerts from a push protection bypass, resolved as used in tests or a false
+    /// positive. None when not read, and in snapshots written before this was read.
+    pub bypassed_closed: Option<Vec<BypassedClosed>>,
     pub code_alerts: Option<Vec<Alert>>,
     pub repos: Vec<Repo>,
     pub gaps: Vec<Gap>,
@@ -239,6 +247,41 @@ impl RunnerGroup {
     }
 }
 
+/// One affected range of a published advisory for an action. Only these fields are kept; the
+/// description is not.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActionAdvisory {
+    pub ghsa_id: String,
+    pub cve_id: Option<String>,
+    /// `low`, `medium`, `high` or `critical`, as the advisory rates itself.
+    pub severity: String,
+    /// At most 200 characters.
+    pub summary: String,
+    /// The action as the advisory names it, e.g. `tj-actions/changed-files`.
+    pub package: String,
+    /// e.g. `<= 45.0.7` or `>= 6.0.0, < 8.3.1`.
+    pub range: String,
+    /// None when the advisory names no patched version.
+    pub first_patched: Option<String>,
+}
+
+/// The repository behind an action that workflows use.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActionRepo {
+    /// `owner/name`, lowercased.
+    pub name: String,
+    /// None when not read: not found, renamed, or the query failed.
+    pub archived: Option<bool>,
+    /// Why `archived` is None, when known.
+    pub note: String,
+    /// For an action with an advisory that a workflow pins to a commit: each pinned commit
+    /// (lowercased) and the release tag that points at it, None when no tag does. None when the
+    /// tags were not read or not needed.
+    pub pinned_tags: Option<std::collections::BTreeMap<String, Option<String>>>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeployKey {
@@ -268,7 +311,8 @@ pub struct Environment {
     pub admins_can_bypass: bool,
 }
 
-/// One open alert. Secret values are never requested or stored.
+/// One open alert. Secret values are never requested or stored, and neither is who pushed
+/// a secret, who reviewed it or any comment.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Alert {
@@ -278,6 +322,26 @@ pub struct Alert {
     pub title: String,
     pub created_at: String,
     pub html_url: String,
+    /// Secret alerts only, from here down. None when GitHub did not say, and in older snapshots.
+    /// True when the secret was pushed past push protection.
+    pub bypassed: Option<bool>,
+    /// `active`, `inactive` or `unknown`, as GitHub reports it. GitHub checks validity
+    /// only for some token types, so `inactive` and `unknown` do not mean safe.
+    pub validity: Option<String>,
+    pub publicly_leaked: Option<bool>,
+    /// The same secret was also found in other repositories.
+    pub multi_repo: Option<bool>,
+}
+
+/// A secret pushed past push protection whose alert is now closed as used in tests or a false
+/// positive. Only these three fields are kept: no secret, no names, no comments.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BypassedClosed {
+    pub repo: String,
+    /// `used_in_tests` or `false_positive`.
+    pub resolution: String,
+    pub resolved_at: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

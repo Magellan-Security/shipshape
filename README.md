@@ -8,10 +8,27 @@
 A read-only security audit of a GitHub organization. One command, one binary, one
 self-contained HTML report that opens in your browser.
 
+**[See a live report](https://magellan-security.github.io/shipshape/demo/)** for a fictional
+organization, in your browser: no install, no token.
+
 ## Quick start
 
-You need [Rust](https://rustup.rs) 1.85 or newer, a C compiler, and the
-[GitHub CLI](https://cli.github.com) to sign in (or [a token](#authentication)).
+To see a report first, with [Docker](https://docs.docker.com/get-started/get-docker/) and no
+Rust, token or sign-in:
+
+```
+docker build -t shipshape https://github.com/Magellan-Security/shipshape.git
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/out" shipshape demo --no-pdf
+```
+
+Then open `shipshape-reports/acme_fictional-*/report.html` in the current folder: the report for a
+fictional organization. [Install](#install) also covers Homebrew and scanning from the
+container.
+
+To install Shipshape natively and scan your own organization, you need
+[Rust](https://rustup.rs) 1.85 or newer, a C compiler, and the [GitHub CLI](https://cli.github.com)
+to sign in (or [a token](#authentication)). To scan from the container instead, see
+[Docker](#docker-no-rust-needed).
 
 ```
 cargo install --locked --git https://github.com/Magellan-Security/shipshape
@@ -28,10 +45,10 @@ lists your organization's weak points, so do not commit it. The default `gh auth
 to start, and the report is most complete for an organization owner. Whatever could not be read is
 listed under Coverage with how to include it.
 
-![The Shipshape report for a fictional organization](docs/report.png)
+[![The Shipshape report for a fictional organization](docs/report.png)](https://magellan-security.github.io/shipshape/demo/)
 
 Shipshape reads your organization's settings, people, repositories, workflows, apps, keys and
-webhooks through the GitHub API, runs 61 checks, and tells you what to fix first and how. It
+webhooks through the GitHub API, runs 66 checks, and tells you what to fix first and how. It
 never writes to GitHub.
 
 It is built by [Magellan Security](https://www.magellansec.com) for the teams we work with:
@@ -44,17 +61,89 @@ startups whose GitHub organization grew faster than anyone had time to configure
 | Identity & access | Two-factor requirement and stragglers, base permission, owner count, non-owners with organization-wide admin through organization roles, outside collaborators with admin, stale invitations |
 | Organization settings | Who can create public repositories, change visibility, delete or fork; security defaults for new repositories |
 | Branch protection | Unprotected default branches, missing reviews, force pushes, admin bypass (classic rules and ruleset bypass lists), code owner review not required (classic protection and rulesets together) |
-| Code security | Open secret, Dependabot and code scanning alerts; scanners that are switched off; push protection; security policy; no automated dependency updates (Dependabot or Renovate) |
-| Actions & CI/CD | Permissive organization-wide Actions defaults, `pull_request_target` checkouts, script injection, unpinned third-party actions, writable default tokens, self-hosted runners on public repositories, runner groups that let public repositories use organization runners, secrets or write tokens sent to fork pull requests, workflows from first-time contributors running without approval, old secrets, unprotected production environments |
+| Code security | Open secret, Dependabot and code scanning alerts, with leaked secrets ranked by what GitHub reports (still active, publicly leaked, pushed past push protection, found in several repositories); scanners that are switched off; push protection and who can bypass it; bypassed secrets closed as test values or false positives; security policy; no automated dependency updates (Dependabot or Renovate) |
+| Actions & CI/CD | Permissive organization-wide Actions defaults, `pull_request_target` checkouts, artifacts from another run unpacked where privileged steps run, script injection, unpinned third-party actions, action versions a published GitHub advisory lists as affected (commit pins included), actions from archived repositories, writable default tokens, self-hosted runners on public repositories, runner groups that let public repositories use organization runners, secrets or write tokens sent to fork pull requests, workflows from first-time contributors running without approval, old secrets, unprotected production environments |
 | Apps, keys & webhooks | Apps with administrative write access, write deploy keys, unused keys, webhooks without TLS verification or a secret |
 | Repository hygiene | Dormant repositories, public repositories to confirm |
 
-The full list is in [docs/checks.md](docs/checks.md), or run `shipshape checks`.
+Every check has its own section in [docs/checks.md](docs/checks.md): why it matters, how to fix
+it, what it needs on GitHub's plans where that applies, and references. Each finding in the
+report and each row of the job summary links to that section, so the link can go straight into a
+ticket or a pull request. Run `shipshape checks` for the list in the terminal.
+
+## Seen in the wild
+
+In several recent supply-chain compromises, a workflow pattern that Shipshape checks for played
+a part. When one of these checks fails, the report says so on the finding and lists the incident in
+the Overview, with its sources; `findings.json` lists the incident ids on each failing finding.
+This is context for why a finding matters, not a claim that Shipshape would have changed the
+outcome.
+
+| Incident | Date | Related checks | What Shipshape looks at |
+|---|---|---|---|
+| Ultralytics | 2024-12 | ACT-002 | Pull request text such as a branch name expanded into a workflow script |
+| tj-actions/changed-files | 2025-03 | ACT-004, ACT-001, ACT-017 | Third-party actions used by a tag or branch instead of a commit SHA; privileged workflows that check out pull request code; action versions a published advisory lists as affected |
+| Nx (s1ngularity) | 2025-08 | ACT-002, ACT-005 | Pull request text such as a title expanded into a workflow script; a default workflow token that can write |
+| PostHog (Shai-Hulud 2.0) | 2025-11 | ACT-001 | `pull_request_target` workflows that check out and run pull request code |
+
+Shipshape reads the workflow files on each repository's default branch only, and not the actions
+they call, so an injection inside a called action does not show. The Nx workflow had already been
+removed from the default branch, though the project believes it still ran from an older one.
+Summaries, caveats and sources are in [docs/incidents.md](docs/incidents.md).
 
 ## Install
 
-Shipshape is a single Rust binary. Installing it needs [Rust](https://rustup.rs) 1.85 or newer
-and a C compiler:
+Nothing is published yet: there is no container image, Homebrew bottle or crates.io release.
+Each way below builds Shipshape from this Git repository, at the latest commit on `main` or at
+a commit you choose.
+
+### Docker (no Rust needed)
+
+```
+docker build -t shipshape https://github.com/Magellan-Security/shipshape.git
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/out" shipshape demo --no-pdf
+```
+
+- The image is about 60 MB: the binary on a distroless base, with no shell, running as a
+  non-root user.
+- Shipshape writes to `/out` in the container, so mount a host folder there. The path it prints
+  starts with `/out`, which above is the current folder.
+- Keep `--user "$(id -u):$(id -g)"` on every run, so the reports belong to you. On Linux the
+  image's own user (uid 65532) cannot write into your folder, and Shipshape makes reports
+  readable by their owner only. In Windows PowerShell, where `$(id -u)` does not work, leave
+  `--user` out.
+- To build a fixed commit, add `?ref=` and the full 40-character SHA (a short SHA does not work):
+  `docker build -t shipshape "https://github.com/Magellan-Security/shipshape.git?ref=SHA"`.
+  Build again to update.
+
+To scan an organization, pass the token in from your shell:
+
+```
+export SHIPSHAPE_TOKEN="$(gh auth token)"   # or a token you made, see Authentication
+docker run --rm --user "$(id -u):$(id -g)" -e SHIPSHAPE_TOKEN -v "$PWD:/out" shipshape scan your-org --no-pdf
+```
+
+`-e SHIPSHAPE_TOKEN` with no value copies the variable from your shell, so the token is not
+part of the command or your shell history. Do not put a token in the image or a build argument.
+The container has no GitHub CLI and no browser: it cannot sign in for you, open the report or
+make `report.pdf`, so `--no-pdf` skips that step.
+
+### Homebrew (builds from source)
+
+This repository is its own tap. The formula builds the latest commit on `main` and installs
+Rust as a build dependency:
+
+```
+brew tap magellan-security/shipshape https://github.com/Magellan-Security/shipshape
+brew install --HEAD magellan-security/shipshape/shipshape
+```
+
+Use the full name `magellan-security/shipshape/shipshape` as above. To update, run
+`brew upgrade --fetch-HEAD magellan-security/shipshape/shipshape`.
+
+### Cargo
+
+With [Rust](https://rustup.rs) 1.85 or newer and a C compiler:
 
 ```
 cargo install --locked --git https://github.com/Magellan-Security/shipshape
@@ -81,6 +170,7 @@ shipshape scan your-org --fail-on-unknown  # exit 3 if anything could not be ass
 shipshape scan your-org --baseline last/findings.json --fail-on-new high  # exit 2 only for what is new or worse
 shipshape scan your-org --accept shipshape-accept.json --fail-on high  # risks you accepted do not trip the gate
 shipshape scan your-org --summary-md "$GITHUB_STEP_SUMMARY"  # job summary in GitHub Actions
+shipshape scan your-org --sarif shipshape.sarif  # SARIF for GitHub code scanning
 shipshape demo                          # see the report for a fictional organization
 shipshape token your-org                # a link that prefills a read-only token (offline)
 ```
@@ -103,7 +193,10 @@ time the data was collected (`--out DIR` picks another):
   when Shipshape could not confirm that it saw them all. With `--baseline` it also has
   a `baseline` section listing what is new, worse, fixed and could not be confirmed, and with
   `--accept` an `acceptance` section listing what the accept file covers, what expired and any
-  warnings.
+  warnings. An item of a workflow check also lists every place it was found, as `hits`
+  (`path`, `line`, `what`, and a fixed `key` where `what` also describes the surroundings), and
+  so does an item the comparison could not confirm. A later `--baseline` counts those
+  unconfirmed items as still failing until a run can see them.
 - `findings.csv`: one row per failing item for spreadsheets and trackers; cells that a
   spreadsheet would run as a formula are prefixed with `'`. With `--accept`, the `accepted`
   column is `yes` or `expired`, and the reason and date come from the matching entry, expired
@@ -155,7 +248,7 @@ reviewed. `--accept` takes a JSON file naming them, each with a reason and, idea
 ```json
 {
   "accepted": [
-    {"check": "HYG-002", "repo": "web-app", "reason": "Public by design: this is the product's open-source front end.", "expires": "2027-06-30", "by": "robin-demo"},
+    {"check": "HYG-002", "repo": "web-app", "reason": "Public by design: this is the product's open-source front end.", "expires": "2027-06-30", "by": "robin_fictional"},
     {"check": "ORG-004", "reason": "Contractors work from forks; reviewed in November.", "expires": "2027-01-31"},
     {"check": "IAM-009", "item": "former-intern@example.com", "reason": "Invitation kept until the intern's start date is confirmed."}
   ]
@@ -183,20 +276,128 @@ or the repository name as `item`) match nothing after upgrading; use the new nam
 
 ### In GitHub Actions
 
-`--summary-md FILE` appends a short Markdown summary to `FILE`: the score, what changed since
-`--baseline`, how many risks are accepted, failing checks by severity and the first 15 failing
-checks with how many items each affects. It is only written when you ask for it. Job summaries
-can be read by anyone who can see the workflow run. Shipshape leaves out the names of
-repositories and people, but the score and failing checks are there, so use it in private
-repositories.
-
-The steps below build Shipshape on the runner (GitHub's Ubuntu runners come with Rust). Replace
-`FULL_COMMIT_SHA` with the 40-character SHA of the Shipshape commit you want to run: a pinned
-commit does not change under you, and the token is only given to the step that scans. The
-steps also assume that `baseline/findings.json` is the `findings.json` of an earlier run, for example
-downloaded from that run's `shipshape-report` artifact.
+Shipshape is also a GitHub Action. It builds Shipshape at the commit you pin, scans with a
+token that only the scan step sees, writes the job summary and uploads the report. With the
+default `baseline: last-passing` it compares each run with the last run of the same workflow
+that passed, so `fail-on-new` fails only on what is new or worse. There is no state to manage
+and Code Scanning is not required. A full weekly workflow is in
+[`examples/workflows/shipshape-weekly.yml`](examples/workflows/shipshape-weekly.yml).
 
 ```yaml
+permissions:
+  contents: read
+  actions: read # to find the last passing run and download its baseline
+
+steps:
+  - uses: Magellan-Security/shipshape@FULL_COMMIT_SHA
+    with:
+      organization: your-org
+      token: ${{ secrets.SHIPSHAPE_TOKEN }}
+      fail-on-new: high
+```
+
+- **Pin a commit.** Shipshape has no tags or releases yet, so replace `FULL_COMMIT_SHA` with a
+  40-character commit SHA, for example the current one on `main`:
+  `gh api repos/Magellan-Security/shipshape/commits/main --jq .sha`. A pinned commit does not
+  change under you. Dependabot cannot suggest a newer one until there are tags, so update the
+  SHA by hand for now.
+- **The token** is a separate secret (see [Authentication](#authentication)). The workflow's own
+  `GITHUB_TOKEN` cannot read an organization, so the action never uses it for the scan; it uses
+  `github-token` (by default the workflow's token) only to check whether the repository is
+  public and to find and download the baseline.
+- **Use a private repository.** Anyone who can read a workflow run can read its job summary and
+  artifacts, and `findings.json` names repositories and what fails in them. In a public
+  repository the action uploads nothing, writes no job summary, prints no terminal summary
+  and keeps no baseline, unless you set `allow-public: true`. A `baseline` you give as a path
+  is still used.
+- **The baseline.** A finding at or above `fail-on-new` that is new or worse fails the run, and
+  a failed run is never a baseline, so the same finding fails the next run too:
+  - A **new** item keeps failing until it is fixed or listed in an `accept` file. An item
+    accepted while it was new is in the next baseline, so it does not fail as new when the
+    acceptance expires.
+  - A **worse** item (more open alerts, a higher severity) keeps failing until it is back at
+    its level in the baseline. An `accept` entry does not stop it: the entry covers what was
+    reviewed, and the change since then was not.
+  - To start again from where things are now, run the workflow once with `baseline: none`. That
+    run is not compared, so it passes unless `fail-on` trips, and it becomes the next baseline.
+    The example workflow has a `reset-baseline` option for this when you run it by hand.
+
+  If no baseline can be used (the first run, an expired artifact, a file for another
+  organization, from a newer Shipshape or one Shipshape cannot read), the log says
+  `no baseline: <reason>`, the run is not compared and `fail-on-new` is not applied; if that
+  run passes, it becomes the next baseline. `fail-on` applies to everything, with or without a
+  baseline.
+- **One artifact name per organization.** An artifact name can be uploaded only once in a
+  workflow run, and the baseline is found by name. If a matrix or several steps scan more than
+  one organization, give each its own `artifact-name`.
+- **Keep artifacts longer than the schedule.** The baseline is an artifact of the last passing
+  run, kept `retention-days` (30 by default). Keep it longer than the time between runs.
+- **Scheduled workflows stop.** In a public repository, GitHub disables scheduled workflows after
+  60 days without activity in the repository.
+- **Build time.** The first run builds Shipshape, which takes a few minutes on GitHub's hosted
+  runners. Later runs restore the build from the Actions cache, which GitHub clears after 7 days
+  without use. Hosted Linux and macOS runners have Rust; a self-hosted runner needs Rust, `jq`,
+  `unzip` and the GitHub CLI.
+- **github.com only.** The action does not take an API URL, so it cannot scan GitHub
+  Enterprise Server. Run the `shipshape` command with `--api-url` there instead.
+
+| Input | Default | What it does |
+| --- | --- | --- |
+| `organization` | | Organization login to scan. Required unless `demo` is true. |
+| `token` | | Token that can read the organization, e.g. `secrets.SHIPSHAPE_TOKEN`. Required unless `demo` is true. |
+| `fail-on` | | Fail if any check at this severity or above fails. |
+| `fail-on-new` | | Fail if something at this severity or above is new or worse than in the baseline. |
+| `fail-on-unknown` | `false` | Fail if anything could not be assessed. |
+| `accept` | | Path to an accept file. |
+| `repo` | | Only these repositories, separated by spaces or commas. |
+| `baseline` | `last-passing` | `last-passing`, a path to a `findings.json`, or `none`. |
+| `artifact-name` | `shipshape-report` | Report artifact name; the baseline is uploaded as `<name>-baseline`. |
+| `retention-days` | `30` | How long to keep both artifacts. |
+| `allow-public` | `false` | In a public repository, upload and summarise anyway. |
+| `summary` | `true` | Write the job summary. |
+| `demo` | `false` | Use the fictional demo organization; needs no token. |
+| `github-token` | `github.token` | Used only to check visibility and to find and download the baseline. |
+
+| Output | What it holds |
+| --- | --- |
+| `score`, `grade`, `assessed-percent` | The score out of 100, the grade (A to F) and the share of checks assessed. |
+| `new`, `worse`, `fixed` | Counts since the baseline; empty when there was no baseline. |
+| `exit-code`, `exit-reason` | Shipshape's exit status and `ok`, `error`, `fail-on`, `fail-on-unknown` or `usage`. |
+| `baseline-status` | `none`, `used` or `skipped:<reason>`. |
+| `report-dir` | The directory with `report.html`, `findings.json` and `findings.csv`. |
+
+The action fails the step with Shipshape's exit status after the summary and uploads.
+
+Outside the action, `--summary-md FILE` appends a short Markdown summary to `FILE`: the score,
+what changed since `--baseline`, how many risks are accepted, failing checks by severity and the
+first 15 failing checks with how many items each affects, each linked to its section in
+`docs/checks.md`. It is only written when you ask for it. Shipshape leaves out the names of
+repositories and people, but the score and failing checks are there.
+
+### GitHub code scanning
+
+`--sarif FILE` also writes the results as [SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html),
+the format GitHub code scanning and other code analysis tools read. It works with `scan`, `report`
+and `demo` (`shipshape demo --sarif demo.sarif` shows the file for the fictional organization).
+Each check is a rule. Each failing item is a result, and a workflow check has one result for each
+place it found in a workflow file. Critical and high checks are errors, medium ones warnings, and
+low and info ones notes; each check's `security-severity` puts it in the matching code scanning
+band (9.5, 8.0, 5.5 and 2.0; none for info).
+
+Upload the file to a **private repository that only the people who handle these findings can
+access**:
+
+- Anyone with write access to the repository can see its code scanning alerts, and these alerts
+  describe the whole organization's weak points.
+- Code scanning on a private repository needs GitHub Code Security, a paid product. It is free on
+  public repositories, but there the workflow logs, artifacts and alerts shown on pull requests
+  are public (the list of alerts still needs write access).
+
+```yaml
+permissions:
+  contents: read
+  security-events: write  # upload code scanning results
+  actions: read           # only needed in a private repository
 steps:
   - name: Install Shipshape
     run: >
@@ -207,15 +408,47 @@ steps:
       SHIPSHAPE_TOKEN: ${{ secrets.SHIPSHAPE_TOKEN }}
     run: >
       shipshape scan your-org --out shipshape-reports/latest
-      --baseline baseline/findings.json --fail-on-new high
-      --summary-md "$GITHUB_STEP_SUMMARY"
-  - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-    if: always()
+      --baseline baseline/findings.json --fail-on high
+      --sarif shipshape.sarif
+  - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+    if: always()  # --fail-on exits non-zero, which would skip the upload
     with:
-      name: shipshape-report
-      path: shipshape-reports/
-      retention-days: 14
+      sarif_file: shipshape.sarif
 ```
+
+The action above does not write SARIF yet, so these steps run the `shipshape` command
+directly: `FULL_COMMIT_SHA` is the commit to build, and `baseline/findings.json` is the
+`findings.json` of an earlier run, for example downloaded from that run's artifact.
+
+How the results appear:
+
+- **Every result points at one file.** One upload goes to one repository, and GitHub places each
+  result in a file of that repository, so every result points at the same anchor file in the
+  repository that uploads: the workflow that runs Shipshape (read from `GITHUB_WORKFLOW_REF`),
+  the path given with `--sarif-anchor PATH`, or `.github/workflows/shipshape.yml`. Shipshape
+  cannot check that the file exists there. Where a finding really is, such as
+  `web-app/.github/workflows/ci.yml:12`, is in the alert's message, and in the result's
+  `shipshape/repo`, `shipshape/path` and `shipshape/line` properties for other tools.
+- **Each organization needs its own category**, or uploads to the same repository replace each
+  other's alerts. Shipshape sets it to `shipshape/<org>/` (`automationDetails.id`, which takes
+  precedence over the upload action's `category` input), so keep one organization per file.
+- **Accepted risks stay in the file.** An item covered by `--accept` carries a SARIF suppression
+  (status `accepted`, with your reason). GitHub code scanning ignores suppressions, so dismiss
+  these alerts in GitHub as well. They are never left out: a result missing from an upload closes
+  its alert as fixed.
+- **Unknown is not fixed.** A check that could not be fully assessed is a note under the rule
+  `SHIP-COVERAGE`, which closes once the data can be read; the Coverage gaps are also listed in
+  the run's `toolExecutionNotifications`, which GitHub ignores. When data cannot be read, findings
+  in it are missing and their alerts would close as fixed. With `--baseline`, Shipshape keeps
+  those results in the file, marked "not confirmed this run". This holds run after run when each
+  run's `findings.json` is the next run's baseline: what a run could not confirm counts as failing
+  in the next comparison. Without `--baseline`, Shipshape prints a warning.
+- **Alerts are matched across runs** by a fingerprint of the check, repository and item (for a
+  workflow, the file and what was found there, not the line number), so editing a file does not
+  reopen them.
+- **Limits:** GitHub shows the 5,000 most severe results of a run, and rejects a run with more
+  than 25,000 results or a file over 10 MB gzip-compressed. Shipshape warns when a file may run
+  into these.
 
 ### Authentication
 
@@ -272,8 +505,12 @@ cap how long tokens may live or block personal access tokens altogether.
 | Webhooks (repository): read | Repository webhooks |
 | Actions (repository): read | Deployment environments |
 | Dependabot alerts (repository): read | Open Dependabot alerts |
-| Secret scanning alerts (repository): read | Open secret scanning alerts |
+| Secret scanning alerts (repository): read | Open secret scanning alerts, and closed ones from a push protection bypass |
 | Code scanning alerts (repository): read | Open code scanning alerts |
+
+The Actions supply-chain checks read public data that needs no scope or permission: GitHub's
+advisory database for actions, whether each action's repository is archived, and, for an action
+with an advisory that a workflow pins to a commit, its release tags.
 
 GitHub's documentation lists no fine-grained permission for the paid-feature billing figures,
 so those may show as not read. A workflow's own `GITHUB_TOKEN` only reaches its repository and
@@ -319,6 +556,10 @@ what can be done on the current plan. The plan and product use are also listed u
 - **Findings**: every check with why it matters, exactly what is affected, how to fix it and a
   reference. Filter by severity, area or repository, or search.
 - **Repositories, People, Apps, keys & webhooks**: the inventory behind the findings.
+- **Actions inventory**: every action the workflows use across the organization, with how many
+  repositories and workflows use it, how many uses are pinned to a commit, whether its
+  repository is archived, and the published advisories that name it (affected range, first
+  patched version, link).
 - **Coverage**: who the scan ran as, what was refused and how to include it next time, and what
   Shipshape does not look at.
 
@@ -347,7 +588,9 @@ no score at all. Use it to track one organization over time. It is not a certifi
   tokens.
 - **The report treats GitHub data as hostile.** Repository names, descriptions and alert
   titles are escaped; links are only made for `https://` URLs; the page ships a
-  Content-Security-Policy that allows only its own inline style and script, by hash.
+  Content-Security-Policy that allows only its own inline style and script, by hash. In the
+  SARIF file, GitHub text has its control characters removed and its square brackets replaced,
+  so it cannot add links to an alert, and every alert title starts with the check's own title.
 - **Few dependencies.** `ureq`, `serde`, `serde_json`, `clap`, `sha2`, `base64`, `anyhow`.
 
 ## What it does not do
