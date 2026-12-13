@@ -354,7 +354,7 @@ mod tests {
         }
         let accept = file(json!([
             {"check": "BP-001", "repo": "api", "reason": "Internal mirror; protected upstream."},
-            {"check": "bp-001", "item": "legacy-importer", "reason": "Being retired.", "expires": "2099-01-01", "by": "robin-demo"},
+            {"check": "bp-001", "item": "legacy-importer", "reason": "Being retired.", "expires": "2099-01-01", "by": "robin_fictional"},
         ]));
         let acceptance = apply(&audit, &accept, today());
         assert!(acceptance.is_accepted("BP-001", "api", "api"));
@@ -462,7 +462,7 @@ mod tests {
                 {"check": "ACT-010", "reason": "x"},
                 {"check": "XYZ-999\u{1b}[2J", "reason": "x"},
                 {"check": "IAM-004", "reason": "x"},
-                {"check": "IAM-002", "repo": "web-app", "item": "sam-demo", "reason": "x"},
+                {"check": "IAM-002", "repo": "web-app", "item": "sam_fictional", "reason": "x"},
                 {"check": "ACT-011", "reason": "x"},
             ])),
             today(),
@@ -474,7 +474,7 @@ mod tests {
         assert!(w.contains(&"entry 3: there is no check XYZ-999[2J".to_string()), "{w:?}");
         assert!(w.contains(&"entry 4 (IAM-004): matches nothing that failed in this run".to_string()), "{w:?}");
         // IAM-002 people have no repository, so a repo-scoped entry matches nothing.
-        assert!(w.contains(&"entry 5 (IAM-002, repo web-app, item sam-demo): matches nothing that failed in this run".to_string()));
+        assert!(w.contains(&"entry 5 (IAM-002, repo web-app, item sam_fictional): matches nothing that failed in this run".to_string()));
         assert!(w.contains(&"entry 6: part of ACT-011 could not be assessed, and acceptance only covers what was seen".to_string()));
         assert_eq!(w.len(), 6);
         assert!(acceptance.accepted.keys().all(|k| k.0 == "ACT-011"));
@@ -648,7 +648,7 @@ mod tests {
 
         let ok = parse(
             &json!({"accepted": [
-                {"check": "HYG-002", "repo": "web-app", "reason": "Public by design.", "expires": "2027-06-30", "by": "robin-demo"},
+                {"check": "HYG-002", "repo": "web-app", "reason": "Public by design.", "expires": "2027-06-30", "by": "robin_fictional"},
                 {"check": "IAM-009", "item": "former-intern@example.com", "reason": "Start date pending."},
             ]})
             .to_string(),

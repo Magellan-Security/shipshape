@@ -335,7 +335,7 @@ mod tests {
         Snapshot {
             api_url: "https://api.github.com".into(),
             viewer: Viewer {
-                login: "robin-demo".into(),
+                login: "robin_fictional".into(),
                 role: Some("admin".into()),
                 scopes: scopes.map(str::to_string),
                 token_kind: kind.map(str::to_string),
