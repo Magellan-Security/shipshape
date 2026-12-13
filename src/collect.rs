@@ -876,6 +876,32 @@ fn action_advisories(v: &Value) -> Vec<ActionAdvisory> {
         .collect()
 }
 
+/// One repository in a batched query: `(nameWithOwner, isArchived)`, or why it was not read.
+type ArchivedAnswer = Result<(String, Option<bool>), &'static str>;
+
+/// Each alias `a0`..`a{n-1}` of a batched repository query: its `nameWithOwner` and `isArchived`,
+/// or why it was not read. A repository that does not resolve, or that this token may not read
+/// (an SSO-protected organization), comes back null beside an error whose path names its alias,
+/// and only that alias is unread. None when the whole batch is unread: a failed request, or an
+/// error without a path.
+fn archived_answers(status: u16, data: &Value, n: usize) -> Option<Vec<ArchivedAnswer>> {
+    let errors = data["errors"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let per_alias = status == 422 && data["data"].is_object() && errors.iter().all(|e| e["path"].is_array());
+    if !(200..300).contains(&status) && !per_alias {
+        return None;
+    }
+    let answer = |k: usize| {
+        let alias = format!("a{k}");
+        let node = &data["data"][&alias];
+        match errors.iter().find(|e| e["path"][0].as_str() == Some(&alias)) {
+            Some(e) if e["type"].as_str() != Some("NOT_FOUND") => Err("GitHub returned an error for this repository"),
+            _ if node.is_null() => Err("not found, or not visible to this token"),
+            _ => Ok((s(node, "nameWithOwner"), b(node, "isArchived"))),
+        }
+    };
+    Some((0..n).map(answer).collect())
+}
+
 /// ACT-017 and ACT-018: the published advisories for actions, whether each action's repository
 /// is archived, and for an action with an advisory that a workflow pins to a commit, which
 /// release tag points at that commit. Reads only public data; no permission is needed.
@@ -931,29 +957,25 @@ fn actions_supply(c: &Collector, snap: &mut Snapshot, say: &dyn Fn(&str)) {
             vars.insert(format!("n{k}"), json!(name));
         }
         let resp = c.gh.graphql(&format!("query({}) {{ {} }}", params.join(", "), fields.join(" ")), Value::Object(vars));
-        // A repository that does not resolve comes back null beside a NOT_FOUND error; the rest is read.
-        let errors = resp.data["errors"].as_array().map(Vec::as_slice).unwrap_or_default();
-        let not_found_only = resp.status == 422
-            && resp.data["data"].is_object()
-            && errors.iter().all(|e| e["type"].as_str() == Some("NOT_FOUND") && e["path"].is_array());
-        if !resp.ok() && !not_found_only {
+        let Some(answers) = archived_answers(resp.status, &resp.data, batch.len()) else {
             c.gap("", AREA_ACTION_REPOS, &resp);
             continue;
-        }
-        for (k, i) in batch.iter().enumerate() {
-            let node = &resp.data["data"][format!("a{k}")];
+        };
+        for (i, answer) in batch.iter().zip(answers) {
             let r = &mut out[*i];
-            let actual = s(node, "nameWithOwner");
-            if node.is_null() {
-                r.note = "not found, or not visible to this token".into();
-            } else if !actual.eq_ignore_ascii_case(&r.name) {
-                let shown =
-                    !actual.is_empty() && actual.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/'));
-                r.note = if shown { format!("renamed to {actual}") } else { "renamed".into() };
-            } else {
-                r.archived = b(node, "isArchived");
+            match answer {
+                Ok((actual, archived)) if actual.eq_ignore_ascii_case(&r.name) => r.archived = archived,
+                Ok((actual, _)) => {
+                    let shown =
+                        !actual.is_empty() && actual.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/'));
+                    r.note = if shown { format!("renamed to {actual}") } else { "renamed".into() };
+                }
+                Err(why) => r.note = why.into(),
             }
-            if r.archived.is_none() && !r.note.is_empty() {
+            if r.archived.is_none() {
+                if r.note.is_empty() {
+                    r.note = "GitHub did not say whether it is archived".into();
+                }
                 note(AREA_ACTION_REPOS, 200, format!("`{}`: {}, so whether it is archived is unknown.", r.name, r.note));
             }
         }
@@ -1430,6 +1452,21 @@ mod tests {
             assert!(f.note.contains("could not be read (see Coverage)"), "{id}: {}", f.note);
             assert!(!f.note.contains("older version"), "{id}: {}", f.note);
         }
+    }
+
+    #[test]
+    fn an_error_on_one_action_repository_leaves_the_rest_of_the_batch_read() {
+        let data = json!({"data": {"a0": {"nameWithOwner": "actions/create-release", "isArchived": true}, "a1": null, "a2": null,
+            "a3": {"nameWithOwner": "x/y", "isArchived": null}},
+            "errors": [{"type": "NOT_FOUND", "path": ["a1"]}, {"type": "FORBIDDEN", "path": ["a2"]}]});
+        let got = archived_answers(422, &data, 4).unwrap();
+        assert_eq!(got[0], Ok(("actions/create-release".to_string(), Some(true))));
+        assert_eq!(got[1], Err("not found, or not visible to this token"));
+        assert_eq!(got[2], Err("GitHub returned an error for this repository"));
+        assert_eq!(got[3], Ok(("x/y".to_string(), None)), "no answer is not archived=false");
+        let pathless = json!({"data": data["data"].clone(), "errors": [{"type": "RATE_LIMITED"}]});
+        assert!(archived_answers(422, &pathless, 4).is_none());
+        assert!(archived_answers(502, &json!({}), 4).is_none());
     }
 
     #[test]

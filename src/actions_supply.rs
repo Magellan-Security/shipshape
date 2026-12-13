@@ -85,6 +85,20 @@ pub fn ghsa_ok(id: &str) -> bool {
         && parts[1..].iter().all(|p| p.len() == 4 && p.bytes().all(|b| b"23456789cfghjmpqrvwx".contains(&b)))
 }
 
+/// Advisory text for a finding's detail: backticks and characters that are not safe on a
+/// terminal (control characters, bidirectional overrides) become spaces, so the text cannot
+/// break a code span or reach the terminal, the job summary or findings.csv.
+pub fn plain(s: &str) -> String {
+    s.chars().map(|c| if c == '`' || !crate::terminal_safe(&c) { ' ' } else { c }).collect::<String>().trim().to_string()
+}
+
+/// How a version tag with fewer than three components is read, `4.0.0` for `v4`, as GitHub
+/// matches it against advisories; None for a full version or anything else.
+pub fn padded(tag: &str) -> Option<String> {
+    let (a, b, c) = parse_version(tag)?;
+    (tag.split('.').count() < 3).then(|| format!("{a}.{b}.{c}"))
+}
+
 /// The advisory's severity if it is one GitHub uses, else `unknown`.
 pub fn severity(a: &ActionAdvisory) -> &str {
     match a.severity.as_str() {
@@ -147,7 +161,7 @@ pub fn judge<'a>(snap: &'a Snapshot, uses: &str, reference: &str, pinned: bool) 
     }
     match (advisories.is_empty(), unreadable) {
         (false, _) => Verdict::Affected { advisories, tag },
-        (true, Some(a)) => Verdict::Unknown(format!("the range of {} could not be read", a.ghsa_id)),
+        (true, Some(a)) => Verdict::Unknown(format!("the range of {} could not be read", plain(&a.ghsa_id))),
         (true, None) => Verdict::Clear,
     }
 }
@@ -284,6 +298,19 @@ mod tests {
         assert_eq!(tag_for_commit(&tags, "a284dc1814e3fd07f2e34267fc8f81227ed29fb8"), Some("v45.0.7"));
         assert_eq!(tag_for_commit(&tags, "1111111111111111111111111111111111111111"), Some("v1.0.0"), "a pre-release is not a version");
         assert_eq!(tag_for_commit(&tags, "2222222222222222222222222222222222222222"), None);
+    }
+
+    #[test]
+    fn short_tags_say_how_they_are_read() {
+        assert_eq!(padded("v4").as_deref(), Some("4.0.0"));
+        assert_eq!(padded("4.1").as_deref(), Some("4.1.0"));
+        assert_eq!((padded("v4.1.3"), padded("main"), padded("v1-beta")), (None, None, None));
+    }
+
+    #[test]
+    fn advisory_text_cannot_break_code_spans_or_reach_a_terminal() {
+        assert_eq!(plain(">= 1.0.0`x`, < 1.4.1\u{1b}[31m\u{202e}"), ">= 1.0.0 x , < 1.4.1 [31m");
+        assert_eq!(plain("GHSA-2222-2222-2222"), "GHSA-2222-2222-2222");
     }
 
     #[test]

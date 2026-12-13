@@ -182,6 +182,9 @@ fn gap_hint(gap: &Gap, snap: &Snapshot) -> String {
     if message.contains("rate limit") {
         return "GitHub rate-limited the scan. Wait and run it again, or narrow it with <code>--repo</code>.".into();
     }
+    if gap.area == crate::checks::AREA_ACTION_TAGS && gap.status == 0 && message.contains("more than") {
+        return "The action has more tags than Shipshape reads, so running the scan again will not help. Find the release the pinned commit belongs to on the action's Releases page and compare it with the advisory by hand.".into();
+    }
     if let Some(text) = advice::no_token_fix(&gap.area) {
         return rich(text);
     }
@@ -950,9 +953,13 @@ fn repositories(h: &mut String, snap: &Snapshot, audit: &Audit, today: i64) {
 /// or a workflow is escaped; an advisory is linked only by an id of GitHub's shape.
 fn actions_inventory(h: &mut String, snap: &Snapshot, rows: &[crate::actions_supply::Row]) {
     use crate::actions_supply::{ghsa_ok, severity};
-    let unread = match (&snap.action_advisories, &snap.action_repos) {
-        (None, _) => " The advisory database was not read, so advisories are not shown (see Coverage).",
-        (_, None) => " Whether repositories are archived was not read (see Coverage).",
+    let unread = match (rows.is_empty(), &snap.action_advisories, &snap.action_repos) {
+        (true, ..) => "",
+        (_, None, None) => {
+            " The advisory database and whether repositories are archived were not read, so neither is shown (see Coverage)."
+        }
+        (_, None, _) => " The advisory database was not read, so advisories are not shown (see Coverage).",
+        (_, _, None) => " Whether repositories are archived was not read (see Coverage).",
         _ => "",
     };
     let _ = write!(
@@ -1008,7 +1015,9 @@ fn actions_inventory(h: &mut String, snap: &Snapshot, rows: &[crate::actions_sup
                 plural(r.unknown, "use", "uses")
             );
         }
-        if advisories.is_empty() {
+        if snap.action_advisories.is_none() {
+            advisories = r###"<span class="muted" title="Could not be read (see Coverage)">not read</span>"###.into();
+        } else if advisories.is_empty() {
             advisories = r###"<span class="muted">none</span>"###.into();
         }
         let hits: usize = r.advisories.iter().map(|(_, n)| n).sum();

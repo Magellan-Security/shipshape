@@ -551,6 +551,11 @@ mod tests {
         let html = report::render(&snap, &audit, &report::Meta::default());
         assert!(!html.contains("GitHub refused no request outright"));
         assert!(html.contains("scan again with this version of Shipshape"));
+        // Unread advisories are not "none" in the inventory, and the header names both gaps.
+        let inventory = html.split(r#"<section id="actions-inventory""#).nth(1).unwrap().split("</section>").next().unwrap();
+        assert!(!inventory.contains(">none<"), "{inventory}");
+        assert!(inventory.contains(">not read<"), "{inventory}");
+        assert!(inventory.contains("The advisory database and whether repositories are archived were not read"), "{inventory}");
 
         // A gap the collector recorded keeps its own row and its scope advice.
         let mut refused = older_snapshot();
@@ -610,7 +615,7 @@ mod tests {
         assert_eq!(act17.status, Status::Fail);
         let web = &act17.items.iter().find(|i| i.repo == "web-app").unwrap().detail;
         // A version tag where Dependabot alerts are on, and a commit pin mapped through its release tag.
-        assert!(web.contains("preview.yml:14 `some-vendor/deploy-preview@v2`: GHSA-2222-2222-2222 (high severity) lists `= 2` as affected, no patched version, also raised by Dependabot"), "{web}");
+        assert!(web.contains("preview.yml:14 `some-vendor/deploy-preview@v2` (read as 2.0.0 as GitHub does): GHSA-2222-2222-2222 (high severity) lists `= 2` as affected, no patched version, also raised by Dependabot"), "{web}");
         assert!(web.contains("`example-vendor/sign-artifacts@5f3c9a1e2b7d` (release `v1.3.0`): GHSA-3333-3333-3333 (medium severity) lists `>= 1.0.0, < 1.4.1` as affected, first patched `1.4.1`"), "{web}");
         assert!(!web.contains("1.4.1`, also raised"), "Dependabot does not alert on commit pins: {web}");
         assert!(web.contains("1 use could not be matched (see Coverage)"), "{web}");
@@ -631,6 +636,26 @@ mod tests {
     }
 
     #[test]
+    fn inventory_without_actions_and_too_many_tags_say_what_is_true() {
+        let mut snap = snapshot();
+        for r in &mut snap.repos {
+            r.workflows = Some(Vec::new());
+        }
+        (snap.action_advisories, snap.action_repos) = (None, None);
+        snap.gaps.retain(|g| !g.area.starts_with("Action"));
+        snap.gaps.push(crate::model::Gap {
+            area: checks::AREA_ACTION_TAGS.into(),
+            status: 0,
+            message: "`x/y`: more than 5000 tags".into(),
+            ..Default::default()
+        });
+        let html = report::render(&snap, &checks::run(&snap), &report::Meta::default());
+        assert!(html.contains("No actions from other repositories were found"));
+        assert!(!html.contains("was not read") && !html.contains("were not read"), "no Coverage row backs it");
+        assert!(html.contains("running the scan again will not help"));
+    }
+
+    #[test]
     fn advisory_text_is_escaped_and_odd_ids_are_not_linked() {
         let mut snap = snapshot();
         let adv = &mut snap.action_advisories.as_mut().unwrap()[0];
@@ -643,5 +668,14 @@ mod tests {
         assert!(html.contains("<code>= 2&lt;script&gt;</code>") && html.contains("<code>&lt;b&gt;3&lt;/b&gt;</code>"));
         assert!(!html.contains("<img src=x") && !html.contains("<b>3</b>") && !html.contains(r#"" onclick="x"#));
         assert!(!html.contains("advisories/GHSA-2222"), "an id without GitHub's shape is not linked");
+
+        // The patched version cannot break the detail's code spans or reach a terminal.
+        let mut snap = snapshot();
+        let adv = snap.action_advisories.as_mut().unwrap().iter_mut().find(|a| a.ghsa_id == "GHSA-3333-3333-3333").unwrap();
+        adv.first_patched = Some("1.4.1`<img src=x>`\u{1b}[31m\u{202e}".into());
+        let f = checks::run(&snap).findings.into_iter().find(|f| f.id == "ACT-017").unwrap();
+        let detail = &f.items.iter().find(|i| i.repo == "web-app").unwrap().detail;
+        assert!(detail.chars().all(|c| crate::terminal_safe(&c)), "{detail:?}");
+        assert!(detail.contains("lists `>= 1.0.0, < 1.4.1` as affected, first patched `1.4.1 <img src=x>  [31m`"), "{detail:?}");
     }
 }

@@ -997,8 +997,8 @@ pub fn checks() -> Vec<Check> {
             title: "Workflows use an action version that a published advisory lists as affected",
             severity: Severity::High,
             category: Category::Actions,
-            why: "GitHub's Advisory Database lists action versions with known problems, from leaking secrets into logs to tags that were briefly pointed at malicious code (tj-actions/changed-files and reviewdog/action-setup in March 2025). Many of those incidents were short and the tags are clean again today, but the advisory still lists the version as affected and names the release that fixes it. An action runs with the job's token and secrets, so this check is High whatever the advisory's own rating; each item shows that rating. Dependabot alerts already cover actions referenced by a version tag in repositories that have them on, and those items are marked. This check also covers actions pinned to a commit (matched through the release tag that points at the commit, never a `# v1.2.3` comment), repositories with Dependabot alerts off, and every severity. A version that cannot be matched (a branch, a pre-release tag, a commit no release tag points at) is listed under Coverage, not passed. Only direct `uses:` references are seen: an action that uses a vulnerable action inside its own steps is not.",
-            fix: "Move each listed action to the first patched version its advisory names, or later, and pin that release by its full commit SHA with the version in a comment. Where the advisory names no patched version (a range such as `= 1` for a tag that was briefly replaced), move to a specific later release tag or to a commit SHA you have reviewed, not the moving tag. Read the advisory: some ask you to rotate secrets that a job could read during the affected window. The Actions inventory section links every advisory.",
+            why: "GitHub's Advisory Database lists action versions with known problems, from leaking secrets into logs to tags that were briefly pointed at malicious code (tj-actions/changed-files and reviewdog/action-setup in March 2025). Many of those incidents were short and the tags are clean again today, but the advisory still lists the version as affected and names the release that fixes it. An action runs with the job's token and secrets, so this check is High whatever the advisory's own rating; each item shows that rating. Dependabot alerts already cover actions referenced by a version tag in repositories that have them on, and those items are marked. This check also covers actions pinned to a commit (matched through the release tag that points at the commit, never a `# v1.2.3` comment), repositories with Dependabot alerts off, and every severity. Like GitHub, Shipshape reads a short tag with zeros added: `@v4` is matched as 4.0.0, so it is listed when an advisory covers 4.0.0 even though `v4` usually points at a later 4.x release today; those items say so. A version that cannot be matched (a branch, a pre-release tag, a commit no release tag points at) is listed under Coverage, not passed. Only direct `uses:` references are seen: an action that uses a vulnerable action inside its own steps is not.",
+            fix: "Move each listed action to the first patched version its advisory names, or later, and pin that release by its full commit SHA with the version in a comment. For an item read from a short tag such as `@v4`, pin the full release (the first patched version or later, for example `v4.1.3`) or its commit SHA. Where the advisory names no patched version (a range such as `= 1` for a tag that was briefly replaced), move to a specific later release tag or to a commit SHA you have reviewed, not the moving tag. Read the advisory: some ask you to rotate secrets that a job could read during the affected window. The Actions inventory section links every advisory.",
             refs: &[DOC_ADVISORIES, DOC_HARDEN],
             run: advisory_hits,
         },
@@ -1053,7 +1053,7 @@ fn evidence(hits: &[String]) -> String {
 
 /// ACT-017: uses of an action version that a published advisory lists as affected.
 fn advisory_hits(c: &Ctx) -> Outcome {
-    use crate::actions_supply::{judge, severity, Verdict};
+    use crate::actions_supply::{judge, padded, plain, severity, Verdict};
     let mut out = c.each_repo("No repositories with Actions enabled have workflow files.", |r| {
         if !actions_enabled(r) {
             return V::Skip;
@@ -1069,17 +1069,27 @@ fn advisory_hits(c: &Ctx) -> Outcome {
                 Verdict::Unknown(_) => unknown += 1,
                 Verdict::Affected { advisories, tag } => {
                     let shown = if pinned { reference.get(..12).unwrap_or(reference) } else { reference };
-                    let tag = tag.map(|t| format!(" (release `{t}`)")).unwrap_or_default();
+                    // A short tag is read as X.0.0, as GitHub does; say so, since `@v4` usually runs a later 4.x.
+                    let version = tag.as_deref().unwrap_or(reference);
+                    let read_as = padded(version).map(|p| format!(", read as {p} as GitHub does")).unwrap_or_default();
+                    let tag = match &tag {
+                        Some(t) => format!(" (release `{}`{read_as})", plain(t)),
+                        None if !read_as.is_empty() => format!(" ({})", &read_as[2..]),
+                        None => String::new(),
+                    };
                     // Dependabot raises version tags, not commit pins, where its alerts are on.
                     let dependabot = if !pinned && r.vulnerability_alerts == Some(true) { ", also raised by Dependabot" } else { "" };
                     for a in advisories {
-                        let patched =
-                            a.first_patched.as_deref().map(|p| format!("first patched `{p}`")).unwrap_or("no patched version".into());
+                        let patched = a
+                            .first_patched
+                            .as_deref()
+                            .map(|p| format!("first patched `{}`", plain(p)))
+                            .unwrap_or("no patched version".into());
                         hits.push(format!(
                             "{file}:{line} `{name}@{shown}`{tag}: {} ({} severity) lists `{}` as affected, {patched}{dependabot}",
-                            a.ghsa_id,
+                            plain(&a.ghsa_id),
                             severity(a),
-                            a.range
+                            plain(&a.range)
                         ));
                     }
                 }

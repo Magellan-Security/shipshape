@@ -32,6 +32,12 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   - Apps, keys & webhooks: apps with administrative or code write access, write deploy keys,
     unused keys, webhooks without TLS verification or a secret.
   - Repository hygiene: dormant repositories, public repositories to confirm.
+- Actions supply chain: ACT-017 lists workflows that use an action version a published GitHub
+  advisory names as affected (matched as GitHub does, including actions pinned to a commit
+  through the release tag on that commit), and ACT-018 lists actions whose repository is
+  archived. The report gains an Actions inventory: each action, where it is used, how it is
+  pinned, whether it is archived and the advisories that name it. (The check count above is
+  reconciled when sibling changes merge.)
 - A self-contained HTML report (`report.html`) with an overview and score, findings with why
   each matters and how to fix it, inventories of repositories, people, apps, keys and webhooks,
   and a Coverage section listing what could not be read and why, naming the classic scope or
