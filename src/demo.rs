@@ -2,6 +2,13 @@
 //!
 //! It powers `shipshape demo`, the screenshots in the README and the tests.
 //! Nothing here describes a real organization.
+//!
+//! The demo is published, so it must not name or link to a real account.
+//! Logins contain an underscore, which a GitHub organization or personal
+//! account cannot have; the text after it is longer than the 3 to 8 characters
+//! of an Enterprise Managed User shortcode, so no managed user can have it
+//! either. Web links go to `github.example`, a name reserved by RFC 2606.
+//! Build new URLs from `hub` and the existing logins.
 
 use serde_json::json;
 
@@ -47,7 +54,7 @@ fn wf_pinned() -> String {
 }
 
 pub fn snapshot() -> Snapshot {
-    let hub = "https://github.com/acme-demo";
+    let hub = "https://github.example/acme_demo";
     let secure = json!({
         "secret_scanning": {"status": "enabled"},
         "secret_scanning_push_protection": {"status": "enabled"},
@@ -63,9 +70,9 @@ pub fn snapshot() -> Snapshot {
         "tool_version": env!("CARGO_PKG_VERSION"),
         "collected_at": "2026-11-01T12:00:00Z",
         "api_url": "https://api.github.com",
-        "viewer": {"login": "robin-demo", "role": "admin", "scopes": "admin:org_hook, read:org, repo"},
+        "viewer": {"login": "robin_fictional", "role": "admin", "scopes": "admin:org_hook, read:org, repo"},
         "org": {
-            "login": "acme-demo",
+            "login": "acme_demo",
             "plan": "team",
             "name": "Acme Demo (fictional)",
             "html_url": hub,
@@ -82,30 +89,30 @@ pub fn snapshot() -> Snapshot {
             "secret_scanning_push_protection_enabled_for_new_repositories": false
         },
         "members": [
-            {"login": "robin-demo", "html_url": "https://github.com/robin-demo", "role": "admin"},
-            {"login": "sam-demo", "html_url": "https://github.com/sam-demo", "role": "admin"},
-            {"login": "lee-demo", "html_url": "https://github.com/lee-demo", "role": "admin"},
-            {"login": "kai-demo", "html_url": "https://github.com/kai-demo", "role": "admin"},
-            {"login": "noor-demo", "html_url": "https://github.com/noor-demo", "role": "member"}
+            {"login": "robin_fictional", "html_url": "https://github.example/robin_fictional", "role": "admin"},
+            {"login": "sam_fictional", "html_url": "https://github.example/sam_fictional", "role": "admin"},
+            {"login": "lee_fictional", "html_url": "https://github.example/lee_fictional", "role": "admin"},
+            {"login": "kai_fictional", "html_url": "https://github.example/kai_fictional", "role": "admin"},
+            {"login": "noor_fictional", "html_url": "https://github.example/noor_fictional", "role": "member"}
         ],
         "org_roles": [
             {"name": "All-repository admin", "base_role": "admin", "source": "Predefined",
              "users": [
-                {"login": "noor-demo", "assignment": "direct"},
-                {"login": "lee-demo", "assignment": "indirect", "inherited_from": ["platform"]}
+                {"login": "noor_fictional", "assignment": "direct"},
+                {"login": "lee_fictional", "assignment": "indirect", "inherited_from": ["platform"]}
              ],
              "teams": [{"slug": "platform", "assignment": "direct"}]},
             {"name": "CI/CD admin", "base_role": "", "source": "Predefined", "users": [], "teams": []},
             {"name": "All-repository maintain", "base_role": "maintain", "source": "Predefined", "users": [], "teams": [{"slug": "docs", "assignment": "direct"}]},
             {"name": "All-repository write", "base_role": "write", "source": "Predefined", "users": [], "teams": []}
         ],
-        "two_factor_disabled": ["sam-demo"],
-        "two_factor_insecure": ["lee-demo"],
-        "outside_collaborators": [{"login": "contractor-demo", "html_url": "https://github.com/contractor-demo"}],
-        "outside_two_factor_disabled": ["contractor-demo"],
+        "two_factor_disabled": ["sam_fictional"],
+        "two_factor_insecure": ["lee_fictional"],
+        "outside_collaborators": [{"login": "contractor_fictional", "html_url": "https://github.example/contractor_fictional"}],
+        "outside_two_factor_disabled": ["contractor_fictional"],
         "secret_protection": {"repositories": 1, "committers": 4},
         "code_security": {"repositories": 0, "committers": 0},
-        "invitations": [{"invitee": "former-intern@example.com", "role": "direct_member", "created_at": "2026-07-20T09:00:00Z", "inviter": "robin-demo"}],
+        "invitations": [{"invitee": "former-intern@example.com", "role": "direct_member", "created_at": "2026-07-20T09:00:00Z", "inviter": "robin_fictional"}],
         "installations": [
             {"app_slug": "ci-helper", "app_id": 1001, "repository_selection": "all", "created_at": "2024-02-11T10:00:00Z", "updated_at": "2026-01-05T10:00:00Z",
              "permissions": {"administration": "write", "contents": "write", "workflows": "write", "metadata": "read"}},
@@ -143,7 +150,7 @@ pub fn snapshot() -> Snapshot {
         ],
         "repos": [
             {
-                "name": "web-app", "full_name": "acme-demo/web-app", "html_url": format!("{hub}/web-app"), "visibility": "public",
+                "name": "web-app", "full_name": "acme_demo/web-app", "html_url": format!("{hub}/web-app"), "visibility": "public",
                 "default_branch": "main", "description": "Customer-facing web application", "language": "TypeScript",
                 "created_at": "2023-01-10T10:00:00Z", "pushed_at": "2026-10-30T10:00:00Z", "deep": true, "viewer_admin": true,
                 "security": {"secret_scanning": {"status": "enabled"}, "secret_scanning_push_protection": {"status": "disabled"}, "dependabot_security_updates": {"status": "disabled"}},
@@ -160,7 +167,7 @@ pub fn snapshot() -> Snapshot {
                 "hooks": [
                     {"id": 21, "active": true, "events": ["push"], "target": "http://jenkins.internal.example:8080", "insecure_ssl": false, "has_secret": false, "last_status": 502}
                 ],
-                "outside_collaborators": [{"login": "contractor-demo", "role": "admin"}],
+                "outside_collaborators": [{"login": "contractor_fictional", "role": "admin"}],
                 "vulnerability_alerts": true, "private_vulnerability_reporting": false, "code_scanning_default_setup": "not-configured",
                 "actions_permissions": loose_actions, "actions_workflow": write_token,
                 "secrets": [
@@ -173,7 +180,7 @@ pub fn snapshot() -> Snapshot {
                 "files": {"codeowners": false, "security_md": false, "dependabot_yml": false, "renovate": false}, "fork_pr_approval": {"approval_policy": "first_time_contributors_new_to_github"}
             },
             {
-                "name": "api", "full_name": "acme-demo/api", "html_url": format!("{hub}/api"), "visibility": "private",
+                "name": "api", "full_name": "acme_demo/api", "html_url": format!("{hub}/api"), "visibility": "private",
                 "default_branch": "main", "description": "Core API", "language": "Go",
                 "created_at": "2023-01-12T10:00:00Z", "pushed_at": "2026-10-31T10:00:00Z", "deep": true, "viewer_admin": true,
                 "security": {"secret_scanning": {"status": "disabled"}, "secret_scanning_push_protection": {"status": "disabled"}, "dependabot_security_updates": {"status": "disabled"}},
@@ -186,7 +193,7 @@ pub fn snapshot() -> Snapshot {
                 "files": {"codeowners": false, "security_md": false, "dependabot_yml": true, "renovate": false}, "fork_pr_private": {"run_workflows_from_fork_pull_requests": true, "send_write_tokens_to_workflows": true, "send_secrets_and_variables": true, "require_approval_for_fork_pr_workflows": false}
             },
             {
-                "name": "infra", "full_name": "acme-demo/infra", "html_url": format!("{hub}/infra"), "visibility": "private",
+                "name": "infra", "full_name": "acme_demo/infra", "html_url": format!("{hub}/infra"), "visibility": "private",
                 "default_branch": "main", "description": "Terraform for production", "language": "HCL",
                 "created_at": "2023-05-01T10:00:00Z", "pushed_at": "2026-09-15T10:00:00Z", "deep": true, "viewer_admin": true,
                 "security": secure,
@@ -203,7 +210,7 @@ pub fn snapshot() -> Snapshot {
                 "files": {"codeowners": true, "security_md": false, "dependabot_yml": true, "renovate": false}, "fork_pr_private": {"run_workflows_from_fork_pull_requests": false, "send_write_tokens_to_workflows": false, "send_secrets_and_variables": false, "require_approval_for_fork_pr_workflows": false}
             },
             {
-                "name": "billing", "full_name": "acme-demo/billing", "html_url": format!("{hub}/billing"), "visibility": "private",
+                "name": "billing", "full_name": "acme_demo/billing", "html_url": format!("{hub}/billing"), "visibility": "private",
                 "default_branch": "main", "description": "Billing service", "language": "Python",
                 "created_at": "2024-02-01T10:00:00Z", "pushed_at": "2026-10-28T10:00:00Z", "deep": true, "viewer_admin": true,
                 "security": secure,
@@ -225,7 +232,7 @@ pub fn snapshot() -> Snapshot {
                 "files": {"codeowners": true, "security_md": false, "dependabot_yml": true, "renovate": false}, "fork_pr_private": {"run_workflows_from_fork_pull_requests": true, "send_write_tokens_to_workflows": false, "send_secrets_and_variables": false, "require_approval_for_fork_pr_workflows": true}
             },
             {
-                "name": "legacy-importer", "full_name": "acme-demo/legacy-importer", "html_url": format!("{hub}/legacy-importer"), "visibility": "private",
+                "name": "legacy-importer", "full_name": "acme_demo/legacy-importer", "html_url": format!("{hub}/legacy-importer"), "visibility": "private",
                 "default_branch": "master", "description": "One-off data import from the old system", "language": "Ruby",
                 "created_at": "2023-02-01T10:00:00Z", "pushed_at": "2024-01-20T10:00:00Z", "deep": true, "viewer_admin": true,
                 "security": {"secret_scanning": {"status": "disabled"}, "secret_scanning_push_protection": {"status": "disabled"}, "dependabot_security_updates": {"status": "disabled"}},
@@ -237,7 +244,7 @@ pub fn snapshot() -> Snapshot {
                 "files": {"codeowners": false, "security_md": false, "dependabot_yml": false, "renovate": false}, "fork_pr_private": {"run_workflows_from_fork_pull_requests": false, "send_write_tokens_to_workflows": false, "send_secrets_and_variables": false, "require_approval_for_fork_pr_workflows": false}
             },
             {
-                "name": "old-marketing-site", "full_name": "acme-demo/old-marketing-site", "html_url": format!("{hub}/old-marketing-site"), "visibility": "private",
+                "name": "old-marketing-site", "full_name": "acme_demo/old-marketing-site", "html_url": format!("{hub}/old-marketing-site"), "visibility": "private",
                 "archived": true, "default_branch": "main", "description": "Replaced in 2024", "language": "HTML",
                 "created_at": "2022-06-01T10:00:00Z", "pushed_at": "2024-03-01T10:00:00Z", "deep": false
             }
@@ -312,7 +319,7 @@ mod tests {
         assert!(pdf.contains(r#"data-status="fail" data-repos="web-app" open>"#));
         assert!(!pdf.contains("Save as PDF"));
         let screen = report::render(&snap, &audit, &report::Meta { pdf: Some("report.pdf".into()), ..Default::default() });
-        assert!(screen.contains(r#"href="report.pdf" download="shipshape-acme-demo-2026-11-01.pdf""#));
+        assert!(screen.contains(r#"href="report.pdf" download="shipshape-acme_demo-2026-11-01.pdf""#));
         assert!(!screen.contains(r#"id="print""#));
     }
 
@@ -535,5 +542,74 @@ mod tests {
         assert_eq!(detail.matches('`').count(), 4, "{detail:?}");
         assert!(detail.chars().all(|c| crate::terminal_safe(&c)), "{detail:?}");
         assert!(detail.contains("ruleset `x y  [31mRED ]8;;http://evil link`: repository admins can always bypass it"), "{detail:?}");
+    }
+
+    /// Hosts the demo may link to: the reserved demo host and the reference pages checks cite.
+    const LINK_HOSTS: &[&str] =
+        &["github.example", "docs.github.com", "securitylab.github.com", "docs.renovatebot.com", "www.magellansec.com"];
+    const REPOSITORY: &str = "https://github.com/Magellan-Security/shipshape";
+
+    /// Whether the text at the start of `url` is a link the published demo may carry.
+    fn allowed_link(url: &str) -> bool {
+        let host = url.strip_prefix("https://").and_then(|rest| rest.split(['/', '?', '#', '"', ' ']).next());
+        url.starts_with(REPOSITORY) || host.is_some_and(|h| LINK_HOSTS.contains(&h))
+    }
+
+    #[test]
+    fn the_published_demo_links_to_no_real_account() {
+        let snap = snapshot();
+        let audit = checks::run(&snap);
+        let screen = report::render(&snap, &audit, &report::Meta { csv: Some("findings.csv".into()), ..Default::default() });
+        let pdf = report::render(&snap, &audit, &report::Meta { for_pdf: true, ..Default::default() });
+        for html in [screen, pdf] {
+            let hrefs: Vec<&str> = html.split("href=\"").skip(1).filter_map(|s| s.split('"').next()).collect();
+            assert!(hrefs.iter().filter(|h| h.starts_with("https://github.example/")).count() > 50, "demo items should link");
+            for href in hrefs {
+                let relative = !href.contains(':') && !href.starts_with("//");
+                assert!(relative || allowed_link(href), "the demo links to {href}");
+            }
+        }
+        // The CSV and the job summary carry the same URLs as plain text.
+        let csv = crate::export::findings_csv(&audit, None, None);
+        let md = crate::export::summary_markdown(&snap, &audit, None, None);
+        for text in [csv, md] {
+            for (at, _) in text.match_indices("github.com") {
+                let start = text[..at].rfind(|c: char| c.is_whitespace() || matches!(c, '"' | '(' | ',' | '<')).map_or(0, |i| i + 1);
+                assert!(allowed_link(&text[start..]), "{}", &text[start..(at + 40).min(text.len())]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_pages_landing_page_is_strict_and_says_the_demo_is_fictional() {
+        let page = include_str!("../site/index.html");
+        let csp = r#"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'none'">"#;
+        assert!(page.contains(csp));
+        let lower = page.to_lowercase();
+        for banned in ["style=", "<style", "<script", "<img", "<iframe", "javascript:", "http://"] {
+            assert!(!lower.contains(banned), "the landing page contains {banned}");
+        }
+        assert!(page.contains("<strong>a fictional organization</strong>"));
+        for linked in [r#"href="demo/""#, r#"href="site.css""#, &format!(r#"href="{REPOSITORY}""#)] {
+            assert!(page.contains(linked), "{linked}");
+        }
+        for href in page.split("href=\"").skip(1).filter_map(|s| s.split('"').next()) {
+            let relative = !href.contains(':') && !href.starts_with("//");
+            assert!(relative || allowed_link(href), "the landing page links to {href}");
+        }
+    }
+
+    #[test]
+    fn shipshape_s_own_workflows_pass_its_workflow_checks() {
+        let ours = [("ci.yml", include_str!("../.github/workflows/ci.yml")), ("pages.yml", include_str!("../.github/workflows/pages.yml"))];
+        for (path, text) in ours {
+            let a = crate::workflows::analyze(text);
+            assert!(a.has_permissions && !a.write_all && !a.self_hosted, "{path}");
+            assert!(a.injections.is_empty() && a.privileged_triggers.is_empty(), "{path}: {:?}", a.injections);
+            assert!(!a.uses.is_empty(), "{path}");
+            for (line, uses) in &a.uses {
+                assert!(matches!(uses, crate::workflows::Uses::Action { pinned: true, .. }), "{path}:{line} {uses:?}");
+            }
+        }
     }
 }

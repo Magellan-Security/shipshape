@@ -8,6 +8,9 @@
 A read-only security audit of a GitHub organization. One command, one binary, one
 self-contained HTML report that opens in your browser.
 
+**[See a live report](https://magellan-security.github.io/shipshape/demo/)** for a fictional
+organization, in your browser: no install, no token.
+
 ## Quick start
 
 You need [Rust](https://rustup.rs) 1.85 or newer, a C compiler, and the
@@ -28,7 +31,10 @@ lists your organization's weak points, so do not commit it. The default `gh auth
 to start, and the report is most complete for an organization owner. Whatever could not be read is
 listed under Coverage with how to include it.
 
-![The Shipshape report for a fictional organization](docs/report.png)
+[See a live report](https://magellan-security.github.io/shipshape/demo/): the full, clickable
+report for the demo organization.
+
+[![The Shipshape report for a fictional organization](docs/report.png)](https://magellan-security.github.io/shipshape/demo/)
 
 Shipshape reads your organization's settings, people, repositories, workflows, apps, keys and
 webhooks through the GitHub API, runs 61 checks, and tells you what to fix first and how. It
@@ -154,7 +160,7 @@ reviewed. `--accept` takes a JSON file naming them, each with a reason and, idea
 ```json
 {
   "accepted": [
-    {"check": "HYG-002", "repo": "web-app", "reason": "Public by design: this is the product's open-source front end.", "expires": "2027-06-30", "by": "robin-demo"},
+    {"check": "HYG-002", "repo": "web-app", "reason": "Public by design: this is the product's open-source front end.", "expires": "2027-06-30", "by": "robin_fictional"},
     {"check": "ORG-004", "reason": "Contractors work from forks; reviewed in November.", "expires": "2027-01-31"},
     {"check": "IAM-009", "item": "former-intern@example.com", "reason": "Invitation kept until the intern's start date is confirmed."}
   ]

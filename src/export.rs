@@ -297,7 +297,7 @@ mod tests {
             title: String::new(),
             severity: Severity::High,
             repo: "web-app".into(),
-            name: "sam-demo".into(),
+            name: "sam_fictional".into(),
             url: String::new(),
             detail: String::new(),
             reason: String::new(),
@@ -321,7 +321,7 @@ mod tests {
         for s in Severity::ALL {
             assert!(md.contains(&format!("\n| {} | {} |\n", s.label(), audit.failed_at(s))), "{}", s.label());
         }
-        assert!(md.starts_with("## Shipshape: acme\\-demo\n\n**Score "));
+        assert!(md.starts_with("## Shipshape: acme\\_demo\n\n**Score "));
         assert!(md.contains("collected 2026-11-01 12:00 UTC"));
         assert!(md.trim_end().ends_with("</sub>"));
     }
@@ -331,7 +331,7 @@ mod tests {
         let (snap, audit) = demo_audit();
         let delta = Delta { since: "2026-10-01T00:00:00Z".into(), new: vec![change("SEC-001")], ..Default::default() };
         let md = summary_markdown(&snap, &audit, Some(&delta), None);
-        for name in ["web-app", "legacy-importer", "sam-demo", "contractor-demo", "former-intern", "ci-helper", "Amazon AWS"] {
+        for name in ["web-app", "legacy-importer", "sam_fictional", "contractor_fictional", "former-intern", "ci-helper", "Amazon AWS"] {
             assert!(!md.contains(name), "{name} is in the summary");
             assert!(!md.contains(&md_escape(name)), "{name} is in the summary");
         }
