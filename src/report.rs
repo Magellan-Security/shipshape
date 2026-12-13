@@ -1459,8 +1459,7 @@ mod tests {
     }
 
     fn failing(id: &'static str, severity: Severity, failed: usize, assessed: usize, all_or_nothing: bool) -> Finding {
-        let item =
-            |n: usize| crate::checks::Item { name: format!("r{n}"), url: String::new(), detail: String::new(), repo: format!("r{n}") };
+        let item = |n: usize| crate::checks::Item { name: format!("r{n}"), repo: format!("r{n}"), ..Default::default() };
         Finding {
             id,
             title: "t",

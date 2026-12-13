@@ -298,7 +298,7 @@ fn alerts(
                     item.url = format!("{}/security", r.html_url);
                     item
                 }
-                None => Item { name: name.to_string(), url: String::new(), detail, repo: name.to_string() },
+                None => Item { name: name.to_string(), url: String::new(), detail, repo: name.to_string(), ..Default::default() },
             }
         })
         .collect();

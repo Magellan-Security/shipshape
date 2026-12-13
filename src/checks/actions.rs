@@ -1,10 +1,11 @@
 //! GitHub Actions: policy, workflow content, secrets, runners and environments.
 
-use super::{plural, Category, Check, Ctx, Item, Outcome, Severity, V};
+use super::{plural, Category, Check, Ctx, Hit, Item, Outcome, Severity, V};
 use crate::dates::human_age;
 use crate::model::{b, Repo, Runner, RunnerGroup, Secret, SelectedActions};
 use crate::workflows::{Analysis, Uses};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 const DOC_HARDEN: &str =
     "https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions";
@@ -25,9 +26,11 @@ const DOC_ORG_ACTIONS: &str =
 const FIRST_PARTY: &[&str] = &["actions", "github"];
 
 /// A per-repository check over workflow files. `find` returns one line of
-/// evidence per problem, as `(path, line, what)`.
+/// evidence per problem, as `(line, what)`; line 0 is the whole file. Each failing
+/// repository's item gets the first few as `detail` and all of them as `hits`.
 fn workflow_check(c: &Ctx, find: impl Fn(&Repo, &str, &Analysis) -> Vec<(usize, String)>) -> Outcome {
-    c.each_repo("No repositories with Actions enabled have workflow files.", |r| {
+    let found: RefCell<HashMap<String, Vec<Hit>>> = RefCell::default();
+    let mut out = c.each_repo("No repositories with Actions enabled have workflow files.", |r| {
         // Workflows cannot run where Actions is switched off.
         if !actions_enabled(r) {
             return V::Skip;
@@ -39,20 +42,28 @@ fn workflow_check(c: &Ctx, find: impl Fn(&Repo, &str, &Analysis) -> Vec<(usize, 
             return V::Skip;
         }
         let mut hits: Vec<String> = Vec::new();
+        let mut structured = Vec::new();
         for (path, analysis) in files {
             let short = path.rsplit('/').next().unwrap_or(path);
             for (line, what) in find(r, path, analysis) {
                 hits.push(if line == 0 { format!("{short}: {what}") } else { format!("{short}:{line} {what}") });
+                structured.push(Hit { path: path.clone(), line, what });
             }
         }
         if hits.is_empty() {
             V::Pass
         } else {
+            found.borrow_mut().insert(r.name.clone(), structured);
             let shown = hits.iter().take(6).cloned().collect::<Vec<_>>().join(" · ");
             let more = if hits.len() > 6 { format!(" · and {} more", hits.len() - 6) } else { String::new() };
             V::Fail(format!("{shown}{more}"))
         }
-    })
+    });
+    let mut found = found.into_inner();
+    for item in &mut out.items {
+        item.hits = found.remove(&item.repo).unwrap_or_default();
+    }
+    out
 }
 
 fn setting(r: &Repo, which: fn(&Repo) -> &Option<serde_json::Value>, key: &str) -> Option<serde_json::Value> {
@@ -475,7 +486,7 @@ fn runner_groups(c: &Ctx) -> Outcome {
             if g.restricted_to_workflows {
                 detail.push_str("; limited to selected workflows");
             }
-            items.push(Item { name, url: String::new(), detail, repo: String::new() });
+            items.push(Item { name, url: String::new(), detail, repo: String::new(), ..Default::default() });
         }
     }
     let unplaced = runners.iter().filter(|r| r.runner_group_id.is_none_or(|id| !groups.iter().any(|g| g.id == id))).count();
@@ -562,6 +573,7 @@ fn fork_pr_approval(c: &Ctx) -> Outcome {
                     url: String::new(),
                     detail: "new public repositories start with approval only for accounts new to GitHub".into(),
                     repo: String::new(),
+                    ..Default::default()
                 });
                 assessed += 1;
             }
@@ -842,7 +854,7 @@ pub fn checks() -> Vec<Check> {
                     let items = list
                         .iter()
                         .filter(|s| s.visibility == "all")
-                        .map(|s| Item { name: s.name.clone(), url: String::new(), detail: "visible to all repositories".into(), repo: String::new() })
+                        .map(|s| Item { name: s.name.clone(), url: String::new(), detail: "visible to all repositories".into(), repo: String::new(), ..Default::default() })
                         .collect();
                     Outcome::from_items(items, list.len(), 0, "The organization has no Actions secrets.")
                 }
@@ -886,6 +898,7 @@ pub fn checks() -> Vec<Check> {
                                 url: String::new(),
                                 detail: stale_detail(&mut stale, list.len(), unreadable),
                                 repo: String::new(),
+                                ..Default::default()
                             });
                         }
                         if unread {

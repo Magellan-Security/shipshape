@@ -51,6 +51,10 @@ pub struct PriorItem {
     pub detail: String,
     #[serde(default)]
     pub url: String,
+    /// A workflow check's places in workflow files (missing in older files). `--sarif`
+    /// uses them to keep the alerts for an item it could not confirm this run.
+    #[serde(default)]
+    pub hits: Vec<checks::Hit>,
 }
 
 /// What changed since the baseline.
