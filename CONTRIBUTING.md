@@ -27,8 +27,8 @@ cargo test
 which is the quickest way to see a change to the report. When you work on Shipshape, test
 against the demo and unit tests, or against an organization you own.
 
-If you add a check or change a check's title, severity, area, or text, regenerate the check list
-and commit it with your change (CI fails if it is out of date):
+If you add a check or change a check's title, severity, area, or text, regenerate the check
+catalogue and commit it with your change (CI fails if it is out of date):
 
 ```
 cargo run -- checks --markdown > docs/checks.md
@@ -47,7 +47,10 @@ calls the network. A new check needs:
   default so that snapshots written by an older Shipshape still load (they report the new data
   as missing under Coverage rather than as a pass);
 - text that says what is wrong, why it matters and how to fix it, and an `https://` reference,
-  preferably GitHub's documentation.
+  preferably GitHub's documentation;
+- a new ID in the `ABC-123` form. Reports and job summaries link to `docs/checks.md#<id>`, so an
+  ID is never renamed or reused. To remove a check, add a stub to `RETIRED` in
+  `src/checks/mod.rs` so old links still land.
 
 ## The rules
 

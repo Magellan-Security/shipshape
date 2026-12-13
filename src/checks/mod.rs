@@ -343,6 +343,49 @@ const REQUIREMENTS: &[(&str, Needs, bool, &str)] = &[
     ("BP-010", Needs::Plan("team"), true, "Required code owner review on private repositories needs GitHub Team or higher."),
 ];
 
+/// What a check's fix needs, as a fixed label for the check catalogue. Unlike
+/// `upgrade`, it does not depend on any organization's plan.
+pub(crate) fn plan_requirement(id: &str) -> Option<&'static str> {
+    let (_, needs, private_only, _) = REQUIREMENTS.iter().find(|(check, ..)| *check == id)?;
+    Some(match (needs, private_only) {
+        (Needs::Plan("team"), true) => "Needs GitHub Team or higher for private repositories",
+        (Needs::Plan("team"), false) => "Needs GitHub Team or higher",
+        (Needs::Plan(_), true) => "Needs GitHub Enterprise Cloud for private repositories",
+        (Needs::Plan(_), false) => "Needs GitHub Enterprise Cloud",
+        // Both are free on public repositories, which is why `upgrade` only fires for others.
+        // ORG-005 (not private-only) needs it only for its secret scanning default.
+        (Needs::SecretProtection, true) => "Needs GitHub Secret Protection (paid) for private and internal repositories",
+        (Needs::SecretProtection, false) => {
+            "The secret scanning default needs GitHub Secret Protection (paid) for private and internal repositories"
+        }
+        (Needs::CodeSecurity, _) => "Needs GitHub Code Security (paid) for private and internal repositories",
+        (Needs::Environments, _) => {
+            "Needs GitHub Team or higher for environments on private repositories; required reviewers there need GitHub Enterprise Cloud"
+        }
+    })
+}
+
+/// Where each check is documented: the generated catalogue in docs/checks.md, which has
+/// one anchor per check (`anchor`). `main` because there are no tagged releases yet.
+pub const CHECK_DOCS: &str = "https://github.com/Magellan-Security/shipshape/blob/main/docs/checks.md";
+
+/// A check's anchor in the catalogue. Derived from the ID only, never the title, so a
+/// link pasted into a ticket keeps working when a title changes.
+pub fn anchor(id: &str) -> String {
+    id.to_ascii_lowercase()
+}
+
+/// A check's documentation link.
+pub fn doc_url(id: &str) -> String {
+    format!("{CHECK_DOCS}#{}", anchor(id))
+}
+
+/// Checks that were removed, as (ID, what replaced it or why it went). A removed check
+/// keeps a stub here, rendered under "Retired checks" in the catalogue, so links to its
+/// anchor in old reports, job summaries and tickets still land somewhere that explains it.
+/// IDs are never reused.
+pub const RETIRED: &[(&str, &str)] = &[];
+
 /// Legacy plan names (`business`, `business_plus`) are left out on purpose:
 /// what they include is not documented, so nothing is claimed about them.
 fn plan_rank(plan: &str) -> Option<u8> {
@@ -953,6 +996,60 @@ mod tests {
         for c in &checks {
             assert!(!c.why.is_empty() && !c.fix.is_empty(), "{} needs why and fix text", c.id);
             assert!(c.refs.iter().all(|r| r.starts_with("https://")), "{} has a non-https reference", c.id);
+        }
+    }
+
+    #[test]
+    fn check_ids_have_one_format_so_anchors_stay_stable() {
+        // ^[A-Z]+-\d{3}$, without a regex crate.
+        let well_formed = |id: &str| {
+            id.split_once('-').is_some_and(|(prefix, num)| {
+                !prefix.is_empty()
+                    && prefix.chars().all(|c| c.is_ascii_uppercase())
+                    && num.len() == 3
+                    && num.chars().all(|c| c.is_ascii_digit())
+            })
+        };
+        let retired: Vec<&str> = RETIRED.iter().map(|(id, _)| *id).collect();
+        for id in all().iter().map(|c| c.id).chain(retired.iter().copied()) {
+            assert!(well_formed(id), "{id} does not match ^[A-Z]+-\\d{{3}}$");
+            assert_eq!(anchor(id), id.to_ascii_lowercase());
+            assert_eq!(doc_url(id), format!("{CHECK_DOCS}#{}", id.to_ascii_lowercase()));
+        }
+        assert!(!well_formed("ACT-02") && !well_formed("act-002") && !well_formed("ACT-0021") && !well_formed("-002"));
+        // A retired ID is never reused by a live check.
+        assert!(all().iter().all(|c| !retired.contains(&c.id)));
+    }
+
+    #[test]
+    fn plan_requirements_cover_the_plan_table_exactly() {
+        let labelled: HashSet<&str> = all().iter().map(|c| c.id).filter(|id| plan_requirement(id).is_some()).collect();
+        let table: HashSet<&str> = REQUIREMENTS.iter().map(|(id, ..)| *id).collect();
+        assert_eq!(labelled, table);
+        assert_eq!(plan_requirement("IAM-008"), Some("Needs GitHub Enterprise Cloud"));
+        assert_eq!(plan_requirement("BP-001"), Some("Needs GitHub Team or higher for private repositories"));
+        assert_eq!(plan_requirement("IAM-001"), None);
+    }
+
+    #[test]
+    fn check_text_is_safe_to_put_in_markdown() {
+        // The catalogue puts why and fix text in paragraphs and titles in table cells and
+        // headings: none of it may start a block, hold raw HTML or break a line.
+        for c in all() {
+            for (field, text) in [("title", c.title), ("why", c.why), ("fix", c.fix)] {
+                assert!(!text.contains('\n'), "{} {field} has a line break", c.id);
+                let first = text.trim_start().chars().next().unwrap_or(' ');
+                assert!(!"#->+*=|".contains(first) && !first.is_ascii_digit(), "{} {field} starts with {first:?}", c.id);
+                let outside_code: String = text.split('`').step_by(2).collect();
+                assert!(!outside_code.contains('<'), "{} {field} has a `<` outside a code span", c.id);
+            }
+            for r in c.refs {
+                assert!(
+                    !r.contains(|ch: char| ch.is_whitespace() || ch == '<' || ch == '>'),
+                    "{} reference {r} cannot be an autolink",
+                    c.id
+                );
+            }
         }
     }
 
