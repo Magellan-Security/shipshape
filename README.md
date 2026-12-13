@@ -82,6 +82,7 @@ shipshape scan your-org --baseline last/findings.json --fail-on-new high  # exit
 shipshape scan your-org --accept shipshape-accept.json --fail-on high  # risks you accepted do not trip the gate
 shipshape scan your-org --summary-md "$GITHUB_STEP_SUMMARY"  # job summary in GitHub Actions
 shipshape demo                          # see the report for a fictional organization
+shipshape token your-org                # a link that prefills a read-only token (offline)
 ```
 
 Each run writes a directory under `shipshape-reports/`, named after the organization and the
@@ -228,10 +229,29 @@ otherwise asks the GitHub CLI (`gh auth token`). Tokens are never accepted on th
 | Add `admin:org_hook` | Organization webhooks |
 
 The `admin:` scopes are optional. They would also let a token change settings, which Shipshape
-never does; for a token that cannot, use a fine-grained one.
+never does; for a token that cannot, use a fine-grained one. A link that prefills a classic token
+with `repo` and `read:org` only:
+[new classic token](https://github.com/settings/tokens/new?scopes=repo,read:org&description=shipshape) (not documented by GitHub; it may change).
 
 A fine-grained token (with the organization as resource owner) or a GitHub App works too. Give it
-access to all repositories and these read-only permissions, named as on GitHub's settings page:
+access to all repositories and these read-only permissions, named as on GitHub's settings page.
+
+**[Create a read-only fine-grained token with exactly these permissions](https://github.com/settings/personal-access-tokens/new?name=shipshape-read-only&description=Read-only%20audit%20by%20Shipshape.%20Choose%20All%20repositories%20below.&expires_in=7&members=read&organization_administration=read&organization_custom_org_roles=read&organization_hooks=read&organization_secrets=read&organization_self_hosted_runners=read&metadata=read&contents=read&administration=read&secrets=read&repository_hooks=read&actions=read&vulnerability_alerts=read&secret_scanning_alerts=read&security_events=read)**
+(github.com). The link opens GitHub's token page with the name, a 7-day expiry and the read
+permissions below filled in; Shipshape never sees the token. On that page:
+
+1. Pick the organization as **Resource owner**.
+2. Under **Repository access**, choose **All repositories** (or the repositories to audit). The
+   link cannot choose them, and private repositories the token is not given are left out of
+   the scan.
+3. Generate the token and put it in `SHIPSHAPE_TOKEN`, for example with
+   `read -rs SHIPSHAPE_TOKEN && export SHIPSHAPE_TOKEN` so it stays out of your shell history.
+
+`shipshape token your-org` prints the same link with the organization filled in, and the steps,
+without contacting GitHub. By default an organization owner must approve each fine-grained token,
+and until then it reads only public resources, so a member's scan would show little; a token
+created by an owner is approved straight away. Owners can also cap how long tokens may live or
+block personal access tokens altogether.
 
 | Permission | What it reads |
 |---|---|
@@ -260,7 +280,9 @@ cannot be given organization permissions: in GitHub Actions, put a dedicated tok
 
 When something was refused, the terminal summary and `--summary-md` name the scopes to add
 (`gh auth refresh -s ...`) or the permissions to give, and the report's Coverage section does
-the same for each area.
+the same for each area. On github.com, the Coverage section also links to the prefilled page for
+a read-only fine-grained token that would read the refused areas (a new token: a link cannot add
+permissions to the one in use).
 
 It is best run by an organization owner. A member sees less, and Shipshape will say so: anything it
 could not read is listed under **Coverage** in the report and the affected checks are marked

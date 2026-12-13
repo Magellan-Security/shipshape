@@ -70,3 +70,44 @@ mod closed_stdout {
         }
     }
 }
+
+/// `shipshape token` is offline: it runs with no token, no network and no GitHub CLI.
+mod token {
+    use std::process::{Command, Output, Stdio};
+
+    fn run(args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_shipshape"))
+            .args(args)
+            .env_clear()
+            .env("PATH", "/nonexistent")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run shipshape")
+    }
+
+    #[test]
+    fn token_prints_a_prefilled_link_offline() {
+        let out = run(&["token", "example-org"]);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        let url = stdout
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("https://github.com/settings/personal-access-tokens/new?"))
+            .expect("a link");
+        assert!(url.contains("&target_name=example-org&expires_in=7&"), "{url}");
+        assert!(!url.contains("=write") && !url.contains("=admin"), "{url}");
+        assert!(stdout.contains("All repositories"), "{stdout}");
+        assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn token_with_a_bad_login_warns_and_leaves_the_owner_out() {
+        let out = run(&["token", "bad org"]);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(0), "{stderr}");
+        assert!(stderr.starts_with("warning:"), "{stderr}");
+        assert!(stdout.contains("https://github.com/settings/personal-access-tokens/new?") && !stdout.contains("target_name"), "{stdout}");
+    }
+}

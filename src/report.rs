@@ -1200,6 +1200,40 @@ fn gap_groups(gaps: &[Gap]) -> Vec<GapGroup<'_>> {
     groups
 }
 
+/// A link to GitHub's prefilled page for a read-only fine-grained token that would read the
+/// refused areas, when [`advice::coverage_template`] has one. Every part of the URL comes
+/// from Shipshape's own allowlist or a checked login, and it still goes through `link`.
+fn token_card(h: &mut String, snap: &Snapshot) {
+    let Some((template, missing)) = advice::coverage_template(snap) else { return };
+    let mut labels: Vec<String> = missing.iter().map(|k| advice::label(k)).collect();
+    labels.sort_by_key(|l| (!l.ends_with("(organization)"), l.clone()));
+    let asks = format!(
+        "It asks for {} for the areas below, and every other read permission Shipshape uses, since it makes a new token rather than changing this one.",
+        labels.iter().map(|l| format!("{l}: read")).collect::<Vec<_>>().join(", ")
+    );
+    let switch = if advice::classic_scopes(snap).is_some() {
+        "Instead of adding scopes, you can switch to a fine-grained token that can only read (classic scopes such as `repo` and `admin:org` also allow changes). "
+    } else {
+        ""
+    };
+    let owner = if template.org_left_out {
+        " is the organization".to_string()
+    } else {
+        snap.org.get("login").and_then(|v| v.as_str()).map(|o| format!(" is <code>{}</code>", esc(o))).unwrap_or_default()
+    };
+    let _ = write!(
+        h,
+        r###"<div class="card"><h3>A read-only token for the next scan</h3><ul class="plain">
+<li>{switch}{link} on GitHub. {asks}</li>
+<li>On that page, check that the resource owner{owner}, and choose All repositories: the link cannot choose them, and private repositories the token is not given are left out. The token expires in 7 days.</li>
+<li>By default an organization owner must approve each fine-grained token, and until then it reads only public resources; a token created by an owner is approved straight away. GitHub documents no permission for the billing reads, so the paid security features may still show as not read.</li>
+</ul></div>"###,
+        switch = rich(switch),
+        link = link(&template.url, "Create a token with the read permissions that would fill these gaps"),
+        asks = rich(&asks),
+    );
+}
+
 fn coverage(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, inspected: usize) {
     let role = match snap.viewer.role.as_deref() {
         Some("admin") => "organization owner",
@@ -1244,6 +1278,7 @@ fn coverage(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, inspect
         api = esc(&snap.api_url),
     );
 
+    token_card(h, snap);
     let groups = gap_groups(&snap.gaps);
     h.push_str(r###"<div class="card"><h3>Could not be read</h3>"###);
     let unknown: Vec<&Finding> = audit.findings.iter().filter(|f| f.status == Status::Unknown).collect();
@@ -1831,6 +1866,28 @@ mod tests {
         let handler = &JS[JS.find(r#"clearBtn.addEventListener("click""#).expect("clear handler")..];
         let handler = &handler[..handler.find("});").unwrap()];
         assert!(handler.contains(r#"setFilter("", "");"#) && handler.contains("search.focus()"));
+    }
+
+    #[test]
+    fn coverage_links_to_a_read_only_token_for_the_demo_gaps() {
+        let snap = crate::demo::snapshot();
+        let audit = crate::checks::run(&snap);
+        let html = render(&snap, &audit, &Meta::default());
+        assert!(snap.gaps.iter().any(|g| g.area == "Organization Actions secrets"), "the demo has a mappable gap");
+        let card = &html[html.find("A read-only token for the next scan").expect("token card")..];
+        let card = &card[..card.find("</div>").unwrap()];
+        let href = format!(r#"<a href="{}?name=shipshape-read-only&amp;"#, advice::TOKEN_TEMPLATE_BASE);
+        assert!(card.contains(&href), "{card}");
+        assert!(card.contains("&amp;target_name=acme-demo&amp;expires_in=7&amp;") && card.contains("organization_secrets=read"), "{card}");
+        assert!(!card.contains("=write") && !card.contains("=admin"), "{card}");
+        // The demo's token is classic: the card offers a switch, not more scopes.
+        assert!(card.contains("switch to a fine-grained token") && card.contains("All repositories"), "{card}");
+        assert!(!card.contains("style="));
+        // Nothing refused: no card.
+        let mut clean = snap.clone();
+        clean.gaps.clear();
+        let html = render(&clean, &crate::checks::run(&clean), &Meta::default());
+        assert!(!html.contains("A read-only token for the next scan"));
     }
 
     #[test]

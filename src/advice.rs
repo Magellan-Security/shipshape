@@ -5,8 +5,12 @@
 //! The text is plain, with `backticked` spans for commands and names: the report escapes it
 //! and turns those spans into `<code>`, the terminal drops the backticks, and the job summary
 //! keeps them as code spans. Nothing here is HTML.
+//!
+//! It also builds links to GitHub's prefilled token pages (`shipshape token`, the README and
+//! the report's Coverage section). Those only open a form on github.com; Shipshape never sees
+//! the token that comes out of it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::github::{self, Permission};
 use crate::model::{Gap, Snapshot};
@@ -326,6 +330,200 @@ fn permission_list(refused: &[&Gap]) -> Option<String> {
     Some(format!("{these}: {list}"))
 }
 
+/// GitHub's page for a new fine-grained personal access token, which takes the token's
+/// details as query parameters ("Pre-filling fine-grained personal access token details
+/// using URL parameters" in
+/// <https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens>).
+pub const TOKEN_TEMPLATE_BASE: &str = "https://github.com/settings/personal-access-tokens/new";
+
+/// A classic token with `repo` and `read:org`. GitHub does not document these parameters, so
+/// every place that shows this link says so. It never asks for `admin:` scopes.
+pub const CLASSIC_TOKEN_URL: &str = "https://github.com/settings/tokens/new?scopes=repo,read:org&description=shipshape";
+
+/// The read permissions a token link may ask for: the ones in [`AREA_PERMISSIONS`]. A key
+/// reaches a link only from this list, and only as `key=read`, so nothing GitHub (or a
+/// replayed snapshot) said is ever copied into a URL.
+const TEMPLATE_READ_PERMISSIONS: &[&str] = &[
+    "members",
+    "organization_administration",
+    "organization_custom_org_roles",
+    "organization_hooks",
+    "organization_secrets",
+    "organization_self_hosted_runners",
+    "metadata",
+    "contents",
+    "administration",
+    "secrets",
+    "repository_hooks",
+    "actions",
+    "vulnerability_alerts",
+    "secret_scanning_alerts",
+    "security_events",
+];
+
+/// At most 40 characters, GitHub's limit for `name`.
+const TEMPLATE_NAME: &str = "shipshape-read-only";
+/// At most 1024 characters, GitHub's limit for `description`. The link cannot choose the
+/// repositories, so the token page itself carries the reminder.
+const TEMPLATE_DESCRIPTION: &str = "Read-only audit by Shipshape. Choose All repositories below.";
+/// Days until the token expires. Never `none`.
+const TEMPLATE_EXPIRES_IN: u32 = 7;
+
+/// A link to GitHub's prefilled token page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenTemplate {
+    pub url: String,
+    /// An organization was given but is not a GitHub login, so the link leaves the resource
+    /// owner for the person to choose.
+    pub org_left_out: bool,
+}
+
+/// Whether `s` has the shape of a GitHub user or organization login: 1 to 39 ASCII letters,
+/// digits and single hyphens, not starting or ending with one.
+pub fn is_github_login(s: &str) -> bool {
+    (1..=39).contains(&s.len())
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && !s.contains("--")
+}
+
+/// Percent-encode everything but RFC 3986's unreserved characters.
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Every read permission Shipshape uses: the keys of [`AREA_PERMISSIONS`] that are on the
+/// allowlist (all of them; a test keeps it so).
+pub fn full_read_set() -> BTreeSet<&'static str> {
+    AREA_PERMISSIONS.iter().map(|(_, key)| *key).filter(|k| TEMPLATE_READ_PERMISSIONS.contains(k)).collect()
+}
+
+/// The link to a new fine-grained token with read access to `perms` (keys off the allowlist
+/// are dropped), a 7-day expiry and, when `org` is a valid login, that organization as the
+/// resource owner.
+pub fn token_template_url(perms: &BTreeSet<&str>, org: Option<&str>) -> TokenTemplate {
+    let mut url =
+        format!("{TOKEN_TEMPLATE_BASE}?name={}&description={}", percent_encode(TEMPLATE_NAME), percent_encode(TEMPLATE_DESCRIPTION));
+    let org_left_out = match org {
+        Some(o) if is_github_login(o) => {
+            url.push_str(&format!("&target_name={o}"));
+            false
+        }
+        Some(_) => true,
+        None => false,
+    };
+    url.push_str(&format!("&expires_in={TEMPLATE_EXPIRES_IN}"));
+    for key in TEMPLATE_READ_PERMISSIONS.iter().filter(|k| perms.contains(*k)) {
+        url.push_str(&format!("&{key}=read"));
+    }
+    TokenTemplate { url, org_left_out }
+}
+
+/// The allowlisted read permissions that would let a new token read the refused areas. A
+/// gap counts only when one of the permission sets that would allow it is all reads off the
+/// allowlist; a gap that needs write or admin, or a permission Shipshape does not use, adds
+/// nothing.
+pub fn gap_read_permissions(gaps: &[Gap]) -> BTreeSet<&'static str> {
+    let mut keys = BTreeSet::new();
+    for g in gaps {
+        let mappable = gap_permissions(g)
+            .into_iter()
+            .filter(|set| set.iter().all(|(k, a)| a == "read" && TEMPLATE_READ_PERMISSIONS.contains(&k.as_str())));
+        if let Some(set) = mappable.min_by_key(Vec::len) {
+            for (k, _) in set {
+                keys.extend(TEMPLATE_READ_PERMISSIONS.iter().find(|a| **a == k));
+            }
+        }
+    }
+    keys
+}
+
+/// The token link for the report's Coverage section and the permissions that would fill its
+/// gaps; None for the workflow's own token (see [`workflow_token_advice`]), for a host other
+/// than github.com, or when no refused area maps to a read permission. The link asks for every
+/// read permission Shipshape uses, not only the missing ones, because it makes a new token
+/// rather than changing the one this scan used.
+pub fn coverage_template(snap: &Snapshot) -> Option<(TokenTemplate, BTreeSet<&'static str>)> {
+    // A snapshot without an API root was written against github.com.
+    let dotcom = snap.api_url.is_empty() || github::is_dotcom(&snap.api_url);
+    if workflow_token(snap) || !dotcom {
+        return None;
+    }
+    let missing = gap_read_permissions(&snap.gaps);
+    if missing.is_empty() {
+        return None;
+    }
+    let org = snap.org.get("login").and_then(|v| v.as_str());
+    Some((token_template_url(&full_read_set(), org), missing))
+}
+
+/// What `shipshape token ORG` prints, and a warning for standard error when `org` is not a
+/// login. Plain text; `org` is shown only once it has passed [`is_github_login`].
+pub fn token_guide(org: &str) -> (String, Option<String>) {
+    let template = token_template_url(&full_read_set(), Some(org));
+    let warning = template.org_left_out.then(|| {
+        "warning: that is not a GitHub organization login, so the link leaves out the resource owner; choose the organization on the page.".to_string()
+    });
+    let (whose, owner, scan) = if template.org_left_out {
+        (String::new(), "the organization".to_string(), "shipshape scan ORG".to_string())
+    } else {
+        (format!(" for {org}"), org.to_string(), format!("shipshape scan {org}"))
+    };
+    let mut labels: Vec<String> = full_read_set().iter().map(|k| label(k)).collect();
+    labels.sort_by_key(|l| (!l.ends_with("(organization)"), l.clone()));
+    let permissions: String = labels.iter().map(|l| format!("     - {l}: read\n")).collect();
+    let text = format!(
+        "Create a read-only fine-grained token{whose} on github.com:
+
+  {url}
+
+The link only opens GitHub's token page with the details filled in. Shipshape never sees the token.
+
+  1. Open the link while signed in to GitHub. It fills in the name, a {days}-day expiry and
+     these read-only permissions:
+{permissions}  2. Check that Resource owner is {owner}.
+  3. Under Repository access, choose All repositories (or the repositories to audit). The
+     link cannot choose them, and private repositories the token is not given are left
+     out of the scan.
+  4. Generate the token and copy it.
+  5. Give it to Shipshape without putting it in your shell history, then scan:
+       read -rs SHIPSHAPE_TOKEN && export SHIPSHAPE_TOKEN
+       {scan}
+
+Before you scan:
+  - By default an organization owner must approve each fine-grained token. Until then the
+    token reads only public resources, so a member's scan would show little. A token
+    created by an organization owner is approved straight away.
+  - Owners can cap how long tokens may live or block personal access tokens altogether. If
+    GitHub refuses the expiry or the organization, that is why.
+  - GitHub documents no fine-grained permission for the billing reads, so the paid security
+    features may still show as not read.
+  - This is for github.com. For GitHub Enterprise Server, create the token on your server.
+
+A classic token instead, with the repo and read:org scopes (this link is not documented by
+GitHub; it may change):
+
+  {classic}
+
+A classic token with repo can also write to every repository you can write to; the
+fine-grained token above can only read.
+",
+        url = template.url,
+        days = TEMPLATE_EXPIRES_IN,
+        classic = CLASSIC_TOKEN_URL,
+    );
+    (text, warning)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,6 +613,129 @@ mod tests {
             let row = format!("| {}: read |", label(key));
             assert!(readme.contains(&row), "README Authentication has no row for {row}");
         }
+        // The README's token link asks for exactly the permissions Shipshape uses, read only,
+        // and leaves the resource owner to the reader.
+        let link = token_template_url(&full_read_set(), None).url;
+        assert!(readme.contains(&format!("]({link})")), "README Authentication has no link {link}");
+        let start = readme.find(TOKEN_TEMPLATE_BASE).unwrap();
+        let in_readme = &readme[start..start + readme[start..].find(')').unwrap()];
+        let query = in_readme.split_once('?').unwrap().1;
+        let read: BTreeSet<&str> = query.split('&').filter_map(|p| p.strip_suffix("=read")).collect();
+        assert_eq!(read, full_read_set());
+        assert!(!query.contains("target_name") && !query.contains("=write") && !query.contains("=admin"), "{query}");
+        // The classic link is labelled as undocumented.
+        assert!(readme.contains(&format!("]({CLASSIC_TOKEN_URL}) (not documented by GitHub; it may change)")));
+    }
+
+    #[test]
+    fn every_template_permission_is_allowlisted_and_read_only() {
+        for (_, key) in AREA_PERMISSIONS {
+            assert!(TEMPLATE_READ_PERMISSIONS.contains(key), "{key} is not on the token link allowlist");
+        }
+        assert_eq!(full_read_set().len(), TEMPLATE_READ_PERMISSIONS.len());
+        for key in TEMPLATE_READ_PERMISSIONS {
+            assert!(!label(key).starts_with('`'), "{key} has no label");
+        }
+        let url = token_template_url(&full_read_set(), Some("example-org")).url;
+        assert!(url.starts_with(&format!("{TOKEN_TEMPLATE_BASE}?name=shipshape-read-only&description=")), "{url}");
+        assert!(url.contains("&target_name=example-org&expires_in=7&members=read&"), "{url}");
+        assert!(!url.contains("=write") && !url.contains("=admin") && !url.contains("expires_in=none"), "{url}");
+        assert!(!CLASSIC_TOKEN_URL.contains("admin"));
+        // GitHub's limits on the prefilled fields.
+        assert!(TEMPLATE_NAME.len() <= 40 && TEMPLATE_DESCRIPTION.len() <= 1024);
+        // Keys off the allowlist never reach the URL.
+        let asked: BTreeSet<&str> = ["contents", "issues", "contents&evil=1", "workflows"].into_iter().collect();
+        let url = token_template_url(&asked, None).url;
+        assert!(url.ends_with("&expires_in=7&contents=read"), "{url}");
+    }
+
+    #[test]
+    fn template_text_is_percent_encoded() {
+        assert_eq!(percent_encode("a b&c=d?e/f#g+h"), "a%20b%26c%3Dd%3Fe%2Ff%23g%2Bh");
+        assert_eq!(percent_encode("Read-only_audit.~"), "Read-only_audit.~");
+        assert_eq!(percent_encode("\u{e9}"), "%C3%A9");
+        let url = token_template_url(&BTreeSet::new(), None).url;
+        assert!(url.contains("&description=Read-only%20audit%20by%20Shipshape.%20Choose%20All%20repositories%20below.&"), "{url}");
+        assert!(!url.contains(' '));
+    }
+
+    #[test]
+    fn only_a_github_login_becomes_the_resource_owner() {
+        for ok in ["a", "example-org", "Org-2", &"x".repeat(39)] {
+            assert!(is_github_login(ok), "{ok}");
+        }
+        for bad in ["", "-x", "x-", "a--b", &"x".repeat(40), "ex\u{e4}mple", "../x", "a b", "a&b=c", "a_b"] {
+            assert!(!is_github_login(bad), "{bad}");
+            let t = token_template_url(&full_read_set(), Some(bad));
+            assert!(t.org_left_out && !t.url.contains("target_name"), "{bad}");
+        }
+        let none = token_template_url(&full_read_set(), None);
+        assert!(!none.org_left_out && !none.url.contains("target_name"));
+    }
+
+    #[test]
+    fn coverage_link_only_from_read_permissions_shipshape_uses() {
+        let fine = |gaps| Snapshot { org: serde_json::json!({"login": "example-org"}), ..snap(None, Some("fine-grained"), gaps) };
+        // A documented area permission, and one GitHub named.
+        let (t, missing) = coverage_template(&fine(vec![
+            gap("Organization webhooks", 404, "", ""),
+            gap("Deploy keys", 403, "", "administration=write; administration=read"),
+        ]))
+        .unwrap();
+        assert_eq!(missing, ["administration", "organization_hooks"].into_iter().collect());
+        assert!(t.url.contains("&target_name=example-org&") && !t.org_left_out, "{}", t.url);
+        // The new token gets every read permission, so the next scan loses nothing.
+        for key in full_read_set() {
+            assert!(t.url.contains(&format!("&{key}=read")), "{key}");
+        }
+        // Write or admin only, or a permission Shipshape does not use: no link.
+        for header in ["organization_hooks=write", "organization_hooks=admin", "issues=read"] {
+            let s = fine(vec![gap("Branch protection", 403, "", header)]);
+            assert_eq!(coverage_template(&s), None, "{header}");
+        }
+        // A header that tries to smuggle text is no answer, and an unmapped area has none.
+        let s = fine(vec![gap("Private repositories", 403, "", "organization_hooks=read&x=1")]);
+        assert_eq!(coverage_template(&s), None);
+        // A mixed set is not partly taken.
+        assert_eq!(coverage_template(&fine(vec![gap("Branch protection", 403, "", "administration=read,issues=read")])), None);
+        // Nothing to map, the workflow token, or a host other than github.com: no link.
+        assert_eq!(coverage_template(&fine(vec![gap("Private repositories", 403, "", "")])), None);
+        let mut workflow = fine(vec![gap("Organization webhooks", 404, "", "")]);
+        workflow.viewer.token_kind = Some("actions".into());
+        assert_eq!(coverage_template(&workflow), None);
+        let mut ghes = fine(vec![gap("Organization webhooks", 404, "", "")]);
+        ghes.api_url = "https://ghe.example.com/api/v3".into();
+        assert_eq!(coverage_template(&ghes), None);
+        // A hostile organization login stays out of the URL.
+        let mut hostile = fine(vec![gap("Organization webhooks", 404, "", "")]);
+        hostile.org = serde_json::json!({"login": "x&members=admin"});
+        let (t, _) = coverage_template(&hostile).unwrap();
+        assert!(t.org_left_out && !t.url.contains("target_name") && !t.url.contains("=admin"), "{}", t.url);
+    }
+
+    #[test]
+    fn token_guide_covers_the_steps_and_caveats() {
+        let (text, warning) = token_guide("example-org");
+        assert_eq!(warning, None);
+        assert!(text.contains(&format!("  {TOKEN_TEMPLATE_BASE}?")) && text.contains("&target_name=example-org&"), "{text}");
+        for needed in [
+            "All repositories",
+            "Resource owner is example-org",
+            "export SHIPSHAPE_TOKEN",
+            "shipshape scan example-org",
+            "must approve each fine-grained token",
+            "cap how long tokens may live",
+            CLASSIC_TOKEN_URL,
+            "not documented by",
+            "Members (organization): read",
+        ] {
+            assert!(text.contains(needed), "{needed}: {text}");
+        }
+        assert!(text.chars().all(|c| c == '\n' || crate::terminal_safe(&c)));
+        // A bad login is not echoed and not put in the URL.
+        let (text, warning) = token_guide("bad org\u{1b}[31m");
+        assert!(warning.unwrap().starts_with("warning:"));
+        assert!(!text.contains("target_name") && !text.contains("bad org") && text.contains("shipshape scan ORG"), "{text}");
     }
 
     #[test]
