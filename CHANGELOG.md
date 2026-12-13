@@ -93,9 +93,9 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   `allow-public` is set. Example in `examples/workflows/shipshape-weekly.yml`.
 - Prefilled read-only token links: `shipshape token <org>` (offline) prints GitHub's link for a
   new fine-grained token with every read permission Shipshape uses and a 7-day expiry, the
-  README links the same template, and the report's Coverage section links a token for the
-  permissions behind what could not be read. Only read permissions from a fixed list reach a
-  link. Shipshape never sees or stores the token.
+  README links the same template, and the report's Coverage section links one when something
+  could not be read for lack of a read permission. Only read permissions from a fixed list
+  reach a link. Shipshape never sees or stores the token.
 
 ### Security
 
