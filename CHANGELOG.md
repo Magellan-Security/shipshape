@@ -58,6 +58,8 @@ Shipshape has not had a release yet. This section describes what is on `main` to
 - A live demo report on GitHub Pages, rebuilt from `main` by `.github/workflows/pages.yml`
   (landing page in `site/`). The demo organization names no real GitHub account: its logins
   are ones GitHub cannot issue, and its links go to the reserved `github.example` host.
+- Running without a Rust toolchain: a `Dockerfile` (distroless, non-root) and a HEAD-only
+  Homebrew formula in `Formula/`, both building from this repository. Nothing is published.
 
 ### Security
 
