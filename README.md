@@ -50,9 +50,9 @@ startups whose GitHub organization grew faster than anyone had time to configure
 | Repository hygiene | Dormant repositories, public repositories to confirm |
 
 Every check has its own section in [docs/checks.md](docs/checks.md): why it matters, how to fix
-it, what it needs on your plan, and references. Each finding in the report and each row of the
-job summary links to that section, so the link can go straight into a ticket or a pull request.
-Run `shipshape checks` for the list in the terminal.
+it, what it needs on GitHub's plans where that applies, and references. Each finding in the
+report and each row of the job summary links to that section, so the link can go straight into a
+ticket or a pull request. Run `shipshape checks` for the list in the terminal.
 
 ## Install
 

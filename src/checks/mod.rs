@@ -350,8 +350,11 @@ pub(crate) fn plan_requirement(id: &str) -> Option<&'static str> {
     Some(match (needs, private_only) {
         (Needs::Plan("team"), true) => "Needs GitHub Team or higher for private repositories",
         (Needs::Plan("team"), false) => "Needs GitHub Team or higher",
-        (Needs::Plan(_), true) => "Needs GitHub Enterprise Cloud for private repositories",
-        (Needs::Plan(_), false) => "Needs GitHub Enterprise Cloud",
+        (Needs::Plan("enterprise"), true) => "Needs GitHub Enterprise Cloud for private repositories",
+        (Needs::Plan("enterprise"), false) => "Needs GitHub Enterprise Cloud",
+        // An unknown plan name gets no label rather than a guessed one; the test
+        // `plan_requirements_cover_the_plan_table_exactly` then fails.
+        (Needs::Plan(_), _) => return None,
         // Both are free on public repositories, which is why `upgrade` only fires for others.
         // ORG-005 (not private-only) needs it only for its secret scanning default.
         (Needs::SecretProtection, true) => "Needs GitHub Secret Protection (paid) for private and internal repositories",
@@ -1025,7 +1028,7 @@ mod tests {
     fn plan_requirements_cover_the_plan_table_exactly() {
         let labelled: HashSet<&str> = all().iter().map(|c| c.id).filter(|id| plan_requirement(id).is_some()).collect();
         let table: HashSet<&str> = REQUIREMENTS.iter().map(|(id, ..)| *id).collect();
-        assert_eq!(labelled, table);
+        assert_eq!(labelled, table, "a check in the plan table has no label (unknown plan name?)");
         assert_eq!(plan_requirement("IAM-008"), Some("Needs GitHub Enterprise Cloud"));
         assert_eq!(plan_requirement("BP-001"), Some("Needs GitHub Team or higher for private repositories"));
         assert_eq!(plan_requirement("IAM-001"), None);

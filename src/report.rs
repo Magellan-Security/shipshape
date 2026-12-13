@@ -832,8 +832,10 @@ fn finding(h: &mut String, f: &Finding, open: bool, marks: Option<&Marks>, accep
     for r in f.refs {
         let _ = write!(h, "<li>{}</li>", link(r, r.trim_start_matches("https://")));
     }
-    // The ID links to the check's section in the catalogue, a stable URL to paste into a ticket.
+    // The check's section in the catalogue: a stable URL to paste into a ticket. Listed with
+    // the references so it is easy to find, and on the ID in the footer.
     let docs = link(&checks::doc_url(f.id), f.id);
+    let _ = write!(h, "<li>{}</li>", link(&checks::doc_url(f.id), &format!("Shipshape documentation for {}", f.id)));
     let _ = write!(h, r###"</ul><p class="muted">{} · {docs}</p></div></div></details>"###, esc(f.category_label));
     h.push('\n');
 }
@@ -1516,6 +1518,11 @@ mod tests {
             "https://github.com/Magellan-Security/shipshape"
         );
         assert!(html.contains(&docs), "SEC-001 footer has no documentation link");
+        let item = format!(
+            r#"<li><a href="{}#sec-001" target="_blank" rel="noopener noreferrer">Shipshape documentation for SEC-001</a></li></ul>"#,
+            crate::checks::CHECK_DOCS
+        );
+        assert!(html.contains(&item), "SEC-001 references have no documentation item");
     }
 
     fn fix_first_block(audit: &Audit) -> String {
