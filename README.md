@@ -214,7 +214,8 @@ steps:
 - **Use a private repository.** Anyone who can read a workflow run can read its job summary and
   artifacts, and `findings.json` names repositories and what fails in them. In a public
   repository the action uploads nothing, writes no job summary, prints no terminal summary
-  and keeps no baseline, unless you set `allow-public: true`.
+  and keeps no baseline, unless you set `allow-public: true`. A `baseline` you give as a path
+  is still used.
 - **The baseline.** A finding at or above `fail-on-new` that is new or worse fails the run, and
   a failed run is never a baseline, so the same finding fails the next run too:
   - A **new** item keeps failing until it is fixed or listed in an `accept` file. An item
