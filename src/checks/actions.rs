@@ -1000,7 +1000,7 @@ pub fn checks() -> Vec<Check> {
             title: "Privileged workflow unpacks another run's artifacts where later steps run",
             severity: Severity::High,
             category: Category::Actions,
-            why: "Handing work over through an artifact is the usual fix for a pwn request (ACT-001): an unprivileged run builds the pull request, and a workflow started by `workflow_run`, `pull_request_target` or `issue_comment` picks up the result with the repository's secrets. The artifact was still made by the pull request's code. Unpacked into the workspace, it can overwrite files a later step runs: a script, a `Makefile`, `package.json` or `.npmrc`, or a local action, and that step then runs the contributor's code with the secrets. Unpacked into the workspace root, it can also change the configuration an action reads. Listed here: `actions/download-artifact` with `run-id` and `github-token`, `dawidd6/action-download-artifact` and `gh run download`, into the workspace, with a later step in the same job, and no fork guard on the job or the step. A `branches:` filter on `workflow_run` is not a guard: it matches the head branch, whose name a fork picks. `actions/download-artifact` 4.0.0 to 4.1.2 can write outside its `path` (CVE-2024-42471), so a download with it is listed even under `runner.temp`. Separately, and whatever starts the workflow, `dawidd6/action-download-artifact` before v4, or with `allow_forks: true`, can take the artifact from a run in a fork. Its advisory gives the range as before v6, but v4 and v5 already leave forks out by default. Shipshape reads the workflow text only: it does not see a download made from code such as `actions/github-script`, and it lists a download even when the later step only reads the files as data.",
+            why: "Handing work over through an artifact is the usual fix for a pwn request (ACT-001): an unprivileged run builds the pull request, and a workflow started by `workflow_run`, `pull_request_target` or `issue_comment` picks up the result with the repository's secrets. But the artifact was still made by the pull request's code. Unpacked into the workspace, it can overwrite files that a later step runs (a script, a `Makefile`, `package.json`, `.npmrc` or a local action) or, in the workspace root, the configuration an action reads. That step then runs the contributor's code with the secrets. A `branches:` filter on `workflow_run` does not keep forks out: it matches the head branch, whose name a fork picks. Each item also says when the release of the download action in use can write outside its folder or take the artifact from a run in a fork; the second is listed whatever starts the workflow. Shipshape reads the workflow text only: it does not see a download made from code such as `actions/github-script`, and it lists a download even when the later step only reads the files as data.",
             fix: "Download to `${{ runner.temp }}/artifacts`, as GitHub's `workflow_run` example does, not into the workspace. Treat what is in it as data: read the values you need and check them (a pull request number is a number) instead of running, sourcing or building files from it. Use `actions/download-artifact@v4` (4.1.3 or later) rather than a pin to 4.0.0 to 4.1.2. Upgrade `dawidd6/action-download-artifact` to v6 or later and do not set `allow_forks: true`. Where only artifacts from this repository's own branches are needed, limit the job: on `workflow_run`, `if: github.event.workflow_run.head_repository.full_name == github.repository`.",
             refs: &[DOC_WORKFLOW_RUN, DOC_PWN, DOC_ARTIFACT_POISONING, GHSA_DOWNLOAD_ARTIFACT, GHSA_DAWIDD6],
             run: artifact_poisoning,
@@ -1034,7 +1034,7 @@ fn artifact_poisoning(c: &Ctx) -> Outcome {
                     ArtifactSource::GhRunDownload => "`gh run download`",
                 };
                 let mut what = if d.temp {
-                    format!("unpacks another run's artifacts under `runner.temp` with {tool} in a workflow triggered by {}, but this release (4.0.0 to 4.1.2) can write outside that folder (CVE-2024-42471), so it can overwrite files the step at line {} runs", triggers.join(" / "), d.runs_at)
+                    format!("unpacks another run's artifacts outside the workspace with {tool} in a workflow triggered by {}, but this release (4.0.0 to 4.1.2) can write outside that folder (CVE-2024-42471), so it can overwrite files the step at line {} runs", triggers.join(" / "), d.runs_at)
                 } else {
                     format!("unpacks another run's artifacts into the workspace with {tool} in a workflow triggered by {}; they can overwrite files the step at line {} runs", triggers.join(" / "), d.runs_at)
                 };
@@ -2139,10 +2139,12 @@ mod artifact_poisoning_tests {
     #[test]
     fn act019_fix_text_guard_is_accepted() {
         let guard = "github.event.workflow_run.head_repository.full_name == github.repository";
-        let f = act019("on: workflow_run\njobs:\n  a:\n    steps:\n      - uses: dawidd6/action-download-artifact@v6\n      - run: make\n");
+        let step =
+            "      - uses: dawidd6/action-download-artifact@v6\n        with:\n          run_id: ${{ github.event.workflow_run.id }}\n";
+        let f = act019(&format!("on: workflow_run\njobs:\n  a:\n    steps:\n{step}      - run: make\n"));
         assert_eq!(f.status, Status::Fail);
         assert!(f.fix.contains(&format!("`if: {guard}`")), "{}", f.fix);
-        let fixed = act019(&format!("on: workflow_run\njobs:\n  a:\n    if: {guard}\n    steps:\n      - uses: dawidd6/action-download-artifact@v6\n      - run: make\n"));
+        let fixed = act019(&format!("on: workflow_run\njobs:\n  a:\n    if: {guard}\n    steps:\n{step}      - run: make\n"));
         assert_eq!(fixed.status, Status::Pass, "{:?}", fixed.items);
     }
 
@@ -2171,7 +2173,7 @@ mod artifact_poisoning_tests {
     fn act019_zip_slip_note() {
         let text = "on: workflow_run\njobs:\n  a:\n    steps:\n      - uses: actions/download-artifact@v4.1.2\n        with:\n          path: ${{ runner.temp }}/a\n          run-id: ${{ github.event.workflow_run.id }}\n          github-token: ${{ github.token }}\n      - uses: some-org/publish@v1\n";
         let f = act019(text);
-        assert!(f.items[0].detail.contains("under `runner.temp`"), "{}", f.items[0].detail);
+        assert!(f.items[0].detail.contains("outside the workspace"), "{}", f.items[0].detail);
         assert!(f.items[0].detail.contains("CVE-2024-42471"), "{}", f.items[0].detail);
         assert_eq!(act019(&text.replace("@v4.1.2", "@v4")).status, Status::Pass);
     }

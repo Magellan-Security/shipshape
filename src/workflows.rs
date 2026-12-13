@@ -227,7 +227,8 @@ const SCRIPT_KEYS: &[&str] = &["run", "script", "inlineScript"];
 
 /// Step inputs that decide where an artifact download unpacks, and whether it
 /// reads another run. `working-directory` is where `gh run download` unpacks by default.
-const ARTIFACT_INPUTS: &[&str] = &["path", "run-id", "github-token", "skip-decompress", "allow_forks", "skip_unpack", "working-directory"];
+const ARTIFACT_INPUTS: &[&str] =
+    &["path", "run-id", "github-token", "skip-decompress", "run_id", "allow_forks", "skip_unpack", "working-directory"];
 
 /// actions/download-artifact 4.0.0 to 4.1.2 extract path-traversal names
 /// outside `path` (GHSA-cxww-7g56-2vh6, CVE-2024-42471; fixed in 4.1.3, which
@@ -594,8 +595,9 @@ struct State {
     with_aliases: Vec<(usize, Option<usize>, usize, usize)>,
     /// Steps that run something, in order: (line, job, step, what).
     runners: Vec<(usize, Option<usize>, usize, Runs)>,
-    /// `gh run download`: (line, job, step, directory).
-    gh_downloads: Vec<(usize, Option<usize>, usize, String)>,
+    /// `gh run download`: (line, job, step, directory, whether the script has
+    /// changed into the runner's temporary directory before it).
+    gh_downloads: Vec<(usize, Option<usize>, usize, String, bool)>,
     /// Steps whose script changes into the runner's temporary directory.
     temp_dirs: HashSet<usize>,
 }
@@ -1933,9 +1935,9 @@ fn gh_checkout(script: &str) -> bool {
     ["gh pr checkout", "gh pr co ", "gh co "].iter().any(|c| runs(&script, c))
 }
 
-/// The directory `gh run download` unpacks into, when a script runs it: its
-/// `-D`/`--dir`, or `.`.
-fn gh_run_download(script: &str) -> Option<String> {
+/// Where `gh run download` starts in a script that runs it, and the directory
+/// it unpacks into: its `-D`/`--dir`, or `.`.
+fn gh_run_download(script: &str) -> Option<(usize, String)> {
     const COMMAND: &str = "gh run download";
     if !script.contains(COMMAND) {
         return None;
@@ -1964,27 +1966,42 @@ fn gh_run_download(script: &str) -> Option<String> {
             break;
         }
     }
-    Some(dir)
+    Some((at, dir))
 }
 
 /// True for `cd`/`pushd` into the runner's temporary directory.
 fn enters_temp(command: &str) -> bool {
     let words = shell_words(command);
     let word = |k: usize| words.get(k).map(|&(start, end)| &command[start..end]);
-    matches!(word(0), Some("cd" | "pushd")) && word(1).is_some_and(|dir| outside_workspace(&shell_unquote(dir), true))
+    matches!(word(0), Some("cd" | "pushd")) && word(1).is_some_and(|dir| outside_workspace(&shell_unquote(dir), Expands::Shell))
+}
+
+/// What expands a download path before it is used.
+#[derive(Clone, Copy, PartialEq)]
+enum Expands {
+    /// Nothing: an action input such as dawidd6's `path`.
+    Nothing,
+    /// A leading `~`, as actions/download-artifact does.
+    Home,
+    /// A shell: `~` and `$RUNNER_TEMP`.
+    Shell,
 }
 
 /// True for a download directory outside the workspace: under the runner's
-/// temporary directory or `/tmp`. `shell`: a shell reads the path and expands
-/// `$RUNNER_TEMP`. An action input is not expanded, so there it names a folder
-/// in the workspace.
-fn outside_workspace(path: &str, shell: bool) -> bool {
+/// temporary directory, `/tmp` or (where `~` is expanded) the home directory
+/// but not its `work` folder. An action input does not expand `$RUNNER_TEMP`,
+/// so there it names a folder in the workspace. A `..` can lead back in.
+fn outside_workspace(path: &str, expands: Expands) -> bool {
     let path: String = unquote(path.trim()).chars().filter(|c| !c.is_whitespace()).collect();
+    if path.split('/').any(|segment| segment == "..") {
+        return false;
+    }
     let under = |text: &str, prefix: &str| text == prefix || text.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'));
     let expression = path.to_ascii_lowercase();
     under(&expression, "${{runner.temp}}")
         || under(&path, "/tmp")
-        || (shell && (under(&path, "$RUNNER_TEMP") || under(&path, "${RUNNER_TEMP}")))
+        || (expands != Expands::Nothing && under(&path, "~") && !under(&path, "~/work"))
+        || (expands == Expands::Shell && (under(&path, "$RUNNER_TEMP") || under(&path, "${RUNNER_TEMP}")))
 }
 
 /// True for the workspace itself: no path, `.`, or `${{ github.workspace }}`.
@@ -2013,7 +2030,7 @@ fn artifact_downloads(a: &mut Analysis, st: &State, deleted_forks: bool) {
             uses_at.entry(step).or_insert((line, job));
         }
     }
-    // (line, job, step, source, paths, whether the path is a shell's, zip slip, version unknown)
+    // (line, job, step, source, paths, what expands them, zip slip, version unknown)
     let mut found = Vec::new();
     let mut steps: Vec<(&usize, &Vec<(&str, String)>)> = st.inputs.iter().collect();
     steps.sort_by_key(|(step, _)| **step);
@@ -2027,7 +2044,7 @@ fn artifact_downloads(a: &mut Analysis, st: &State, deleted_forks: bool) {
             // Without a token it reads the run it is in.
             if set("run-id") && set("github-token") && get("skip-decompress").as_deref() != Some("true") {
                 let zip_slip = ZIP_SLIP_RELEASES.contains(&reference.as_str());
-                found.push((line, job, step, ArtifactSource::DownloadArtifact, paths, false, zip_slip, false));
+                found.push((line, job, step, ArtifactSource::DownloadArtifact, paths, Expands::Home, zip_slip, false));
             }
         } else if name == "dawidd6/action-download-artifact" {
             let allow = get("allow_forks");
@@ -2039,22 +2056,25 @@ fn artifact_downloads(a: &mut Analysis, st: &State, deleted_forks: bool) {
                 _ => None,
             };
             a.fork_artifacts.extend(why.map(|w| (line, w)));
-            if get("skip_unpack").as_deref() != Some("true") {
+            // Without `run_id` it searches the workflow's runs, and a release
+            // that leaves out forks then takes only this repository's runs.
+            let own_runs = !set("run_id") && why.is_none() && version.is_some();
+            if get("skip_unpack").as_deref() != Some("true") && !own_runs {
                 let unknown = version.is_none() && allow.is_none();
-                found.push((line, job, step, ArtifactSource::Dawidd6, paths, false, false, unknown));
+                found.push((line, job, step, ArtifactSource::Dawidd6, paths, Expands::Nothing, false, unknown));
             }
         }
     }
-    for (line, job, step, dir) in &st.gh_downloads {
+    for (line, job, step, dir, in_temp) in &st.gh_downloads {
         let relative = !dir.starts_with(['/', '$', '~']);
         let workdir = st.inputs.get(step).and_then(|i| i.iter().rev().find(|(k, _)| *k == "working-directory")).map(|(_, v)| v.clone());
         let path = match workdir {
-            _ if relative && st.temp_dirs.contains(step) => "${{ runner.temp }}".to_string(),
+            _ if relative && *in_temp => "${{ runner.temp }}".to_string(),
             Some(w) if relative && !workspace_root(dir) => format!("{}/{dir}", unquote(&w)),
             Some(w) if relative => w,
             _ => dir.clone(),
         };
-        found.push((*line, *job, *step, ArtifactSource::GhRunDownload, vec![path], true, false, false));
+        found.push((*line, *job, *step, ArtifactSource::GhRunDownload, vec![path], Expands::Shell, false, false));
     }
     if a.privileged_triggers.is_empty() {
         return;
@@ -2081,11 +2101,11 @@ fn artifact_downloads(a: &mut Analysis, st: &State, deleted_forks: bool) {
         }
         (next_any[i], next_code[i]) = (any, code);
     }
-    for (line, job, step, source, paths, shell, zip_slip, version_unknown) in found {
+    for (line, job, step, source, paths, expands, zip_slip, version_unknown) in found {
         if guarded_job(job) || guarded_steps.contains(&step) {
             continue;
         }
-        let temp = !paths.is_empty() && paths.iter().all(|p| outside_workspace(p, shell));
+        let temp = !paths.is_empty() && paths.iter().all(|p| outside_workspace(p, expands));
         let root = paths.is_empty() || paths.iter().any(|p| workspace_root(p));
         if temp && !zip_slip {
             continue;
@@ -2094,7 +2114,7 @@ fn artifact_downloads(a: &mut Analysis, st: &State, deleted_forks: bool) {
         let i = st.runners.partition_point(|r| r.2 <= step);
         let next = st.runners.get(i).filter(|r| r.1 == job).and_then(|_| if root || zip_slip { next_any[i] } else { next_code[i] });
         let Some(runs_at) = next else { continue };
-        let literal_env = !shell
+        let literal_env = expands != Expands::Shell
             && !temp
             && paths.iter().any(|p| unquote(p.trim()).starts_with("$RUNNER_TEMP") || unquote(p.trim()).starts_with("${RUNNER_TEMP}"));
         a.artifact_downloads.push(ArtifactDownload { line, source, runs_at, temp, zip_slip, literal_env, version_unknown });
@@ -2238,8 +2258,10 @@ fn scan_command(lines: &[&str], line_no: usize, st: &mut State) {
         names_head(&flat) && scripts.iter().any(|s| clones(s))
     };
     let (job, step) = (st.jobs.len().checked_sub(1), st.step);
-    if let Some(dir) = scripts.iter().find_map(|s| gh_run_download(s)) {
-        st.gh_downloads.push((line_no, job, step, dir));
+    if let Some((script, (at, dir))) = scripts.iter().find_map(|s| gh_run_download(s).map(|d| (s, d))) {
+        // A `cd` after the download does not move it.
+        let in_temp = st.temp_dirs.contains(&step) || commands(&script[..at]).into_iter().any(enters_temp);
+        st.gh_downloads.push((line_no, job, step, dir, in_temp));
     }
     if scripts.iter().flat_map(|s| commands(s)).any(enters_temp) {
         st.temp_dirs.insert(step);
@@ -3807,6 +3829,27 @@ mod artifact_tests {
         assert_eq!(found(&job("workflow_run:", "", block)), vec![(9, 10)]);
         let workdir = "      - working-directory: ${{ runner.temp }}\n        run: gh run download 1\n";
         assert!(found(&job("workflow_run:", "", workdir)).is_empty());
+        // Only a `cd` before the download moves it.
+        let earlier = "      - run: |\n          cd \"$RUNNER_TEMP\"\n          gh run download 1\n";
+        assert!(found(&job("workflow_run:", "", earlier)).is_empty());
+        let later = "      - run: |\n          cd $GITHUB_WORKSPACE\n          gh run download 1\n          cd \"$RUNNER_TEMP\"\n";
+        assert_eq!(found(&job("workflow_run:", "", later)), vec![(9, 11)]);
+        assert_eq!(found(&job("workflow_run:", "", &step("gh run download 1 && cd $RUNNER_TEMP"))), vec![(7, 8)]);
+        // The home directory is outside the workspace, its `work` folder is not.
+        assert!(found(&job("workflow_run:", "", &step("gh run download 1 -D ~/out"))).is_empty());
+        assert_eq!(found(&job("workflow_run:", "", &step("gh run download 1 -D ~/work/r/r/out"))), vec![(7, 8)]);
+    }
+
+    #[test]
+    fn home_and_parent_paths() {
+        // actions/download-artifact expands `~`; dawidd6's action does not.
+        assert!(found(&job("workflow_run:", "", &with_path("~/a"))).is_empty());
+        let dawidd6 = dawidd("v6", "          run_id: ${{ github.event.workflow_run.id }}\n          path: ~/a\n");
+        assert_eq!(found(&job("workflow_run:", "", &dawidd6)).len(), 1);
+        // A `..` can lead back into the workspace.
+        for path in ["${{ runner.temp }}/../work", "/tmp/../home/runner/work/r/r"] {
+            assert_eq!(found(&job("workflow_run:", "", &with_path(path))).len(), 1, "{path}");
+        }
     }
 
     #[test]
@@ -3840,7 +3883,8 @@ mod artifact_tests {
 
     #[test]
     fn dawidd6_downloads_in_privileged_workflows() {
-        let a = analyze(&job("workflow_run:", "", &dawidd("v6", "")));
+        let run_id = "          run_id: ${{ github.event.workflow_run.id }}\n";
+        let a = analyze(&job("workflow_run:", "", &dawidd("v6", run_id)));
         assert_eq!(a.artifact_downloads.len(), 1);
         assert_eq!((a.artifact_downloads[0].source, a.artifact_downloads[0].version_unknown), (ArtifactSource::Dawidd6, false));
         let sha = analyze(&job("workflow_run:", "", &dawidd("bf251b5aa9c2f7eeb574a96ee720e24f801b7c11", "")));
@@ -3848,7 +3892,12 @@ mod artifact_tests {
         let known =
             analyze(&job("workflow_run:", "", &dawidd("bf251b5aa9c2f7eeb574a96ee720e24f801b7c11", "          allow_forks: false\n")));
         assert!(!known.artifact_downloads[0].version_unknown);
-        assert!(found(&job("workflow_run:", "", &dawidd("v6", "          path: ${{ runner.temp }}/x\n"))).is_empty());
-        assert!(found(&job("workflow_run:", "", &dawidd("v6", "          skip_unpack: true\n"))).is_empty());
+        assert!(found(&job("workflow_run:", "", &dawidd("v6", &format!("{run_id}          path: ${{{{ runner.temp }}}}/x\n")))).is_empty());
+        assert!(found(&job("workflow_run:", "", &dawidd("v6", &format!("{run_id}          skip_unpack: true\n")))).is_empty());
+        // Without `run_id`, a release that leaves out forks searches only this repository's runs.
+        assert!(found(&job("workflow_run:", "", &dawidd("v6", ""))).is_empty());
+        assert!(found(&job("workflow_run:", "", &dawidd("v3.1.4", "          allow_forks: false\n"))).is_empty());
+        assert_eq!(found(&job("workflow_run:", "", &dawidd("v6", "          allow_forks: true\n"))).len(), 1);
+        assert_eq!(found(&job("workflow_run:", "", &dawidd("v3", ""))).len(), 1);
     }
 }
