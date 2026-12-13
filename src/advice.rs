@@ -448,14 +448,16 @@ pub fn gap_read_permissions(gaps: &[Gap]) -> BTreeSet<&'static str> {
 }
 
 /// The token link for the report's Coverage section and the permissions that would fill its
-/// gaps; None for the workflow's own token (see [`workflow_token_advice`]), for a host other
-/// than github.com, or when no refused area maps to a read permission. The link asks for every
-/// read permission Shipshape uses, not only the missing ones, because it makes a new token
-/// rather than changing the one this scan used.
+/// gaps; None for the workflow's own token (see [`workflow_token_advice`]), for a GitHub App's
+/// token (its permissions are set on the App, and the gap table already says so), for a host
+/// other than github.com, or when no refused area maps to a read permission. The link asks for
+/// every read permission Shipshape uses, not only the missing ones, because it makes a new
+/// token rather than changing the one this scan used.
 pub fn coverage_template(snap: &Snapshot) -> Option<(TokenTemplate, BTreeSet<&'static str>)> {
     // A snapshot without an API root was written against github.com.
     let dotcom = snap.api_url.is_empty() || github::is_dotcom(&snap.api_url);
-    if workflow_token(snap) || !dotcom {
+    let app = matches!(snap.viewer.token_kind.as_deref(), Some("installation" | "app-user"));
+    if workflow_token(snap) || app || !dotcom {
         return None;
     }
     let missing = gap_read_permissions(&snap.gaps);
@@ -500,6 +502,8 @@ The link only opens GitHub's token page with the details filled in. Shipshape ne
        {scan}
 
 Before you scan:
+  - A token reads only what the account that creates it can read. Organization settings,
+    secrets and webhooks need an organization owner to create it.
   - By default an organization owner must approve each fine-grained token. Until then the
     token reads only public resources, so a member's scan would show little. A token
     created by an organization owner is approved straight away.
@@ -703,6 +707,12 @@ mod tests {
         let mut workflow = fine(vec![gap("Organization webhooks", 404, "", "")]);
         workflow.viewer.token_kind = Some("actions".into());
         assert_eq!(coverage_template(&workflow), None);
+        // A GitHub App's token (also SHIPSHAPE_TOKEN=ghs_...) gets its permissions on the App.
+        for kind in ["installation", "app-user"] {
+            let mut app = fine(vec![gap("Organization webhooks", 404, "", "")]);
+            app.viewer.token_kind = Some(kind.into());
+            assert_eq!(coverage_template(&app), None, "{kind}");
+        }
         let mut ghes = fine(vec![gap("Organization webhooks", 404, "", "")]);
         ghes.api_url = "https://ghe.example.com/api/v3".into();
         assert_eq!(coverage_template(&ghes), None);
@@ -725,6 +735,7 @@ mod tests {
             "shipshape scan example-org",
             "must approve each fine-grained token",
             "cap how long tokens may live",
+            "need an organization owner to create it",
             CLASSIC_TOKEN_URL,
             "not documented by",
             "Members (organization): read",
