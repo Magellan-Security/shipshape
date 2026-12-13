@@ -226,6 +226,7 @@ a.tile:hover { border-color: var(--accent); text-decoration: none; }
 .body p { color: var(--ink-2); }
 .tag.plan { margin-left: 8px; color: var(--accent-ink); background: var(--accent-soft); font-weight: 600; }
 .tag.new { color: var(--high); background: var(--surface-2); margin-left: 8px; }
+.tag.hit { color: var(--high); background: var(--surface-2); }
 .tag.accepted { color: var(--good); background: var(--surface-2); margin-left: 8px; }
 .tag.expired { color: var(--medium); background: var(--surface-2); margin-left: 8px; }
 /* No left margin: the space before each tag separates it, and a wrapped tag starts flush. */
@@ -262,6 +263,7 @@ thead th[aria-sort="ascending"] button::after { content: "↑"; }
 thead th[aria-sort="descending"] button::after { content: "↓"; }
 td.detail { color: var(--ink-2); overflow-wrap: anywhere; }
 td.name { font-weight: 550; min-width: 150px; max-width: 340px; overflow-wrap: anywhere; }
+@media (min-width: 721px) { #actions-inventory td.name > code { white-space: nowrap; } }
 tr.dim td { color: var(--muted); }
 .body table { border: 1px solid var(--border); border-radius: 8px; border-collapse: separate; border-spacing: 0; overflow: hidden; }
 /* A rule above a row only when a visible row precedes it, so a hidden first row leaves no double border. */

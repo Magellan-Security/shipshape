@@ -53,6 +53,11 @@ pub struct Snapshot {
     /// Organization runner groups, including ones inherited from an enterprise (needs admin:org).
     /// None when not read, or in snapshots written before they were read.
     pub runner_groups: Option<Vec<RunnerGroup>>,
+    /// Published advisories (GitHub's `actions` ecosystem) for actions the workflows use. None
+    /// when the advisory database was not read, and in snapshots written before it was.
+    pub action_advisories: Option<Vec<ActionAdvisory>>,
+    /// The repositories of the actions the workflows use. None when not read, and in older snapshots.
+    pub action_repos: Option<Vec<ActionRepo>>,
     /// Code security configurations applied to new repositories by default.
     pub code_security_defaults: Option<Vec<Value>>,
     /// Use of the paid GitHub Secret Protection product, from the billing API.
@@ -240,6 +245,41 @@ impl RunnerGroup {
             (None, _) => None,
         }
     }
+}
+
+/// One affected range of a published advisory for an action. Only these fields are kept; the
+/// description is not.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActionAdvisory {
+    pub ghsa_id: String,
+    pub cve_id: Option<String>,
+    /// `low`, `medium`, `high` or `critical`, as the advisory rates itself.
+    pub severity: String,
+    /// At most 200 characters.
+    pub summary: String,
+    /// The action as the advisory names it, e.g. `tj-actions/changed-files`.
+    pub package: String,
+    /// e.g. `<= 45.0.7` or `>= 6.0.0, < 8.3.1`.
+    pub range: String,
+    /// None when the advisory names no patched version.
+    pub first_patched: Option<String>,
+}
+
+/// The repository behind an action that workflows use.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActionRepo {
+    /// `owner/name`, lowercased.
+    pub name: String,
+    /// None when not read: not found, renamed, or the query failed.
+    pub archived: Option<bool>,
+    /// Why `archived` is None, when known.
+    pub note: String,
+    /// For an action with an advisory that a workflow pins to a commit: each pinned commit
+    /// (lowercased) and the release tag that points at it, None when no tag does. None when the
+    /// tags were not read or not needed.
+    pub pinned_tags: Option<std::collections::BTreeMap<String, Option<String>>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

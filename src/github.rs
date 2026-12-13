@@ -600,6 +600,12 @@ mod tests {
         let h = "<https://api.github.com/x?page=2>; rel=\"next\", <https://api.github.com/x?page=9>; rel=\"last\"";
         assert_eq!(next_link(h).as_deref(), Some("https://api.github.com/x?page=2"));
         assert_eq!(next_link("<https://api.github.com/x?page=1>; rel=\"prev\""), None);
+        // The advisory list pages with cursors; the next link is followed as it is.
+        let cursor = "<https://api.github.com/advisories?ecosystem=actions&per_page=100&after=Y3Vyc29y%3D%3D>; rel=\"next\"";
+        assert_eq!(
+            next_link(cursor).as_deref(),
+            Some("https://api.github.com/advisories?ecosystem=actions&per_page=100&after=Y3Vyc29y%3D%3D")
+        );
     }
 
     #[test]

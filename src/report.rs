@@ -134,7 +134,7 @@ fn actions(meta: &Meta, org: &str, collected_at: &str) -> String {
         return String::new();
     }
     let theme = r###"<button class="btn js-only" id="theme" type="button">Theme</button>"###;
-    let safe: String = org.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    let safe: String = org.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
     let pdf = match &meta.pdf {
         Some(file) => format!(
             r###"{theme}<a class="btn" href="{}" download="shipshape-{safe}-{}.pdf">Save as PDF</a>"###,
@@ -181,6 +181,12 @@ fn gap_hint(gap: &Gap, snap: &Snapshot) -> String {
     }
     if message.contains("rate limit") {
         return "GitHub rate-limited the scan. Wait and run it again, or narrow it with <code>--repo</code>.".into();
+    }
+    if gap.area == crate::checks::AREA_ACTION_TAGS && gap.status == 0 && message.contains("more than") {
+        return "The action has more tags than Shipshape reads, so running the scan again will not help. Find the release the pinned commit belongs to on the action's Releases page and compare it with the advisory by hand.".into();
+    }
+    if let Some(text) = advice::no_token_fix(&gap.area) {
+        return rich(text);
     }
     if gap.status == 0 && message.contains("more than") {
         return "The list is longer than Shipshape reads. Narrow the run with <code>--repo</code>.".into();
@@ -273,6 +279,12 @@ pub fn render(snap: &Snapshot, audit: &Audit, meta: &Meta) -> String {
     let unknown = audit.count(Status::Unknown);
     let inspected = snap.repos.iter().filter(|r| r.active()).count();
 
+    let ctx = crate::checks::Ctx::new(snap);
+    let inventory = crate::actions_supply::inventory(
+        snap,
+        snap.repos.iter().filter(|r| r.active()).flat_map(|r| ctx.workflows(r).into_iter().flatten().map(|(_, a)| (r.name.as_str(), a))),
+    );
+
     let mut h = String::with_capacity(256 * 1024);
     let csp = format!(
         "default-src 'none'; style-src 'sha256-{}'; script-src 'sha256-{}'; img-src data:; base-uri 'none'; form-action 'none'",
@@ -307,6 +319,7 @@ pub fn render(snap: &Snapshot, audit: &Audit, meta: &Meta) -> String {
   <a href="#overview">Overview</a>
   <a href="#findings">Findings <span class="count">{failing}</span></a>
   <a href="#repositories">Repositories <span class="count">{repos}</span></a>
+  <a href="#actions-inventory">Actions inventory <span class="count">{used_actions}</span></a>
   <a href="#people">People</a>
   <a href="#integrations">Apps, keys &amp; webhooks</a>
   <a href="#coverage">Coverage <span class="count">{gaps}</span></a>
@@ -320,12 +333,14 @@ pub fn render(snap: &Snapshot, audit: &Audit, meta: &Meta) -> String {
         name = esc(org_name),
         when = esc(&when(&snap.collected_at)),
         repos = snap.repos.len(),
+        used_actions = inventory.len(),
         gaps = gap_groups(&snap.gaps).len(),
     );
 
     overview(&mut h, snap, audit, meta, failing, unknown, inspected);
     findings(&mut h, snap, audit, meta);
     repositories(&mut h, snap, audit, today);
+    actions_inventory(&mut h, snap, &inventory);
     people(&mut h, snap, today);
     integrations(&mut h, snap, today);
     coverage(&mut h, snap, audit, meta, inspected);
@@ -839,7 +854,11 @@ fn finding(h: &mut String, f: &Finding, snap: &Snapshot, open: bool, marks: Opti
     for r in f.refs {
         let _ = write!(h, "<li>{}</li>", link(r, r.trim_start_matches("https://")));
     }
-    let _ = write!(h, r###"</ul><p class="muted">{} · {}</p></div></div></details>"###, esc(f.category_label), f.id);
+    // The check's section in the catalogue: a stable URL to paste into a ticket. Listed with
+    // the references so it is easy to find, and on the ID in the footer.
+    let docs = link(&checks::doc_url(f.id), f.id);
+    let _ = write!(h, "<li>{}</li>", link(&checks::doc_url(f.id), &format!("Shipshape documentation for {}", f.id)));
+    let _ = write!(h, r###"</ul><p class="muted">{} · {docs}</p></div></div></details>"###, esc(f.category_label));
     h.push('\n');
 }
 
@@ -935,6 +954,94 @@ fn repositories(h: &mut String, snap: &Snapshot, audit: &Audit, today: i64) {
             r###"<tr{dim}><td class="name">{name}{tags}</td><td data-sort="{weight:.2}">{found}</td><td>{branch}</td><td>{secret}</td><td>{dependabot}</td>{pushed}</tr>"###,
             dim = if r.deep { "" } else { r###" class="dim""### },
             name = link(&r.html_url, &r.name),
+        );
+    }
+    h.push_str("</tbody></table></div></section>\n");
+}
+
+/// Every action the inspected workflows use, with where, how it is pinned, whether its
+/// repository is archived and the published advisories that name it. Everything from GitHub
+/// or a workflow is escaped; an advisory is linked only by an id of GitHub's shape.
+fn actions_inventory(h: &mut String, snap: &Snapshot, rows: &[crate::actions_supply::Row]) {
+    use crate::actions_supply::{ghsa_ok, severity};
+    let unread = match (rows.is_empty(), &snap.action_advisories, &snap.action_repos) {
+        (true, ..) => "",
+        (_, None, None) => {
+            " The advisory database and whether repositories are archived were not read, so neither is shown (see Coverage)."
+        }
+        (_, None, _) => " The advisory database was not read, so advisories are not shown (see Coverage).",
+        (_, _, None) => " Whether repositories are archived was not read (see Coverage).",
+        _ => "",
+    };
+    let _ = write!(
+        h,
+        r###"<section id="actions-inventory" aria-labelledby="h-actions-inventory">
+<div class="head"><h2 id="h-actions-inventory">Actions inventory</h2><p>{} used by the inspected workflows, with the published advisories that name them (ACT-017) and archived repositories (ACT-018).{unread}</p></div>
+<div class="card tablewrap">"###,
+        plural(rows.len(), "action", "actions"),
+    );
+    if rows.is_empty() {
+        h.push_str(r###"<p class="empty">No actions from other repositories were found in the inspected workflows.</p></div></section>"###);
+        h.push('\n');
+        return;
+    }
+    h.push_str("<table data-sortable>");
+    th(h, &["Action", "Used in", "Pinned to a commit", "Archived", "Advisories"], true);
+    for r in rows {
+        let mut refs: Vec<String> = r.refs.iter().take(4).map(|x| format!("<code>{}</code>", esc(x))).collect();
+        if r.refs.len() > 4 {
+            refs.push(format!("+{}", r.refs.len() - 4));
+        }
+        let archived = match r.archived {
+            Some(true) => r###"<span class="state"><span class="dot off"></span>Archived</span>"###.to_string(),
+            Some(false) => r###"<span class="muted">no</span>"###.to_string(),
+            None if r.note.is_empty() => r###"<span class="muted" title="Could not be read">Unknown</span>"###.to_string(),
+            None => format!(r###"<span class="muted">Unknown</span><span class="under">{}</span>"###, esc(r.note)),
+        };
+        let mut advisories = String::new();
+        for (a, n) in &r.advisories {
+            let id = if ghsa_ok(&a.ghsa_id) {
+                link(&format!("https://github.com/advisories/{}", a.ghsa_id), &a.ghsa_id)
+            } else {
+                esc(&a.ghsa_id)
+            };
+            let patched = match &a.first_patched {
+                Some(p) => format!("first patched <code>{}</code>", esc(p)),
+                None => "no patched version".into(),
+            };
+            let used =
+                if *n > 0 { format!(r###" <span class="tag hit">{} in range</span>"###, plural(*n, "use", "uses")) } else { String::new() };
+            let _ = write!(
+                advisories,
+                r###"<div>{id} <span class="tag">{sev}</span>{used}<span class="under">affected <code>{range}</code>, {patched}</span><span class="under">{summary}</span></div>"###,
+                sev = severity(a),
+                range = esc(&a.range),
+                summary = esc(&a.summary),
+            );
+        }
+        if r.unknown > 0 {
+            let _ = write!(
+                advisories,
+                r###"<span class="under">{} could not be matched (see Coverage)</span>"###,
+                plural(r.unknown, "use", "uses")
+            );
+        }
+        if snap.action_advisories.is_none() {
+            advisories = r###"<span class="muted" title="Could not be read (see Coverage)">not read</span>"###.into();
+        } else if advisories.is_empty() {
+            advisories = r###"<span class="muted">none</span>"###.into();
+        }
+        let hits: usize = r.advisories.iter().map(|(_, n)| n).sum();
+        let _ = write!(
+            h,
+            r###"<tr><td class="name"><code>{name}</code><span class="under">{refs}</span></td><td class="num" data-sort="{nrepos}">{repos}<span class="under">{workflows}</span></td><td class="num" data-sort="{pinned}">{pinned} of {uses}</td><td>{archived}</td><td class="detail" data-sort="{hits}">{advisories}</td></tr>"###,
+            name = esc(&r.name),
+            refs = refs.join(" "),
+            nrepos = r.repos.len(),
+            repos = plural(r.repos.len(), "repository", "repositories"),
+            workflows = plural(r.workflows, "workflow", "workflows"),
+            pinned = r.pinned,
+            uses = r.uses,
         );
     }
     h.push_str("</tbody></table></div></section>\n");
@@ -1510,6 +1617,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_failing_finding_links_to_its_check_documentation() {
+        let snap = crate::demo::snapshot();
+        let audit = crate::checks::run(&snap);
+        let html = render(&snap, &audit, &Meta::default());
+        assert!(audit.findings.iter().any(|f| f.id == "SEC-001" && f.status == Status::Fail));
+        let docs = format!(
+            r#"· <a href="{}/blob/main/docs/checks.md#sec-001" target="_blank" rel="noopener noreferrer">SEC-001</a></p>"#,
+            "https://github.com/Magellan-Security/shipshape"
+        );
+        assert!(html.contains(&docs), "SEC-001 footer has no documentation link");
+        let item = format!(
+            r#"<li><a href="{}#sec-001" target="_blank" rel="noopener noreferrer">Shipshape documentation for SEC-001</a></li></ul>"#,
+            crate::checks::CHECK_DOCS
+        );
+        assert!(html.contains(&item), "SEC-001 references have no documentation item");
+    }
+
     fn fix_first_block(audit: &Audit) -> String {
         let snap = crate::demo::snapshot();
         let html = render(&snap, audit, &Meta::default());
@@ -1610,7 +1735,7 @@ mod tests {
         let hostile = "<img src=x onerror=alert(1)>";
         let delta = Delta {
             since: "2026-10-01T09:00:00Z".into(),
-            new: vec![change("ACT-001", "web-app", "web-app", "https://github.com/acme-demo/web-app")],
+            new: vec![change("ACT-001", "web-app", "web-app", "https://github.example/acme_fictional/web-app")],
             fixed: vec![change("<b>OLD-1</b>", hostile, hostile, "javascript:alert(1)")],
             ..Default::default()
         };
@@ -1670,7 +1795,7 @@ mod tests {
             &file(serde_json::json!([
                 {"check": "BP-001", "repo": "api", "reason": hostile, "expires": "2099-12-31", "by": "<b>robin</b>"},
                 {"check": "BP-002", "reason": "Old.", "expires": "2000-01-01"},
-                {"check": "IAM-001", "reason": "Enforced at the <i>identity provider</i>.", "by": "robin-demo"},
+                {"check": "IAM-001", "reason": "Enforced at the <i>identity provider</i>.", "by": "robin_fictional"},
             ])),
             today,
         );
@@ -1688,7 +1813,7 @@ mod tests {
         assert!(html.contains(r#"<span class="tag expired">expired 2000-01-01</span>"#));
         // The organization setting gets a note.
         assert!(html.contains(
-            "<strong>Accepted risk.</strong> Enforced at the &lt;i&gt;identity provider&lt;/i&gt;. Accepted by robin-demo. It still counts toward the score."
+            "<strong>Accepted risk.</strong> Enforced at the &lt;i&gt;identity provider&lt;/i&gt;. Accepted by robin_fictional. It still counts toward the score."
         ));
         assert!(html.contains("2 accepted risks from the accept file are marked on their findings; 1 expired acceptance counts again."));
         // Search finds them.
@@ -1722,7 +1847,7 @@ mod tests {
         let snap = crate::demo::snapshot();
         let audit = crate::checks::run(&snap);
         let csv = || Some("findings.csv".to_string());
-        let link = r#"<a class="btn" href="findings.csv" download="shipshape-acme-demo-2026-11-01.csv">Download CSV</a>"#;
+        let link = r#"<a class="btn" href="findings.csv" download="shipshape-acme_fictional-2026-11-01.csv">Download CSV</a>"#;
         let screen = render(&snap, &audit, &Meta { csv: csv(), ..Default::default() });
         assert!(screen.contains(link));
         // After the PDF button, whichever form it takes.
