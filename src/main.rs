@@ -927,7 +927,7 @@ mod tests {
         let plain = findings_json(&snap, &audit, None, None);
         assert_eq!(plain["format"], 1);
         assert_eq!(plain["tool"], "shipshape");
-        assert_eq!(plain["organization"], "acme-demo");
+        assert_eq!(plain["organization"], "acme_fictional");
         assert!(plain["baseline"].is_null());
         assert_eq!(plain["findings"].as_array().unwrap().len(), audit.findings.len());
         let delta =
@@ -1075,7 +1075,7 @@ mod tests {
             assert_eq!(findings_json(&other, &checks::run(&other), None, None)["hidden_repositories"], want);
         }
 
-        let lines = summary_lines(&snap, &audit, "acme-demo", None, None);
+        let lines = summary_lines(&snap, &audit, "acme_fictional", None, None);
         assert!(lines[0].ends_with(" inspected; could not confirm that the list is complete)"), "{}", lines[0]);
         assert!(lines.contains(&"  The organization's private repository count was not available, so Shipshape cannot confirm that it saw every repository. See Coverage in the report.".to_string()), "{lines:?}");
         assert!(!lines.iter().any(|l| l.contains("hidden") || l.contains("visible to this token")), "{lines:?}");
@@ -1100,7 +1100,7 @@ mod tests {
 
         // A snapshot written before the count was kept: not confirmed either.
         let mut old = serde_json::to_value(demo::snapshot()).unwrap();
-        old["viewer"] = serde_json::json!({"login": "robin-demo"});
+        old["viewer"] = serde_json::json!({"login": "robin_fictional"});
         assert!(old["org"].get("total_private_repos").is_none());
         let mut old = load_snapshot(&old.to_string(), Path::new("snapshot.json")).unwrap();
         checks::add_derived_gaps(&mut old);
@@ -1110,21 +1110,21 @@ mod tests {
     #[test]
     fn r19_terminal_summary_names_the_hidden_repositories() {
         let snap = checks::hidden_private_demo(false);
-        let lines = summary_lines(&snap, &checks::run(&snap), "acme-demo", None, None);
+        let lines = summary_lines(&snap, &checks::run(&snap), "acme_fictional", None, None);
         assert!(lines[0].ends_with("(1 repository inspected, 5 hidden from this token)"), "{}", lines[0]);
         assert!(
             lines.contains(&"  5 private or internal repositories were not visible to this token, so they are missing from these results. See Coverage in the report.".to_string()),
             "{lines:?}"
         );
         let classic = checks::hidden_private_demo(true);
-        let lines = summary_lines(&classic, &checks::run(&classic), "acme-demo", None, None);
+        let lines = summary_lines(&classic, &checks::run(&classic), "acme_fictional", None, None);
         assert!(lines[0].ends_with("(1 repository inspected; private ones may be hidden from this token)"), "{}", lines[0]);
         assert!(
             lines.iter().any(|l| l.starts_with("  Private or internal repositories may not have been visible to this token")),
             "{lines:?}"
         );
         let demo = demo::snapshot();
-        let lines = summary_lines(&demo, &checks::run(&demo), "acme-demo", None, None);
+        let lines = summary_lines(&demo, &checks::run(&demo), "acme_fictional", None, None);
         assert!(lines[0].ends_with(" inspected)"), "{}", lines[0]);
         assert!(!lines.iter().any(|l| l.contains("visible to this token")), "{lines:?}");
     }
@@ -1132,13 +1132,13 @@ mod tests {
     #[test]
     fn terminal_summary_says_which_scopes_to_add() {
         let demo = demo::snapshot();
-        let lines = summary_lines(&demo, &checks::run(&demo), "acme-demo", None, None);
+        let lines = summary_lines(&demo, &checks::run(&demo), "acme_fictional", None, None);
         assert_eq!(lines.last().unwrap(), "  To read what was missed, with the GitHub CLI: gh auth refresh -s admin:org");
         // A fine-grained token: the permission, as GitHub's settings name it.
         let mut fine = demo.clone();
         fine.viewer.scopes = None;
         fine.viewer.token_kind = Some("fine-grained".into());
-        let lines = summary_lines(&fine, &checks::run(&fine), "acme-demo", None, None);
+        let lines = summary_lines(&fine, &checks::run(&fine), "acme_fictional", None, None);
         assert_eq!(
             lines.last().unwrap(),
             "  To read what was missed, give the token (or its GitHub App) this permission: Secrets (organization): read."
@@ -1146,7 +1146,7 @@ mod tests {
         // Probably the workflow's GITHUB_TOKEN, with no backticks left on the terminal, and
         // the permission in case it is a GitHub App's token.
         fine.viewer.token_kind = Some("actions".into());
-        let lines = summary_lines(&fine, &checks::run(&fine), "acme-demo", None, None);
+        let lines = summary_lines(&fine, &checks::run(&fine), "acme_fictional", None, None);
         let last = lines.last().unwrap();
         assert!(last.starts_with("  To read what was missed: if this is the workflow's GITHUB_TOKEN"), "{last}");
         assert!(!last.contains('`') && last.ends_with("give the App this permission: Secrets (organization): read."), "{last}");
@@ -1181,7 +1181,7 @@ mod tests {
         let audit = checks::run(&snap);
         let partly = audit.partly_assessed();
         assert!(partly > 0);
-        let lines = summary_lines(&snap, &audit, "acme-demo", None, None);
+        let lines = summary_lines(&snap, &audit, "acme_fictional", None, None);
         assert!(lines.contains(&format!("  {partly} checks were only partly assessed (see Coverage in the report).")), "{lines:?}");
         let reasons = unknown_reasons(&audit, None);
         assert!(reasons.contains(&format!("{partly} checks were only partly assessed")), "{reasons:?}");
@@ -1341,12 +1341,12 @@ mod tests {
         // Q19: a snapshot saved by `scan --save-snapshot` sits in the scan's directory, and
         // `report` on it used to rewrite that directory's findings and delete its report.pdf.
         let collected = "2026-11-01T12:00:00Z";
-        let scan = default_dir("acme-demo", collected, None);
-        assert_eq!(scan, PathBuf::from("shipshape-reports/acme-demo-20261101-120000"));
+        let scan = default_dir("acme_fictional", collected, None);
+        assert_eq!(scan, PathBuf::from("shipshape-reports/acme_fictional-20261101-120000"));
         let rendered = dates::parse_days("2026-11-22T00:00:00Z").unwrap() * 86_400 + 14 * 3600 + 5 * 60 + 9;
-        let report = default_dir("acme-demo", collected, Some(rendered));
+        let report = default_dir("acme_fictional", collected, Some(rendered));
         assert_ne!(report, scan);
-        assert_eq!(report, PathBuf::from("shipshape-reports/acme-demo-20261101-120000-report-20261122-140509"));
+        assert_eq!(report, PathBuf::from("shipshape-reports/acme_fictional-20261101-120000-report-20261122-140509"));
         assert_eq!(default_dir("a/../b", collected, None), PathBuf::from("shipshape-reports/a____b-20261101-120000"));
     }
 

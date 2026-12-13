@@ -13,7 +13,8 @@ product: it should be clean, modern and readable by someone who is not a securit
   it finds on the machine. To try a change, use the tests and `cargo run -- demo --no-open`.
 - **No real organization data in the repository.** Never commit `shipshape-reports/`, snapshots or
   screenshots of a real scan. Screenshots, fixtures and examples use the fictional organization in
-  `src/demo.rs` only.
+  `src/demo.rs` only. The demo is published, so it names no real account: logins end in
+  `_fictional` and links go to `https://github.example`; build new demo URLs from `hub`.
 - **Data from GitHub is hostile input.** Everything rendered into the report goes through
   `esc`/`rich`/`link` in `src/report.rs`. Keep the Content-Security-Policy strict: no inline
   `style=` attributes, no external resources, no `eval`.
@@ -46,4 +47,7 @@ src/export.rs      CI outputs: --summary-md job summary and findings.csv
 src/dates.rs       day-precision date handling ("how old is this")
 tests/cli.rs       end-to-end tests of the built binary
 docs/checks.md     generated: `cargo run -- checks --markdown`
+Dockerfile         container build from source (distroless, non-root); smoke-tested in CI
+Formula/           HEAD-only Homebrew formula; the repository is its own tap
+site/              the GitHub Pages landing page; site/build.sh adds the demo report (pages.yml)
 ```

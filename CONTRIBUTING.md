@@ -27,6 +27,13 @@ cargo test
 which is the quickest way to see a change to the report. When you work on Shipshape, test
 against the demo and unit tests, or against an organization you own.
 
+The same demo report is published at <https://magellan-security.github.io/shipshape/demo/>.
+`.github/workflows/pages.yml` renders it from `main` after every change to `src/`, `assets/`
+or `site/`, so nothing rendered is committed. `site/` holds the landing page, and
+`sh site/build.sh target/debug/shipshape /tmp/site` builds the whole site locally (CI runs it
+too). The demo is public: its accounts use logins GitHub cannot issue, its links go to the
+reserved `github.example` host, and a test fails if the report links to anything else.
+
 If you add a check or change a check's title, severity, area, or text, regenerate the check
 catalogue and commit it with your change (CI fails if it is out of date):
 
