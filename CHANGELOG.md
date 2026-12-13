@@ -12,7 +12,7 @@ Shipshape has not had a release yet. This section describes what is on `main` to
 ### Added
 
 - `shipshape scan <org>`: a read-only audit of a GitHub organization through the GitHub API
-  (`GET` requests and GraphQL queries only), with 61 checks in seven areas:
+  (`GET` requests and GraphQL queries only), with 64 checks in seven areas:
   - Identity & access: two-factor requirement and members without it, base permission, owner
     count, outside collaborators with admin, stale invitations, people and teams who are admins
     of every repository or CI/CD admins through organization roles.
@@ -32,12 +32,6 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   - Apps, keys & webhooks: apps with administrative or code write access, write deploy keys,
     unused keys, webhooks without TLS verification or a secret.
   - Repository hygiene: dormant repositories, public repositories to confirm.
-- Actions supply chain: ACT-017 lists workflows that use an action version a published GitHub
-  advisory names as affected (matched as GitHub does, including actions pinned to a commit
-  through the release tag on that commit), and ACT-018 lists actions whose repository is
-  archived. The report gains an Actions inventory: each action, where it is used, how it is
-  pinned, whether it is archived and the advisories that name it. (The check count above is
-  reconciled when sibling changes merge.)
 - A self-contained HTML report (`report.html`) with an overview and score, findings with why
   each matters and how to fix it, inventories of repositories, people, apps, keys and webhooks,
   and a Coverage section listing what could not be read and why, naming the classic scope or
@@ -61,6 +55,23 @@ Shipshape has not had a release yet. This section describes what is on `main` to
 - `--repo` to scope a run, `--api-url` for GitHub Enterprise Server, and `shipshape demo` to see
   the report for a fictional organization.
 - `shipshape checks` (and `--markdown`, which generates `docs/checks.md`).
+- A live demo report on GitHub Pages, rebuilt from `main` by `.github/workflows/pages.yml`
+  (landing page in `site/`). The demo organization names no real GitHub account: its logins
+  are ones GitHub cannot issue, and its links go to the reserved `github.example` host.
+- Running without a Rust toolchain: a `Dockerfile` (distroless, non-root) and a HEAD-only
+  Homebrew formula in `Formula/`, both building from this repository. Nothing is published.
+- `docs/checks.md` is a check catalogue: one section per check with why it matters, how to fix
+  it, the plan it needs and references, under an anchor that never changes. Each finding in the
+  report and each row of the job summary links its check ID to that section.
+- ACT-019: privileged workflows (`pull_request_target`, `workflow_run`, `issue_comment`) that
+  download another run's artifacts into the workspace and then run something there, including
+  `actions/download-artifact` 4.0.0 to 4.1.2 and `dawidd6/action-download-artifact` versions
+  that search forks' runs.
+- Actions supply chain: ACT-017 lists workflows that use an action version a published GitHub
+  advisory names as affected (matched as GitHub does, including actions pinned to a commit
+  through the release tag on that commit), and ACT-018 lists actions whose repository is
+  archived. The report gains an Actions inventory: each action, where it is used, how it is
+  pinned, whether it is archived and the advisories that name it.
 
 ### Security
 

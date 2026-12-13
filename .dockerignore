@@ -1,0 +1,11 @@
+# Only the source is needed to build. Keep reports, snapshots and local notes out of
+# the build context: a report describes an organization's weak points.
+.git/
+target/
+shipshape-reports/
+*.json
+**/snapshot*.json
+*.local.md
+whereweleftoff.txt
+.claude/
+.DS_Store
