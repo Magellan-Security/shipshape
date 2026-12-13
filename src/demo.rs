@@ -51,8 +51,12 @@ pub fn snapshot() -> Snapshot {
     let secure = json!({
         "secret_scanning": {"status": "enabled"},
         "secret_scanning_push_protection": {"status": "enabled"},
+        "secret_scanning_delegated_bypass": {"status": "enabled"},
         "dependabot_security_updates": {"status": "enabled"}
     });
+    // The same, except that anyone with write access can bypass push protection (SEC-012).
+    let mut open_bypass = secure.clone();
+    open_bypass["secret_scanning_delegated_bypass"] = json!({"status": "disabled"});
     let strict_actions = json!({"enabled": true, "allowed_actions": "selected"});
     let read_token = json!({"default_workflow_permissions": "read", "can_approve_pull_request_reviews": false});
     let loose_actions = json!({"enabled": true, "allowed_actions": "all"});
@@ -132,8 +136,13 @@ pub fn snapshot() -> Snapshot {
             {"repo": "api", "severity": "medium", "title": "tinyyaml: denial of service", "created_at": "2026-10-01T10:00:00Z", "html_url": format!("{hub}/api/security/dependabot/3")}
         ],
         "secret_alerts": [
-            {"repo": "web-app", "title": "Amazon AWS Access Key ID", "created_at": "2026-05-04T10:00:00Z", "html_url": format!("{hub}/web-app/security/secret-scanning/1")},
-            {"repo": "web-app", "title": "Stripe API Key", "created_at": "2026-10-20T10:00:00Z", "html_url": format!("{hub}/web-app/security/secret-scanning/2")}
+            {"repo": "web-app", "title": "Amazon AWS Access Key ID", "created_at": "2026-05-04T10:00:00Z", "html_url": format!("{hub}/web-app/security/secret-scanning/1"),
+             "validity": "unknown", "publicly_leaked": true, "multi_repo": false, "bypassed": false},
+            {"repo": "web-app", "title": "Stripe API Key", "created_at": "2026-10-20T10:00:00Z", "html_url": format!("{hub}/web-app/security/secret-scanning/2"),
+             "validity": "active", "publicly_leaked": false, "multi_repo": false, "bypassed": true, "bypassed_at": "2026-10-20T10:00:00Z"}
+        ],
+        "bypassed_closed": [
+            {"repo": "billing", "resolution": "used_in_tests", "resolved_at": "2026-10-12T10:00:00Z"}
         ],
         "code_alerts": [
             {"repo": "web-app", "severity": "high", "title": "Database query built from user-controlled sources", "created_at": "2026-08-15T10:00:00Z", "html_url": format!("{hub}/web-app/security/code-scanning/1")}
@@ -206,7 +215,7 @@ pub fn snapshot() -> Snapshot {
                 "name": "billing", "full_name": "acme-demo/billing", "html_url": format!("{hub}/billing"), "visibility": "private",
                 "default_branch": "main", "description": "Billing service", "language": "Python",
                 "created_at": "2024-02-01T10:00:00Z", "pushed_at": "2026-10-28T10:00:00Z", "deep": true, "viewer_admin": true,
-                "security": secure,
+                "security": open_bypass,
                 "protection_state": "unprotected",
                 "rules": [
                     {"type": "pull_request", "ruleset_id": 4101, "parameters": {"required_approving_review_count": 1, "dismiss_stale_reviews_on_push": false}},

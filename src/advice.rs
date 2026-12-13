@@ -81,6 +81,7 @@ const AREA_PERMISSIONS: &[(&str, &str)] = &[
     ("Dependabot alerts", "vulnerability_alerts"),
     ("Secret scanning alerts", "secret_scanning_alerts"),
     ("Secret scanning alerts (generic patterns)", "secret_scanning_alerts"),
+    ("Secret scanning alerts (bypassed and closed)", "secret_scanning_alerts"),
     ("Code scanning alerts", "security_events"),
     // Repository
     ("Repository settings", "metadata"),

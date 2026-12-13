@@ -4,7 +4,7 @@
 
 mod access;
 mod actions;
-mod code;
+pub mod code;
 pub(crate) mod integrations;
 pub mod repos;
 
@@ -419,6 +419,8 @@ pub(crate) const AREA_ORG_ROLES: &str = "Organization roles";
 pub(crate) const AREA_ORG_ROLE_ASSIGNMENTS: &str = "Organization role assignments";
 pub(crate) const AREA_SELECTED_ACTIONS: &str = "Allowed actions list";
 pub(crate) const AREA_ORG_SELECTED_ACTIONS: &str = "Organization allowed actions list";
+/// Closed secret alerts from a push protection bypass (SEC-013).
+pub(crate) const AREA_BYPASSED_CLOSED: &str = "Secret scanning alerts (bypassed and closed)";
 
 /// The gap the collector recorded for an area and repository (empty for the
 /// organization), leaving out the "not in this snapshot" rows added here.
@@ -466,6 +468,8 @@ pub(crate) fn org_not_in_snapshot(snap: &Snapshot) -> Vec<&'static str> {
         ),
         (AREA_RUNNER_GROUPS, groups),
         (AREA_ORG_ROLES, snap.org_roles.is_none()),
+        // The open alerts were read and this list was not: an older snapshot.
+        (AREA_BYPASSED_CLOSED, snap.bypassed_closed.is_none() && snap.secret_alerts.is_some()),
     ]
     .into_iter()
     .filter(|(area, missing)| *missing && recorded_gap(snap, area, "").is_none())

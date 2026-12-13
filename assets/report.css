@@ -228,6 +228,7 @@ a.tile:hover { border-color: var(--accent); text-decoration: none; }
 .tag.new { color: var(--high); background: var(--surface-2); margin-left: 8px; }
 .tag.accepted { color: var(--good); background: var(--surface-2); margin-left: 8px; }
 .tag.expired { color: var(--medium); background: var(--surface-2); margin-left: 8px; }
+.tag.triage { margin-left: 8px; }
 .accepted-note { display: block; color: var(--muted); font-size: 13px; }
 #since { margin-top: 16px; }
 #since h4 { margin: 16px 0 4px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-weight: 600; }

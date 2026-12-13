@@ -31,7 +31,7 @@ listed under Coverage with how to include it.
 ![The Shipshape report for a fictional organization](docs/report.png)
 
 Shipshape reads your organization's settings, people, repositories, workflows, apps, keys and
-webhooks through the GitHub API, runs 61 checks, and tells you what to fix first and how. It
+webhooks through the GitHub API, runs 63 checks, and tells you what to fix first and how. It
 never writes to GitHub.
 
 It is built by [Magellan Security](https://www.magellansec.com) for the teams we work with:
@@ -44,7 +44,7 @@ startups whose GitHub organization grew faster than anyone had time to configure
 | Identity & access | Two-factor requirement and stragglers, base permission, owner count, non-owners with organization-wide admin through organization roles, outside collaborators with admin, stale invitations |
 | Organization settings | Who can create public repositories, change visibility, delete or fork; security defaults for new repositories |
 | Branch protection | Unprotected default branches, missing reviews, force pushes, admin bypass (classic rules and ruleset bypass lists), code owner review not required (classic protection and rulesets together) |
-| Code security | Open secret, Dependabot and code scanning alerts; scanners that are switched off; push protection; security policy; no automated dependency updates (Dependabot or Renovate) |
+| Code security | Open secret, Dependabot and code scanning alerts, with leaked secrets ranked by what GitHub reports (still active, publicly leaked, pushed past push protection, found in several repositories); scanners that are switched off; push protection and who can bypass it; bypassed secrets closed as test values or false positives; security policy; no automated dependency updates (Dependabot or Renovate) |
 | Actions & CI/CD | Permissive organization-wide Actions defaults, `pull_request_target` checkouts, script injection, unpinned third-party actions, writable default tokens, self-hosted runners on public repositories, runner groups that let public repositories use organization runners, secrets or write tokens sent to fork pull requests, workflows from first-time contributors running without approval, old secrets, unprotected production environments |
 | Apps, keys & webhooks | Apps with administrative write access, write deploy keys, unused keys, webhooks without TLS verification or a secret |
 | Repository hygiene | Dormant repositories, public repositories to confirm |
@@ -248,7 +248,7 @@ access to all repositories and these read-only permissions, named as on GitHub's
 | Webhooks (repository): read | Repository webhooks |
 | Actions (repository): read | Deployment environments |
 | Dependabot alerts (repository): read | Open Dependabot alerts |
-| Secret scanning alerts (repository): read | Open secret scanning alerts |
+| Secret scanning alerts (repository): read | Open secret scanning alerts, and closed ones from a push protection bypass |
 | Code scanning alerts (repository): read | Open code scanning alerts |
 
 GitHub's documentation lists no fine-grained permission for the paid-feature billing figures,

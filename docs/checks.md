@@ -39,6 +39,8 @@
 | SEC-009 | Low | Code security | Public repositories without a security policy |
 | SEC-010 | Low | Code security | Public repositories without private vulnerability reporting |
 | SEC-011 | Low | Code security | No automated dependency updates are configured |
+| SEC-012 | Low | Code security | Anyone with write access can bypass push protection |
+| SEC-013 | Medium | Code security | Secrets pushed past push protection and closed as test values or false positives |
 | ACT-001 | High | Actions & CI/CD | Privileged workflow checks out untrusted pull request code |
 | ACT-002 | High | Actions & CI/CD | Attacker-controlled text is expanded into a workflow script |
 | ACT-003 | High | Actions & CI/CD | Self-hosted runners on public repositories |
