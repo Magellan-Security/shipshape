@@ -49,6 +49,25 @@ calls the network. A new check needs:
 - text that says what is wrong, why it matters and how to fix it, and an `https://` reference,
   preferably GitHub's documentation.
 
+## Adding an incident
+
+The report's "Seen in the wild" entries come from the table in `src/incidents.rs`. An incident
+there needs:
+
+- a primary source: the project's own post-mortem or issue, the package registry, the security
+  advisory, or a security vendor's analysis, with an `https://` link;
+- a summary and caveats that say only what the sources say, checked against them;
+- a mapping only to checks whose pattern played a part, worded as "the entry point used", "the
+  same pattern as" or "a setting that played a part", never as something Shipshape would have
+  stopped;
+- no personal names of researchers, attackers or maintainers.
+
+Then regenerate the incident list and add the incident to the table in `README.md`:
+
+```
+cargo run -- checks --incidents --markdown > docs/incidents.md
+```
+
 ## The rules
 
 These hold for every change. A pull request that breaks one will not be merged as it is.

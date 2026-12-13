@@ -51,6 +51,26 @@ startups whose GitHub organization grew faster than anyone had time to configure
 
 The full list is in [docs/checks.md](docs/checks.md), or run `shipshape checks`.
 
+## Seen in the wild
+
+In several recent supply-chain compromises, a workflow pattern that Shipshape checks for played
+a part. When one of these checks fails, the report says so on the finding and lists the incident in
+the Overview, with its sources; `findings.json` lists the incident ids on each failing finding.
+This is context for why a finding matters, not a claim that Shipshape would have changed the
+outcome.
+
+| Incident | Date | Related checks | What Shipshape looks at |
+|---|---|---|---|
+| Ultralytics | 2024-12 | ACT-002, ACT-011 | Pull request text such as a branch name expanded into a workflow script; Actions secrets unchanged for more than a year |
+| tj-actions/changed-files | 2025-03 | ACT-004, ACT-001 | Third-party actions used by a tag or branch instead of a commit SHA; privileged workflows that check out pull request code |
+| Nx (s1ngularity) | 2025-08 | ACT-002, ACT-005 | Pull request text such as a title expanded into a workflow script; a default workflow token that can write |
+| PostHog (Shai-Hulud 2.0) | 2025-11 | ACT-001 | `pull_request_target` workflows that check out and run pull request code |
+
+Shipshape reads the workflow files on each repository's default branch only, and not the actions
+they call: the Ultralytics injection sat inside a composite action, and the Nx workflow had
+already been removed from the default branch but still ran from an older one. Summaries, caveats
+and sources are in [docs/incidents.md](docs/incidents.md).
+
 ## Install
 
 Shipshape is a single Rust binary. Installing it needs [Rust](https://rustup.rs) 1.85 or newer

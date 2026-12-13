@@ -21,6 +21,7 @@ use crate::baseline::{Delta, Marks};
 use crate::checks::repos::effective;
 use crate::checks::{self, plural, Audit, Category, Finding, Severity, Status};
 use crate::dates::human_age;
+use crate::incidents;
 use crate::model::{Gap, Hook, Repo, Snapshot};
 
 const CSS: &str = include_str!("../assets/report.css");
@@ -549,10 +550,44 @@ fn overview(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, failing
         );
     }
     h.push_str("</div></div></div>");
+    seen_in_the_wild(h, audit, meta.acceptance);
     if let Some(d) = meta.delta {
         since(h, audit, d);
     }
     h.push_str("</section>\n");
+}
+
+/// The public incidents with at least one failing check that is not accepted in full.
+/// Nothing at all when there are none.
+fn seen_in_the_wild(h: &mut String, audit: &Audit, acceptance: Option<&Acceptance>) {
+    let open: Vec<&Finding> = audit.failed().filter(|f| !acceptance.is_some_and(|a| a.fully_accepted(f))).collect();
+    let shown: Vec<_> = incidents::INCIDENTS
+        .iter()
+        .map(|i| (i, open.iter().filter(|f| i.checks.iter().any(|(c, _)| *c == f.id)).collect::<Vec<_>>()))
+        .filter(|(_, fs)| !fs.is_empty())
+        .collect();
+    if shown.is_empty() {
+        return;
+    }
+    h.push_str(
+        r###"<div class="card panel" id="incidents"><h3>Seen in the wild</h3><p class="muted">Public incidents in which a pattern failing here played a part. They show why a finding matters; they do not mean this organization was affected, or that fixing the finding is all it takes.</p><ul class="incidents">"###,
+    );
+    for (i, fs) in shown {
+        let checks: Vec<String> =
+            fs.iter().map(|f| format!(r###"<a href="#f-{id}" data-open="f-{id}">{id}</a>"###, id = esc(f.id))).collect();
+        let sources: String = i.sources.iter().map(|u| format!("<li>{}</li>", link(u, u.trim_start_matches("https://")))).collect();
+        let _ = write!(
+            h,
+            r###"<li id="i-{id}"><span class="when">{date}</span><div><strong>{name}</strong> <span class="checks">{checks}</span><p>{summary}</p>{caveat}<ul class="refs">{sources}</ul></div></li>"###,
+            id = esc(i.id),
+            date = esc(i.date),
+            name = esc(i.name),
+            checks = checks.join(" "),
+            summary = rich(i.summary),
+            caveat = i.caveat.map(|c| format!(r###"<p class="muted">{}</p>"###, rich(c))).unwrap_or_default(),
+        );
+    }
+    h.push_str("</ul></div>");
 }
 
 fn count_verb(n: usize) -> &'static str {
@@ -731,6 +766,8 @@ fn finding(h: &mut String, f: &Finding, open: bool, marks: Option<&Marks>, accep
     if expired > 0 {
         accept_tags.push_str(r###" <span class="tag expired">Acceptance expired</span>"###);
     }
+    // Only on a failing finding, accepted or not.
+    let seen = incidents::for_finding(f);
     let mut repos: Vec<&str> = f.items.iter().map(|i| i.repo.as_str()).filter(|r| !r.is_empty()).collect();
     repos.sort_unstable();
     repos.dedup();
@@ -749,6 +786,9 @@ fn finding(h: &mut String, f: &Finding, open: bool, marks: Option<&Marks>, accep
     if expired > 0 {
         text.push("expired".into());
     }
+    for (i, _) in &seen {
+        text.push(i.name.to_string());
+    }
     for i in &f.items {
         text.push(i.name.clone());
         text.push(i.detail.replace('`', ""));
@@ -757,7 +797,7 @@ fn finding(h: &mut String, f: &Finding, open: bool, marks: Option<&Marks>, accep
     let _ = write!(
         h,
         r###"<details class="card finding" id="f-{id}" data-text="{text}" data-sev="{sev}" data-cat="{cat}" data-status="{status}" data-repos="{repos}"{open}>
-<summary>{pill}<span class="id">{id}</span><span class="title">{title}{needs}{new}{accept_tags}</span><span class="where">{scope}</span></summary>
+<summary>{pill}<span class="id">{id}</span><span class="title">{title}{needs}{new}{accept_tags}{wild}</span><span class="where">{scope}</span></summary>
 <div class="body">"###,
         open = if open { " open" } else { "" },
         id = f.id,
@@ -775,6 +815,7 @@ fn finding(h: &mut String, f: &Finding, open: bool, marks: Option<&Marks>, accep
         scope = esc(&scope_text(f)),
         needs = f.upgrade.as_ref().map(|u| format!(r###" <span class="tag plan">{}</span>"###, esc(&u.needs))).unwrap_or_default(),
         new = if marked { r###" <span class="tag new">New</span>"### } else { "" },
+        wild = if seen.is_empty() { "" } else { r###" <span class="tag incident">Seen in the wild</span>"### },
     );
     if !f.note.is_empty() {
         let _ = write!(h, r###"<div class="wide"><p class="note">{}</p></div>"###, rich(&f.note));
@@ -827,6 +868,20 @@ fn finding(h: &mut String, f: &Finding, open: bool, marks: Option<&Marks>, accep
             let _ = write!(h, r###"<p class="muted">{} more could not be assessed.</p>"###, f.unknown);
         }
         h.push_str("</div>");
+    }
+    if !seen.is_empty() {
+        h.push_str(r###"<div class="wide"><h4>Seen in the wild</h4><ul class="refs">"###);
+        for (i, rel) in &seen {
+            let _ = write!(
+                h,
+                "<li><strong>{}</strong> ({}): {} {}</li>",
+                esc(i.name),
+                esc(i.date),
+                rich(rel),
+                i.sources.first().map(|u| link(u, "Source")).unwrap_or_default()
+            );
+        }
+        h.push_str("</ul></div>");
     }
     let _ = write!(h, r###"<div class="wide"><h4>Reference</h4><ul class="refs">"###);
     for r in f.refs {
@@ -1689,6 +1744,75 @@ mod tests {
         assert!(html.contains(r#"<span class="tag accepted">Accepted</span>"#));
         // Without the accept file nothing is marked.
         assert_eq!(render(&snap, &audit, &Meta::default()).matches(r#"class="tag accepted""#).count(), 0);
+    }
+
+    /// The `<details>` of one finding.
+    fn finding_html<'a>(html: &'a str, id: &str) -> &'a str {
+        let start = html.find(&format!(r#"id="f-{id}""#)).unwrap();
+        &html[start..start + html[start..].find("</details>").unwrap()]
+    }
+
+    /// The incident panel, up to the end of the Overview.
+    fn incident_panel(html: &str) -> Option<&str> {
+        let start = html.find(r#"<div class="card panel" id="incidents">"#)?;
+        Some(&html[start..start + html[start..].find("</section>").unwrap()])
+    }
+
+    #[test]
+    fn incidents_are_shown_for_failing_checks_only() {
+        let snap = crate::demo::snapshot();
+        let audit = crate::checks::run(&snap);
+        let html = render(&snap, &audit, &Meta::default());
+        let chip = r#"<span class="tag incident">Seen in the wild</span>"#;
+        for f in &audit.findings {
+            let mapped = crate::incidents::for_check(f.id).next().is_some();
+            let shown = finding_html(&html, f.id).contains(chip);
+            assert_eq!(shown, mapped && f.status == Status::Fail, "{} ({:?})", f.id, f.status);
+        }
+        for id in ["ACT-001", "ACT-002", "ACT-004", "ACT-005"] {
+            assert!(finding_html(&html, id).contains(chip), "the demo shows {id} failing with its incident");
+        }
+        let panel = incident_panel(&html).expect("the demo has an incident panel");
+        for i in crate::incidents::INCIDENTS {
+            assert!(panel.contains(&format!(r#"id="i-{}""#, i.id)), "{}", i.id);
+        }
+        assert!(panel.contains(r##"<a href="#f-ACT-004" data-open="f-ACT-004">ACT-004</a>"##));
+        // It prints: the PDF variant has it too, and no print rule hides it.
+        assert!(incident_panel(&render(&snap, &audit, &Meta { for_pdf: true, ..Default::default() })).is_some());
+        let print = &CSS[CSS.find("@media print").unwrap()..];
+        assert!(print.contains(".incidents > li { break-inside: avoid"));
+
+        // Nothing mapped failing: no chip and no panel.
+        let mut clear = audit.clone();
+        for f in clear.findings.iter_mut().filter(|f| crate::incidents::for_check(f.id).next().is_some()) {
+            f.status = Status::Pass;
+            f.items.clear();
+        }
+        let html = render(&snap, &clear, &Meta::default());
+        assert!(incident_panel(&html).is_none() && !html.contains(chip) && !html.contains(r#"id="incidents""#));
+    }
+
+    #[test]
+    fn accepted_findings_keep_the_chip_but_leave_the_panel() {
+        let snap = crate::demo::snapshot();
+        let audit = crate::checks::run(&snap);
+        let act001 = audit.findings.iter().find(|f| f.id == "ACT-001").unwrap();
+        let entries: Vec<_> = act001
+            .items
+            .iter()
+            .map(|i| serde_json::json!({"check": "ACT-001", "repo": i.repo, "item": i.name, "reason": "Reviewed."}))
+            .collect();
+        let file = crate::accept::parse(&serde_json::json!({ "accepted": entries }).to_string(), "accept.json").unwrap();
+        let today = crate::dates::parse_days("2026-11-22").unwrap();
+        let acceptance = crate::accept::apply(&audit, &file, today);
+        assert!(acceptance.fully_accepted(act001));
+        let html = render(&snap, &audit, &Meta { acceptance: Some(&acceptance), ..Default::default() });
+        assert!(finding_html(&html, "ACT-001").contains(r#"<span class="tag incident">Seen in the wild</span>"#));
+        let panel = incident_panel(&html).unwrap();
+        // PostHog maps to ACT-001 alone; tj-actions/changed-files is still there through ACT-004.
+        assert!(!panel.contains(r#"id="i-posthog-shai-hulud""#));
+        assert!(panel.contains(r#"id="i-tj-actions-changed-files""#));
+        assert!(!panel.contains("f-ACT-001"));
     }
 
     #[test]

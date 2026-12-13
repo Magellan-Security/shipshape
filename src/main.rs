@@ -11,6 +11,7 @@ mod dates;
 mod demo;
 mod export;
 mod github;
+mod incidents;
 mod model;
 mod pdf;
 mod report;
@@ -110,6 +111,9 @@ enum Cmd {
         /// Print as a Markdown table
         #[arg(long)]
         markdown: bool,
+        /// List the public incidents mapped to checks instead, as Markdown (docs/incidents.md)
+        #[arg(long)]
+        incidents: bool,
     },
 }
 
@@ -218,8 +222,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             checks::add_derived_gaps(&mut snap);
             finish(&snap, &out, None, false, None)
         }
-        Cmd::Checks { markdown } => {
-            ignore_broken_pipe(print_stdout(&list_checks(markdown))).context("could not write the list of checks")?;
+        Cmd::Checks { markdown, incidents } => {
+            let text = if incidents { incidents::markdown() } else { list_checks(markdown) };
+            ignore_broken_pipe(print_stdout(&text)).context("could not write the list of checks")?;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -377,7 +382,11 @@ fn findings_json(
             checks::Hidden::Unverified => serde_json::json!({"count": null, "verified": false}),
         }),
         "gaps": snap.gaps,
-        "findings": audit.findings,
+        "findings": audit.findings.iter().map(|f| {
+            let mut v = serde_json::json!(f);
+            v["incidents"] = serde_json::json!(incidents::ids(f));
+            v
+        }).collect::<Vec<_>>(),
         "baseline": delta,
         "acceptance": acceptance.map(accept::Acceptance::to_json),
     })

@@ -31,5 +31,7 @@ jobs:
         run: cargo test --locked
       - name: The check list in docs/ is current
         run: cargo run --quiet --locked -- checks --markdown | diff - docs/checks.md
+      - name: The incident list in docs/ is current
+        run: cargo run --quiet --locked -- checks --incidents --markdown | diff - docs/incidents.md
       - name: The demo report renders
         run: cargo run --quiet --locked -- demo --no-open --quiet --out /tmp/demo

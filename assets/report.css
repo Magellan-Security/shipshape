@@ -228,6 +228,15 @@ a.tile:hover { border-color: var(--accent); text-decoration: none; }
 .tag.new { color: var(--high); background: var(--surface-2); margin-left: 8px; }
 .tag.accepted { color: var(--good); background: var(--surface-2); margin-left: 8px; }
 .tag.expired { color: var(--medium); background: var(--surface-2); margin-left: 8px; }
+.tag.incident { color: var(--accent-ink); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border); margin-left: 8px; }
+#incidents { margin-top: 16px; }
+#incidents > p { font-size: 13px; margin: 0 0 4px; }
+.incidents { list-style: none; margin: 0; padding: 0; }
+.incidents > li { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 12px; padding: 12px 0; border-top: 1px solid var(--border); font-size: 14px; }
+.incidents > li:first-child { border-top: 0; }
+.incidents .when { font: 12px var(--mono); color: var(--muted); padding-top: 2px; }
+.incidents .checks { font: 12px var(--mono); margin-left: 6px; }
+.incidents p { margin: 4px 0; color: var(--ink-2); }
 .accepted-note { display: block; color: var(--muted); font-size: 13px; }
 #since { margin-top: 16px; }
 #since h4 { margin: 16px 0 4px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-weight: 600; }
@@ -304,6 +313,7 @@ footer details summary { cursor: pointer; }
   .first .n { grid-column: 2; grid-row: 1; text-align: right; white-space: normal; }
   #since .pill { min-width: 0; }
   .finding .title .tag.plan { white-space: normal; display: inline; }
+  .incidents > li { grid-template-columns: minmax(0, 1fr); gap: 2px; }
 }
 
 /* Phones and narrow windows, on screen only (the 720px block above also applies to the A4 print
@@ -356,6 +366,7 @@ footer details summary { cursor: pointer; }
   .finding .body > :first-child { break-before: avoid; }
   .finding .body > .wide:first-child + div, .finding .body > .wide:first-child + .wide { break-before: avoid; }
   .body > div { break-inside: avoid; }
+  .incidents > li { break-inside: avoid; padding: 8px 0; }
   :root, :root[data-theme], :root:not([data-theme="light"]) {
     --bg: #fff; --surface: #fff; --surface-2: #f0f3f9; --ink: #0f1730; --ink-2: #414b68; --muted: #5d6783;
     --border: #dfe4ef; --accent: #2f4be0; --accent-ink: #2440c8; --accent-soft: #e8ecff;
