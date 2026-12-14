@@ -1261,22 +1261,35 @@ mod tests {
     }
 
     #[test]
-    fn readme_check_count_matches_the_registry() {
-        const README: &str = include_str!("../../README.md");
+    fn stated_check_and_area_counts_match_the_registry() {
         let n = all().len().to_string();
-        // Every "runs N checks" in the README, by its number.
-        let stated: Vec<&str> = README
-            .split("runs ")
-            .skip(1)
-            .filter_map(|rest| rest.split_once(" checks").map(|(num, _)| num))
-            .filter(|num| !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()))
-            .collect();
-        assert!(
-            !stated.is_empty() && stated.iter().all(|s| *s == n),
-            "README.md should say \"runs {n} checks\" ({n} checks are registered in checks::all()), \
-             but it says {:?}. Update the number in README.md.",
-            stated.iter().map(|s| format!("runs {s} checks")).collect::<Vec<_>>(),
-        );
+        let areas = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"]
+            [Category::ALL.len()];
+        let pages = [("README.md", include_str!("../../README.md")), ("site/index.html", include_str!("../../site/index.html"))];
+        for (path, text) in pages {
+            // Every "N checks", wherever it stands ("runs N checks", "N checks in seven areas").
+            let checks: Vec<&str> = text
+                .match_indices(" checks")
+                .filter_map(|(at, _)| {
+                    let before = &text[..at];
+                    let start = before.rfind(|c: char| !c.is_ascii_digit()).map_or(0, |i| i + 1);
+                    (start < at).then(|| &text[start..at])
+                })
+                .collect();
+            assert!(
+                !checks.is_empty() && checks.iter().all(|s| *s == n),
+                "{path} should say \"{n} checks\" wherever it gives a count ({n} checks are registered in \
+                 checks::all()), but it says {checks:?}. Update every count in {path}."
+            );
+            // Every "checks in <number> areas".
+            let stated: Vec<&str> =
+                text.split("checks in ").skip(1).filter_map(|rest| rest.split_once(" areas").map(|(word, _)| word)).collect();
+            assert!(
+                stated.iter().all(|s| *s == areas),
+                "{path} should say \"{areas} areas\" ({} in Category::ALL), but it says {stated:?}",
+                Category::ALL.len()
+            );
+        }
     }
 
     #[test]

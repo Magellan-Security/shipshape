@@ -5,19 +5,20 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
-<meta name="description" content="Shipshape is a free, open-source, read-only security audit of a GitHub organization. See a sample report for a fictional organization in your browser, no install needed.">
+<meta name="description" content="Shipshape is a free, open-source, read-only security audit of a GitHub organization: 66 checks, attack paths and one self-contained HTML report. See a sample report for a fictional organization in your browser, no install needed.">
 <title>Shipshape: a read-only GitHub organization audit</title>
 <link rel="stylesheet" href="site.css">
 </head>
 <body>
 <main>
   <p class="brand"><svg viewBox="0 0 32 32" fill="none" aria-hidden="true"><path d="M16 3v17M16 5l9 13H16M14 8l-7 10h7" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/><path d="M4 22h24l-3.2 5.2a2 2 0 0 1-1.7.8H8.9a2 2 0 0 1-1.7-.8L4 22Z" fill="currentColor"/></svg>Shipshape</p>
-  <h1>A read-only security audit of a GitHub organization</h1>
+  <h1>A read-only security audit of your GitHub organization</h1>
   <p class="lead">One command reads your organization's settings, people, repositories, workflows,
-  apps, keys and webhooks through the GitHub API, runs its checks, and writes one self-contained
+  apps, keys and webhooks through the GitHub API, runs 66 checks, and writes one self-contained
   HTML report that says what to fix first and how. It never writes to GitHub.</p>
 
-  <p><a class="cta" href="demo/">Open the sample report</a></p>
+  <p class="actions"><a class="cta" href="demo/">Open the sample report</a>
+  <a class="secondary" href="https://github.com/Magellan-Security/shipshape">Source on GitHub</a></p>
   <p class="note">The sample is the report for <strong>a fictional organization</strong> that
   Shipshape ships for its demo. Its people, repositories and alerts are made up. The
   organization, its people and the publishers of its third-party actions use logins GitHub cannot
@@ -33,9 +34,31 @@
 shipshape demo           # the same fictional organization, no sign-in needed
 gh auth login            # skip if `gh auth status` shows you signed in
 shipshape scan your-org  # your organization's login</code></pre>
-  <p>The report is written to your disk and opens in your browser. Nothing is uploaded anywhere.</p>
+  <p>The report is written to your disk and opens in your browser. Nothing is uploaded anywhere.
+  Without Rust, <a href="https://github.com/Magellan-Security/shipshape#install">build it with
+  Docker or Homebrew</a>.</p>
 
-  <p class="links"><a href="https://github.com/Magellan-Security/shipshape">Source, checks and documentation on GitHub</a></p>
+  <h2>What you get</h2>
+  <ul class="features">
+    <li><strong>66 checks in seven areas</strong>, from two-factor and branch protection to
+    workflow injection and self-hosted runners. Each finding says what is wrong, why it matters,
+    what is affected and how to fix it, and links to its entry in the
+    <a href="https://github.com/Magellan-Security/shipshape/blob/main/docs/checks.md">check catalogue</a>.</li>
+    <li><strong>Attack paths</strong>: where separate findings add up to one route an attacker
+    could take, with the fixes that close it.
+    <a href="https://github.com/Magellan-Security/shipshape/blob/main/docs/attack-paths.md">How they work</a>.</li>
+    <li><strong>Seen in the wild</strong>: a failing check whose pattern played a part in a public
+    supply-chain incident is marked, with the incident's sources.
+    <a href="https://github.com/Magellan-Security/shipshape/blob/main/docs/incidents.md">The incidents</a>.</li>
+    <li><strong>SARIF for GitHub code scanning</strong> and <strong>a GitHub Action</strong> that
+    writes a job summary and can fail only on what is new or worse than the last passing run.
+    <a href="https://github.com/Magellan-Security/shipshape/blob/main/docs/github-action.md">Details</a>.</li>
+    <li><strong>Token links</strong>: <code>shipshape token your-org</code> prints a link to
+    GitHub's token page with read-only permissions filled in, and the report says which permission
+    would fill each gap in what it could read.</li>
+    <li><strong>Honest about gaps</strong>: what could not be read is marked not assessed and listed
+    under Coverage, never counted as a pass.</li>
+  </ul>
 </main>
 <footer>
   <p>Shipshape is open source under the Apache-2.0 licence, from <a href="https://www.magellansec.com">Magellan Security</a>.</p>

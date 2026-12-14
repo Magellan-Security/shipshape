@@ -53,6 +53,8 @@ tests/cli.rs       end-to-end tests of the built binary
 docs/checks.md     generated: `cargo run -- checks --markdown`
 docs/incidents.md  generated: `cargo run -- checks --incidents --markdown`
 docs/attack-paths.md  the attack path rules; a test checks it names every rule
+docs/github-action.md  the GitHub Action and code scanning in detail (README has the short form)
+docs/report.png    README screenshot of the demo, light, 1360 px wide (report-dark.png: dark)
 Dockerfile         container build from source (distroless, non-root); smoke-tested in CI
 Formula/           HEAD-only Homebrew formula; the repository is its own tap
 site/              the GitHub Pages landing page; site/build.sh adds the demo report (pages.yml)
