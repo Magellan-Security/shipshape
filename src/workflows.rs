@@ -1549,6 +1549,18 @@ fn mentions(value: &str, word: &str) -> bool {
     value.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).any(|w| w == word)
 }
 
+/// True when a workflow calls the reusable workflow at `path` (`.github/workflows/build.yml`) in
+/// its own repository: `uses: ./.github/workflows/build.yml`. Line by line, so it may also match
+/// such a line where it does not run, which only ever makes a caller of more workflows.
+pub fn calls_local_workflow(text: &str, path: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        let line = line.strip_prefix("- ").map_or(line, str::trim_start);
+        line.strip_prefix("uses:")
+            .is_some_and(|v| unquote(strip_comment(v.trim()).trim_end().trim_end_matches(',')).strip_prefix("./") == Some(path))
+    })
+}
+
 fn parse_uses(value: &str) -> Option<Uses> {
     // A trailing comma is left over from a JSON-style mapping.
     let v = unquote(strip_comment(value).trim_end_matches(','));
@@ -2449,6 +2461,17 @@ fn scan_expressions(content: &str, line_no: usize, a: &mut Analysis, st: &mut St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_calls_to_a_reusable_workflow_in_the_same_repository() {
+        let caller =
+            "jobs:\n  a:\n    uses: ./.github/workflows/build.yml\n  b:\n    steps:\n      - uses: \"./.github/workflows/lint.yml\" # x\n";
+        assert!(calls_local_workflow(caller, ".github/workflows/build.yml"));
+        assert!(calls_local_workflow(caller, ".github/workflows/lint.yml"));
+        assert!(!calls_local_workflow(caller, ".github/workflows/Build.yml"), "paths keep their case");
+        assert!(!calls_local_workflow(caller, ".github/workflows/build"));
+        assert!(!calls_local_workflow("uses: octo/x/.github/workflows/build.yml@v1\n", ".github/workflows/build.yml"));
+    }
 
     #[test]
     fn json_style_detects_flow_documents() {

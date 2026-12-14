@@ -10,8 +10,14 @@
 //! (schema v0.0.3); this reads v0.0.2 and v0.0.3.
 //!
 //! This is not a YAML parser: it reads the block layout the extension writes, and anything else
-//! (flow collections other than `[]` and `{}`, anchors, tags, escapes, an unknown key) makes the
-//! whole file unreadable rather than half read. An unreadable lockfile is unknown, never a pin.
+//! (flow collections other than `[]` and `{}`, anchors, tags, escapes, multi-line scalars, an
+//! unknown key) makes the whole file unreadable rather than half read. On what it reads it
+//! applies the checks of the format's own parser (`go/pkg/lockfile` in `github/actions-lockfile`):
+//! the pin and digest patterns, required fields, positive integer ids, `hostname` only in v0.0.3
+//! and only as `github.com` or a GHE.com tenant, a ref that matches its key, safe workflow paths,
+//! no cycle in `uses`, and keys that differ only in case only with equal entries. It is stricter
+//! in places (a plain `null` value, an id not in plain decimal digits) and is meant never to be
+//! looser. An unreadable lockfile is unknown, never a pin.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -109,9 +115,14 @@ fn workflow_path(p: &str) -> bool {
     !p.is_empty() && !p.starts_with('/') && !p.chars().any(|c| c.is_control() || c == '\\' || c == ':') && !p.split('/').any(|s| s == "..")
 }
 
+/// What YAML reads a plain scalar as null: a lockfile string is never one.
+fn null(s: &str) -> bool {
+    matches!(s, "~" | "null" | "Null" | "NULL")
+}
+
 /// One scalar at the start of `s`, and what follows it. Quoted scalars may not span lines or
-/// hold escapes; a plain one ends at ` #` or, as a key, at `: `.
-fn scalar(s: &str, key: bool) -> Option<(String, &str)> {
+/// hold escapes; a plain one ends at ` #` or, as a key, at `: `, and may not be null.
+fn scalar(s: &str, key: bool) -> Option<(Scalar, &str)> {
     if let Some(rest) = s.strip_prefix('\'') {
         let mut out = String::new();
         let mut chars = rest.char_indices();
@@ -121,7 +132,7 @@ fn scalar(s: &str, key: bool) -> Option<(String, &str)> {
                     out.push('\'');
                     chars.next();
                 } else {
-                    return Some((out, &rest[i + 1..]));
+                    return Some((Scalar { text: out, quoted: true }, &rest[i + 1..]));
                 }
             } else {
                 out.push(c);
@@ -132,17 +143,24 @@ fn scalar(s: &str, key: bool) -> Option<(String, &str)> {
     if let Some(rest) = s.strip_prefix('"') {
         let end = rest.find('"')?;
         let value = &rest[..end];
-        return (!value.contains('\\')).then(|| (value.to_string(), &rest[end + 1..]));
+        return (!value.contains('\\')).then(|| (Scalar { text: value.to_string(), quoted: true }, &rest[end + 1..]));
     }
     if s.is_empty() || s.starts_with(['[', ']', '{', '}', '&', '*', '!', '|', '>', '%', '@', '`', '#', ',', '?']) || s.starts_with("- ") {
         return None;
     }
     let end = if key { s.find(": ").or_else(|| s.ends_with(':').then(|| s.len() - 1))? } else { s.find(" #").unwrap_or(s.len()) };
     let value = s[..end].trim_end();
-    if value.is_empty() || (!key && value.contains(": ")) {
+    if value.is_empty() || null(value) || (!key && value.contains(": ")) {
         return None;
     }
-    Some((value.to_string(), &s[end..]))
+    Some((Scalar { text: value.to_string(), quoted: false }, &s[end..]))
+}
+
+/// A scalar's text, and whether it was quoted (YAML then reads it as a string, never a number).
+#[derive(Debug, PartialEq)]
+struct Scalar {
+    text: String,
+    quoted: bool,
 }
 
 /// Nothing but blanks and a comment.
@@ -152,7 +170,7 @@ fn done(rest: &str) -> bool {
 }
 
 /// A full value: a scalar with nothing after it.
-fn value(s: &str) -> Option<String> {
+fn value(s: &str) -> Option<Scalar> {
     let (v, rest) = scalar(s, false)?;
     done(rest).then_some(v)
 }
@@ -165,7 +183,7 @@ fn entry(s: &str) -> Option<(String, &str)> {
         return None;
     }
     let rest = rest.trim_start();
-    Some((k, if done(rest) { "" } else { rest }))
+    Some((k.text, if done(rest) { "" } else { rest }))
 }
 
 /// `- item` as a list item, or None.
@@ -175,7 +193,7 @@ fn item(s: &str) -> Option<&str> {
 
 /// What a key holds: a scalar on its own line, or the lines below it (none for `[]` and `{}`).
 enum Node<'a> {
-    Scalar(String),
+    Scalar(Scalar),
     /// `[]` or `{}`.
     Empty,
     Block(Vec<(usize, &'a str)>),
@@ -215,12 +233,19 @@ fn mapping<'a>(body: &Lines<'a>) -> Result<Vec<(String, Node<'a>)>, &'static str
     Ok(out)
 }
 
-/// The items of a block list: each a scalar.
+/// The items of a block list: each a scalar, all at one indent. A deeper `- x` line would be
+/// part of the item above it in YAML, not an item of its own.
 fn list(node: &Node) -> Result<Vec<String>, &'static str> {
     match node {
         Node::Empty => Ok(Vec::new()),
         Node::Scalar(_) => Err(UNREAD_FORMAT),
-        Node::Block(lines) => lines.iter().map(|(_, l)| item(l).and_then(value).ok_or(UNREAD_FORMAT)).collect(),
+        Node::Block(lines) => {
+            let indent = lines.first().map_or(0, |(n, _)| *n);
+            lines
+                .iter()
+                .map(|(n, l)| if *n == indent { item(l).and_then(value).map(|v| v.text) } else { None }.ok_or(UNREAD_FORMAT))
+                .collect()
+        }
     }
 }
 
@@ -249,7 +274,7 @@ pub fn parse(text: &str) -> Result<ActionsLock, &'static str> {
     let (mut version, mut workflows, mut deps) = (None, BTreeMap::new(), BTreeMap::new());
     for (key, node) in mapping(&lines)? {
         match (key.as_str(), node) {
-            ("version", Node::Scalar(v)) => version = Some(v),
+            ("version", Node::Scalar(v)) => version = Some(v.text),
             ("workflows", Node::Block(body)) => {
                 for (path, node) in mapping(&body)? {
                     let pins: Vec<String> = list(&node)?.iter().map(|p| pin(p).ok_or(UNREAD_ENTRY)).collect::<Result<_, _>>()?;
@@ -263,9 +288,14 @@ pub fn parse(text: &str) -> Result<ActionsLock, &'static str> {
                 for (key, node) in mapping(&body)? {
                     let Node::Block(fields) = node else { return Err(UNREAD_FORMAT) };
                     let key = pin(&key).ok_or(UNREAD_ENTRY)?;
-                    if deps.insert(key, dependency(&fields)?).is_some() {
-                        // Two spellings of one key.
-                        return Err(UNREAD_ENTRY);
+                    let dep = dependency(&fields)?;
+                    match deps.get(&key) {
+                        // Two spellings of one key: the format takes them as one when the entries agree.
+                        Some(seen) if *seen != dep => return Err(UNREAD_ENTRY),
+                        Some(_) => {}
+                        None => {
+                            deps.insert(key, dep);
+                        }
                     }
                 }
             }
@@ -278,19 +308,24 @@ pub fn parse(text: &str) -> Result<ActionsLock, &'static str> {
         None => return Err(UNREAD_FORMAT),
         Some(_) => return Err(UNREAD_VERSION),
     }
+    let v2 = version.as_deref() == Some("v0.0.2");
+    if cycle(&deps) {
+        return Err(UNREAD_ENTRY);
+    }
     let mut commits = BTreeMap::new();
     for (key, dep) in &deps {
-        let f = |name: &str| dep.get(name).map(String::as_str);
-        let (Some(reference), Some(commit), Some(owner_id), Some(repo_id)) = (f("ref"), f("commit"), f("owner_id"), f("repo_id")) else {
+        let f = |name: &str| dep.fields.get(name).map(String::as_str);
+        // The ids were checked to be positive integers when read.
+        let (Some(reference), Some(commit), Some(_), Some(_)) = (f("ref"), f("commit"), f("owner_id"), f("repo_id")) else {
             return Err(UNREAD_ENTRY);
         };
-        let positive = |n: &str| n.parse::<i64>().is_ok_and(|n| n > 0);
         let commit = digest(commit).ok_or(UNREAD_ENTRY)?;
         let key_ref = key.split_once('@').map_or("", |(_, r)| r);
         // The ref matches the key's, or the key is the commit itself.
         let matches = if full_sha(key_ref) { key_ref.eq_ignore_ascii_case(&commit) } else { reference == key_ref };
-        let host = f("hostname").is_none_or(|h| h == "github.com" || ghe_tenant(h));
-        if !positive(owner_id) || !positive(repo_id) || reference.is_empty() || !matches || !host {
+        // v0.0.2 has no `hostname`.
+        let host = f("hostname").is_none_or(|h| !v2 && (h == "github.com" || ghe_tenant(h)));
+        if reference.is_empty() || !matches || !host {
             return Err(UNREAD_ENTRY);
         }
         if workflows.values().any(|pins: &Vec<String>| pins.contains(key)) {
@@ -300,23 +335,66 @@ pub fn parse(text: &str) -> Result<ActionsLock, &'static str> {
     Ok(ActionsLock { workflows, commits })
 }
 
-/// The scalar fields of one `dependencies` entry. Its `uses:` list is checked and dropped.
-fn dependency(lines: &Lines) -> Result<BTreeMap<String, String>, &'static str> {
-    let mut out = BTreeMap::new();
+/// One `dependencies` entry: its scalar fields, and the pins its `uses:` list names. Neither
+/// leaves this module but the commit.
+#[derive(Debug, Default, PartialEq)]
+struct Dep {
+    fields: BTreeMap<String, String>,
+    uses: Vec<String>,
+}
+
+fn dependency(lines: &Lines) -> Result<Dep, &'static str> {
+    let mut out = Dep::default();
     for (key, node) in mapping(lines)? {
         match (key.as_str(), node) {
-            ("uses", node) => {
-                if list(&node)?.iter().any(|u| pin(u).is_none()) {
-                    return Err(UNREAD_ENTRY);
-                }
+            ("uses", node) => out.uses = list(&node)?.iter().map(|u| pin(u).ok_or(UNREAD_ENTRY)).collect::<Result<_, _>>()?,
+            ("hostname" | "ref" | "commit", Node::Scalar(v)) => {
+                out.fields.insert(key, v.text);
             }
-            ("hostname" | "ref" | "commit" | "owner_id" | "repo_id", Node::Scalar(v)) => {
-                out.insert(key, v);
+            // A positive integer in plain decimal digits: a quoted id is a string, which the format
+            // refuses, and YAML reads `010` or `0x10` in another base.
+            ("owner_id" | "repo_id", Node::Scalar(v))
+                if !v.quoted && !v.text.starts_with('0') && v.text.bytes().all(|b| b.is_ascii_digit()) && v.text.parse::<i64>().is_ok() =>
+            {
+                out.fields.insert(key, v.text);
             }
             _ => return Err(UNREAD_ENTRY),
         }
     }
     Ok(out)
+}
+
+/// True when the `uses:` lists loop back on themselves, which the format refuses. Depth-first,
+/// with its own stack: a crafted file may chain thousands of entries.
+fn cycle(deps: &BTreeMap<String, Dep>) -> bool {
+    // On the current path (false) or done (true).
+    let mut state: BTreeMap<&str, bool> = BTreeMap::new();
+    for start in deps.keys() {
+        if state.contains_key(start.as_str()) {
+            continue;
+        }
+        state.insert(start, false);
+        // Each entry on the path, and how many of its `uses` have been followed.
+        let mut path: Vec<(&str, usize)> = vec![(start, 0)];
+        while let Some((key, next)) = path.last_mut() {
+            let uses = deps.get(*key).map_or(&[][..], |d| &d.uses[..]);
+            let Some(used) = uses.get(*next) else {
+                state.insert(key, true);
+                path.pop();
+                continue;
+            };
+            *next += 1;
+            match state.get(used.as_str()) {
+                Some(false) => return true,
+                Some(true) => {}
+                None => {
+                    state.insert(used, false);
+                    path.push((used, 0));
+                }
+            }
+        }
+    }
+    false
 }
 
 /// A lowercase GHE.com tenant host name, `octocorp.ghe.com`.
@@ -375,6 +453,17 @@ mod tests {
         let sha = format!("version: v0.0.3\nworkflows:\n  w.yml:\n    - vendor_fictional/x@{A}\ndependencies:\n  vendor_fictional/x@{A}:\n    ref: v2\n    commit: sha1-{A}\n    owner_id: 1\n    repo_id: 2\n    hostname: github.com\n");
         assert_eq!(parse(&sha).unwrap().lookup("w.yml", "vendor_fictional/x", A), Locked::Commit(A));
         assert!(parse("version: v0.0.3\n").unwrap().workflows.is_empty());
+        // Two spellings of one key with equal entries are one entry to the format.
+        let twice = written().replace(
+            "    'vendor_fictional/stale@v1':",
+            &format!("    'VENDOR_fictional/Helper@v1':\n        ref: 'v1'\n        commit: 'SHA1-{}'\n        owner_id: 5\n        repo_id: 6\n    'vendor_fictional/stale@v1':", B.to_uppercase()),
+        );
+        assert_eq!(parse(&twice).unwrap().lookup(".github/workflows/ci.yml", "vendor_fictional/helper", "v1"), Locked::Commit(B));
+        // A `uses` chain that does not loop, and a v0.0.2 file, which has no hostname.
+        let chain = written()
+            .replace("        repo_id: 7\n", "        repo_id: 7\n        uses:\n            - 'vendor_fictional/deploy@v3.1.0'\n");
+        assert_eq!(parse(&chain).unwrap().commits.len(), 2);
+        assert!(parse(&written().replace("'v0.0.3'", "v0.0.2")).is_ok());
         assert!(parse("version: v0.0.3\nworkflows: {}\ndependencies: {}\n").unwrap().commits.is_empty());
     }
 
@@ -403,7 +492,42 @@ mod tests {
             ("a workflow path out of the repository", good.replace("'.github/workflows/empty.yml'", "'../x.yml'")),
             ("a host that is not GitHub", good.replace("        repo_id: 6\n", "        repo_id: 6\n        hostname: 'evil.example'\n")),
             ("a duplicate key", good.replace("'vendor_fictional/stale@v1'", "'vendor_fictional/helper@v1'")),
-            ("two spellings of one key", good.replace("'vendor_fictional/stale@v1'", "'VENDOR_fictional/helper@v1'")),
+            (
+                "two spellings of one key with different entries",
+                good.replace("'vendor_fictional/stale@v1'", "'VENDOR_fictional/helper@v1'"),
+            ),
+            (
+                "a hostname in v0.0.2",
+                good.replace("'v0.0.3'", "v0.0.2").replace("        repo_id: 6\n", "        repo_id: 6\n        hostname: github.com\n"),
+            ),
+            ("a quoted id", good.replace("owner_id: 5\n        repo_id: 6", "owner_id: '5'\n        repo_id: 6")),
+            ("a double-quoted id", good.replace("repo_id: 197814629", "repo_id: \"197814629\"")),
+            ("an id that is not an integer", good.replace("owner_id: 44036562", "owner_id: 4.5")),
+            ("an id with a sign", good.replace("owner_id: 44036562", "owner_id: +44036562")),
+            ("an id YAML reads as octal", good.replace("owner_id: 44036562", "owner_id: 010")),
+            ("an id YAML reads as hexadecimal", good.replace("owner_id: 44036562", "owner_id: 0x10")),
+            ("a null ref", good.replace("ref: 'v1'", "ref: null")),
+            ("a null ref written as ~", good.replace("ref: 'v1'", "ref: ~")),
+            ("a null workflow path", good.replace("'.github/workflows/empty.yml'", "~")),
+            (
+                "an item deeper than the one above it, which YAML folds into it",
+                good.replace(
+                    "        - 'vendor_fictional/helper@v1'\n    '.github",
+                    "          - 'vendor_fictional/helper@v1'\n    '.github",
+                ),
+            ),
+            (
+                "an item shallower than the one above it",
+                good.replace("        - 'vendor_fictional/helper@v1'\n    '.github", "      - 'vendor_fictional/helper@v1'\n    '.github"),
+            ),
+            (
+                "a uses cycle",
+                good.replace("        repo_id: 6\n", "        repo_id: 6\n        uses:\n            - 'vendor_fictional/deploy@v3.1.0'\n"),
+            ),
+            (
+                "an entry that uses itself",
+                good.replace("        repo_id: 6\n", "        repo_id: 6\n        uses:\n          - vendor_fictional/helper@v1\n"),
+            ),
             ("a flow mapping", good.replace("        ref: 'v1'\n        commit: 'SHA1", "        ref: {a: 1}\n        commit: 'SHA1")),
             ("an anchor", good.replace("'.github/workflows/ci.yml':", "'.github/workflows/ci.yml': &a")),
             ("an alias", good.replace("'.github/workflows/empty.yml': []", "'.github/workflows/empty.yml': *a")),
@@ -417,6 +541,9 @@ mod tests {
         for (name, text) in cases {
             assert!(parse(&text).is_err(), "{name}: {:?}", parse(&text));
         }
+        // Plain, the over-indented item is one scalar: `a/b@v1 - c/d@v2`, not two pins.
+        let folded = format!("version: v0.0.3\nworkflows:\n  w.yml:\n    - vendor_fictional/a@v1\n      - vendor_fictional/b@v1\ndependencies:\n  vendor_fictional/a@v1:\n    ref: v1\n    commit: sha1-{A}\n    owner_id: 1\n    repo_id: 2\n");
+        assert_eq!(parse(&folded).map(|_| ()), Err(UNREAD_FORMAT));
         // The reasons never quote the file.
         assert_eq!(parse("version: '<b>'\n"), Err(UNREAD_VERSION));
     }

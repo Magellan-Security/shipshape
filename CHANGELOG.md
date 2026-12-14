@@ -122,7 +122,8 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   action references and the commits they are locked to. ACT-004 no longer lists a third-party
   action that the lockfile locks for its workflow (container images and reusable workflow calls
   are not locked and stay listed), and ACT-001 judges a locked `actions/checkout` by its locked
-  commit instead of assuming the worst. A lockfile that cannot be read, or that a snapshot from
+  commit instead of assuming the worst (but not in a workflow left out of the lockfile that an
+  onboarded workflow calls). A lockfile that cannot be read, or that a snapshot from
   an older Shipshape does not hold, counts as unknown, not as a pin, and is listed under
   Coverage. The demo's `api` repository has one.
 

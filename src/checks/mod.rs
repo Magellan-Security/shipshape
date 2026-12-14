@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::dates;
 use crate::lockfile::{Lock, Locked};
 use crate::model::{Gap, Repo, Snapshot, WorkflowFile};
-use crate::workflows::{analyze, analyze_with, json_style, Analysis};
+use crate::workflows::{analyze, analyze_with, calls_local_workflow, json_style, Analysis};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -743,6 +743,14 @@ pub(crate) fn hidden_private_demo(classic: bool) -> Snapshot {
 /// workflow dependency lockfile makes it run, where it locks it.
 fn analyze_file(r: &Repo, f: &WorkflowFile) -> Analysis {
     match Lock::of(r) {
+        // Not onboarded itself, but called by a workflow that is: GitHub does not document which
+        // commits it then runs, so no release of actions/checkout is counted on.
+        Lock::Read(lock)
+            if !lock.workflows.contains_key(&f.path)
+                && r.workflows.iter().flatten().any(|w| lock.workflows.contains_key(&w.path) && calls_local_workflow(&w.text, &f.path)) =>
+        {
+            analyze_with(&f.text, &|_| None)
+        }
         Lock::Read(lock) => analyze_with(&f.text, &|reference| match lock.lookup(&f.path, "actions/checkout", reference) {
             Locked::NotOnboarded => Some(reference.to_string()),
             Locked::Commit(commit) => Some(commit.to_string()),
