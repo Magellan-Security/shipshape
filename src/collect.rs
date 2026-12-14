@@ -3,7 +3,7 @@
 //! Every call here is a read. Anything that cannot be read becomes a `Gap`,
 //! which the report lists under "Coverage" instead of guessing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -28,8 +28,8 @@ const ALERT_LIMIT: usize = 5000;
 /// The rules that apply to one branch are read up to this many.
 const BRANCH_RULES_LIMIT: usize = 1000;
 /// At most this many action repositories are looked up per scan for ACT-018 (50 to a GraphQL
-/// query), and this many commit-pinned actions have their release tags read for ACT-017; the
-/// most used first. The rest are listed under Coverage as not read.
+/// query), and this many actions have their release tags read for ACT-017 (for commit pins and
+/// moving short tags); the most used first. The rest are listed under Coverage as not read.
 const ACTION_REPO_LIMIT: usize = 1000;
 const ACTION_TAG_LIMIT: usize = 100;
 
@@ -582,6 +582,21 @@ fn files_from(node: &Value) -> Files {
         dependabot_yml: has(&["dep1", "dep2"]),
         renovate: Some(has(&["ren1", "ren2", "ren3", "ren4", "ren5", "ren6", "ren7", "ren8", "ren9", "ren10"])),
         actions_lock: Some(workflows.is_some_and(|w| w.iter().any(|e| s(e, "name").eq_ignore_ascii_case("actions.lock")))),
+        lockfile: None,
+    }
+}
+
+/// The workflow dependency lockfile in a `FILES_QUERY` answer: None when there is none, and why
+/// not when it could not be read. Only what [`crate::lockfile::parse`] keeps is kept.
+fn lockfile_from(node: &Value) -> Option<Result<ActionsLock, &'static str>> {
+    let entries = node["workflows"]["entries"].as_array()?;
+    let found: Vec<&Value> = entries.iter().filter(|e| s(e, "name").eq_ignore_ascii_case("actions.lock")).collect();
+    let file = found.iter().find(|e| s(e, "name") == "actions.lock" && s(e, "type") == "blob");
+    match file {
+        _ if found.is_empty() => None,
+        None => Some(Err("what is there is not a file named exactly `actions.lock`")),
+        Some(e) if e["object"]["isTruncated"].as_bool() != Some(false) => Some(Err("GitHub did not return it whole")),
+        Some(e) => Some(e["object"]["text"].as_str().ok_or("GitHub did not return it as text").and_then(crate::lockfile::parse)),
     }
 }
 
@@ -719,7 +734,19 @@ impl Collector<'_> {
         let node = &files.data["data"]["repository"];
         if files.ok() && node.is_object() {
             r.empty = node["isEmpty"].as_bool().unwrap_or(false);
-            r.files = Some(files_from(node));
+            let mut found = files_from(node);
+            match lockfile_from(node) {
+                Some(Ok(lock)) => found.lockfile = Some(lock),
+                Some(Err(why)) => self.gaps.lock().unwrap().push(Gap {
+                    area: crate::checks::AREA_LOCKFILE.into(),
+                    repo: name.clone(),
+                    status: 200,
+                    message: crate::checks::lockfile_unread(why),
+                    ..Default::default()
+                }),
+                None => {}
+            }
+            r.files = Some(found);
             let entries = node["workflows"]["entries"].as_array().cloned().unwrap_or_default();
             let files: Vec<&Value> = entries
                 .iter()
@@ -1035,10 +1062,12 @@ fn archived_answers(status: u16, data: &Value, n: usize) -> Option<Vec<ArchivedA
 
 /// ACT-017 and ACT-018: the published advisories for actions, whether each action's repository
 /// is archived, and for an action with an advisory that a workflow pins to a commit, which
-/// release tag points at that commit. Reads only public data; no permission is needed.
+/// release tag points at that commit; for one used by a short tag whose verdict turns on where
+/// the tag points now (`Supply::moves`), which full release shares the tag's commit. Reads only
+/// public data; no permission is needed.
 fn actions_supply(c: &Collector, snap: &mut Snapshot, say: &dyn Fn(&str)) {
-    use crate::actions_supply::{repo_of, tag_for_commit};
-    use crate::checks::{AREA_ACTION_ADVISORIES, AREA_ACTION_REPOS, AREA_ACTION_TAGS};
+    use crate::actions_supply::repo_of;
+    use crate::checks::{AREA_ACTION_ADVISORIES, AREA_ACTION_REPOS};
     let mut uses: Vec<(String, String, bool)> = Vec::new();
     for f in snap.repos.iter().filter(|r| r.active()).flat_map(|r| r.workflows.iter().flatten()) {
         for (_, u) in crate::workflows::analyze(&f.text).uses {
@@ -1125,14 +1154,35 @@ fn actions_supply(c: &Collector, snap: &mut Snapshot, say: &dyn Fn(&str)) {
         }
     }
 
-    // Commit pins of an action with an advisory: which release tag points at the commit.
+    // Commit pins of an action with an advisory, and short tags that may point at an affected
+    // release: one read of the action's tags answers both.
     let pins = advised_pins(&uses, snap.action_advisories.as_deref().unwrap_or_default());
+    let shorts = moving_short_tags(&uses, snap);
+    release_tags(c, &mut out, &valid, &pins, &shorts);
+    snap.action_repos = Some(out);
+    c.gaps.lock().unwrap().extend(crate::checks::unmatched_versions(snap));
+}
+
+/// Reads the tags of each action in `order` (most used first) that has commit pins or moving
+/// short tags to resolve, at most `ACTION_TAG_LIMIT` of them; a failed or cut-short read and
+/// the actions past the limit are listed under Coverage, and their tags stay unread.
+fn release_tags(
+    c: &Collector,
+    out: &mut [ActionRepo],
+    order: &[usize],
+    pins: &HashMap<String, Vec<String>>,
+    shorts: &HashMap<String, BTreeSet<String>>,
+) {
+    let note = |status: u16, message: String| {
+        let area = crate::checks::AREA_ACTION_TAGS.into();
+        c.gaps.lock().unwrap().push(Gap { area, status, message, ..Default::default() });
+    };
     let mut skipped = 0;
     let mut looked_up = 0;
-    for &i in &valid {
+    for &i in order {
         let r = &mut out[i];
-        let Some(pins) = pins.get(&r.name) else { continue };
-        if !r.note.is_empty() {
+        let (pins, shorts) = (pins.get(&r.name), shorts.get(&r.name));
+        if (pins.is_none() && shorts.is_none()) || !r.note.is_empty() {
             continue;
         }
         if looked_up == ACTION_TAG_LIMIT {
@@ -1140,21 +1190,51 @@ fn actions_supply(c: &Collector, snap: &mut Snapshot, say: &dyn Fn(&str)) {
             continue;
         }
         looked_up += 1;
+        let read_at = dates::iso(dates::now_secs());
+        // `/tags` gives each tag's commit, also for an annotated tag; `git/matching-refs` would
+        // give the tag object instead, and the releases list has no commits and no `v1`.
         let resp = c.gh.paginate(&format!("repos/{}/tags", r.name), None, ALERT_LIMIT);
         if !resp.ok() || resp.truncated {
             let why = if resp.ok() { format!("more than {ALERT_LIMIT} tags") } else { resp.message.clone() };
-            note(AREA_ACTION_TAGS, if resp.ok() { 0 } else { resp.status }, format!("`{}`: {why}", r.name));
+            note(if resp.ok() { 0 } else { resp.status }, format!("`{}`: {why}", r.name));
             continue;
         }
         let list = resp.data.as_array().map(Vec::as_slice).unwrap_or_default();
-        let tags: Vec<(&str, &str)> = list.iter().filter_map(|t| Some((t["name"].as_str()?, t["commit"]["sha"].as_str()?))).collect();
-        r.pinned_tags = Some(pins.iter().map(|sha| (sha.clone(), tag_for_commit(&tags, sha).map(str::to_string))).collect());
+        (r.pinned_tags, r.short_tags) = read_tags(list, pins, shorts);
+        r.tags_read_at = Some(read_at);
     }
     if skipped > 0 {
-        note(AREA_ACTION_TAGS, 0, format!("{skipped} actions with an advisory that a workflow pins to a commit were not looked up (release tags are read for at most {ACTION_TAG_LIMIT} in a scan, the most used first), so which release those commits are is unknown."));
+        note(0, format!("{skipped} actions with an advisory that a workflow pins to a commit or uses by a short tag were not looked up (release tags are read for at most {ACTION_TAG_LIMIT} actions in a scan, the most used first), so which release those commits and tags are is unknown."));
     }
-    snap.action_repos = Some(out);
-    c.gaps.lock().unwrap().extend(crate::checks::unmatched_versions(snap));
+}
+
+/// A pinned commit and the release tag on it, None when none is (`ActionRepo::pinned_tags`).
+type PinMap = BTreeMap<String, Option<String>>;
+/// A short tag and what it points at (`ActionRepo::short_tags`).
+type ShortMap = BTreeMap<String, crate::model::ShortTagRelease>;
+
+/// What one read of an action's tags (`repos/{repo}/tags`) says: the release tag on each
+/// pinned commit, and the full release each short tag points at. None for what was not asked.
+fn read_tags(list: &[Value], pins: Option<&Vec<String>>, shorts: Option<&BTreeSet<String>>) -> (Option<PinMap>, Option<ShortMap>) {
+    use crate::actions_supply::{release_for_short_tag, tag_for_commit};
+    let tags: Vec<(&str, &str)> = list.iter().filter_map(|t| Some((t["name"].as_str()?, t["commit"]["sha"].as_str()?))).collect();
+    let pinned = pins.map(|p| p.iter().map(|sha| (sha.clone(), tag_for_commit(&tags, sha).map(str::to_string))).collect());
+    let short = shorts.map(|s| s.iter().map(|t| (t.clone(), release_for_short_tag(&tags, t))).collect());
+    (pinned, short)
+}
+
+/// The short tags that workflows use an action by, by action repository (`repo_of`), whose
+/// verdict turns on the release the tag points at now (`Supply::moves`). Only these are looked
+/// up, to keep requests few.
+fn moving_short_tags(uses: &[(String, String, bool)], snap: &Snapshot) -> HashMap<String, BTreeSet<String>> {
+    let supply = crate::actions_supply::Supply::new(snap);
+    let mut out: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for (name, reference, pinned) in uses {
+        if !*pinned && supply.moves(name, reference) {
+            out.entry(crate::actions_supply::repo_of(name)).or_default().insert(reference.clone());
+        }
+    }
+    out
 }
 
 /// The commits that workflows pin an action with an advisory to, lowercased, by action
@@ -1596,6 +1676,30 @@ mod tests {
         assert_eq!(old.actions_lock, None, "not looked for");
     }
 
+    #[test]
+    fn lockfile_from_reads_the_lockfile_out_of_the_workflows_tree() {
+        let sha = "cccccccccccccccccccccccccccccccccccccccc";
+        let text = format!("version: v0.0.3\nworkflows:\n  .github/workflows/ci.yml:\n    - vendor_fictional/x@v1\ndependencies:\n  vendor_fictional/x@v1:\n    ref: v1\n    commit: sha1-{sha}\n    owner_id: 1\n    repo_id: 2\n");
+        let node = |entries: Value| json!({"workflows": {"entries": entries}});
+        let blob = |name: &str, object: Value| json!({"name": name, "type": "blob", "object": object});
+        let whole = blob("actions.lock", json!({"text": text, "isTruncated": false}));
+        let lock = lockfile_from(&node(json!([whole]))).unwrap().unwrap();
+        assert_eq!(lock.lookup(".github/workflows/ci.yml", "vendor_fictional/x", "v1"), crate::lockfile::Locked::Commit(sha));
+        assert!(lockfile_from(&node(json!([blob("ci.yml", json!({"text": "on: push"}))]))).is_none());
+        assert!(lockfile_from(&json!({"workflows": null})).is_none());
+        // Found, but not read: unknown, with a reason for Coverage.
+        for (name, entries) in [
+            ("cut short", json!([blob("actions.lock", json!({"text": text, "isTruncated": true}))])),
+            ("not text", json!([blob("actions.lock", json!({"text": null, "isTruncated": false}))])),
+            ("another letter case", json!([blob("Actions.lock", json!({"text": text, "isTruncated": false}))])),
+            ("a directory", json!([{"name": "actions.lock", "type": "tree", "object": {}}])),
+            ("not a lockfile", json!([blob("actions.lock", json!({"text": "<html>", "isTruncated": false}))])),
+        ] {
+            let why = lockfile_from(&node(entries)).unwrap().unwrap_err();
+            assert!(!why.is_empty() && !why.contains('<'), "{name}: {why}");
+        }
+    }
+
     // Q5, Q22: a refused read becomes a Coverage gap with advice to widen the
     // token. Areas no check reads must not be asked for, or that advice changes nothing.
     #[test]
@@ -1869,6 +1973,97 @@ mod tests {
         assert!(!repos.iter().find(|r| r.name == "zz/most-used").unwrap().note.starts_with("not looked up"));
         let gaps = c.gaps.into_inner().unwrap();
         assert!(gaps.iter().any(|g| g.area == "Action repositories" && g.message.contains("were not looked up")), "{gaps:?}");
+    }
+
+    /// A recorded answer of `repos/{repo}/tags` for a fictional action, in GitHub's shape: an
+    /// annotated tag is listed with its commit, as for a lightweight one.
+    fn recorded_tags() -> Vec<Value> {
+        let tag = |name: &str, c: char| {
+            let sha = c.to_string().repeat(40);
+            json!({"name": name, "commit": {"sha": sha, "url": format!("https://api.github.example/repos/vendor_fictional/tool/commits/{sha}")},
+                "zipball_url": "https://api.github.example/zip", "tarball_url": "https://api.github.example/tar", "node_id": "REF_fictional"})
+        };
+        vec![
+            tag("v1.4.1", 'a'),
+            tag("v1.4", 'a'),
+            tag("v1.3.2", 'b'),
+            tag("v1.3", 'b'),
+            tag("v1.2", 'd'),
+            tag("v1", 'a'),
+            json!({"name": "odd"}),
+        ]
+    }
+
+    #[test]
+    fn one_read_of_the_tags_answers_pins_and_short_tags() {
+        let list = recorded_tags();
+        let pins = vec!["b".repeat(40), "c".repeat(40)];
+        let shorts: BTreeSet<String> = ["v1", "v1.2", "v1.3", "v2"].map(String::from).into();
+        let (pinned, short) = read_tags(&list, Some(&pins), Some(&shorts));
+        let pinned = pinned.unwrap();
+        assert_eq!((pinned[&"b".repeat(40)].as_deref(), pinned[&"c".repeat(40)].as_deref()), (Some("v1.3.2"), None));
+        let short = short.unwrap();
+        use crate::model::ShortTagRelease::{NoRelease, NoTag, Release};
+        assert_eq!(short["v1"], Release("v1.4.1".into()));
+        assert_eq!(short["v1.3"], Release("v1.3.2".into()));
+        assert_eq!(short["v1.2"], NoRelease, "a tag with no full release on its commit");
+        assert_eq!(short["v2"], NoTag, "asked about and not found: recorded as such");
+        // What was not asked stays unread.
+        assert_eq!(read_tags(&list, None, Some(&shorts)).0, None);
+        assert_eq!(read_tags(&list, Some(&pins), None).1, None);
+    }
+
+    #[test]
+    fn only_short_tags_whose_release_decides_are_looked_up() {
+        let adv = |package: &str, range: &str| ActionAdvisory {
+            ghsa_id: "GHSA-2222-2222-2222".into(),
+            package: package.into(),
+            range: range.into(),
+            ..Default::default()
+        };
+        let snap = Snapshot {
+            action_advisories: Some(vec![adv("vendor_fictional/tool", ">= 1.2.0"), adv("vendor_fictional/other", "< 3.0.0")]),
+            ..Default::default()
+        };
+        let u = |name: &str, r: &str, pinned: bool| (name.to_string(), r.to_string(), pinned);
+        let uses = vec![
+            u("vendor_fictional/tool", "v1", false),
+            u("Vendor_Fictional/Tool/sub", "v1.3", false),
+            u("vendor_fictional/tool", "v1.1", false),
+            u("vendor_fictional/tool", "v1.4.0", false),
+            u("vendor_fictional/tool", &"a".repeat(40), true),
+            u("vendor_fictional/other", "v2", false),
+            u("unadvised_fictional/tool", "v1", false),
+        ];
+        let got = moving_short_tags(&uses, &snap);
+        // `v1.3` is read as 1.3.0, already in the range; `v1.1` spans no affected release.
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got["vendor_fictional/tool"].iter().collect::<Vec<_>>(), ["v1"]);
+        assert!(moving_short_tags(&uses, &Snapshot::default()).is_empty(), "advisories not read: nothing to resolve");
+    }
+
+    #[test]
+    fn tag_lookups_stop_at_their_limit_and_failures_stay_unread() {
+        let gh = GitHub::offline();
+        let c = Collector { gh: &gh, org: "acme_fictional", gaps: Mutex::new(Vec::new()) };
+        let n = ACTION_TAG_LIMIT + 3;
+        let mut out: Vec<ActionRepo> = (0..n).map(|i| ActionRepo { name: format!("o{i}_fictional/a"), ..Default::default() }).collect();
+        out.push(ActionRepo { name: "renamed_fictional/a".into(), note: "renamed".into(), ..Default::default() });
+        let shorts: HashMap<String, BTreeSet<String>> = out.iter().map(|r| (r.name.clone(), ["v1".to_string()].into())).collect();
+        let order: Vec<usize> = (0..out.len()).collect();
+        release_tags(&c, &mut out, &order, &HashMap::new(), &shorts);
+        assert_eq!(gh.calls(), 0, "nothing is sent");
+        assert!(out.iter().all(|r| r.short_tags.is_none() && r.tags_read_at.is_none()), "a failed read is unread, not empty");
+        let gaps = c.gaps.into_inner().unwrap();
+        assert!(gaps.iter().all(|g| g.area == "Action release tags"));
+        assert_eq!(gaps.iter().filter(|g| g.message.contains("rate limit")).count(), ACTION_TAG_LIMIT, "one per lookup tried");
+        let cap = gaps.iter().find(|g| g.message.contains("were not looked up")).expect("the limit is said");
+        assert!(
+            cap.message.starts_with("3 actions with an advisory that a workflow pins to a commit or uses by a short tag"),
+            "{}",
+            cap.message
+        );
+        assert!(cap.message.contains(&format!("at most {ACTION_TAG_LIMIT} actions")), "{}", cap.message);
     }
 
     #[test]

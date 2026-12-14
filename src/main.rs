@@ -13,6 +13,7 @@ mod demo;
 mod export;
 mod github;
 mod incidents;
+mod lockfile;
 mod model;
 mod paths;
 mod pdf;

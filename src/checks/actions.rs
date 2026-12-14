@@ -3,6 +3,7 @@
 use super::repos::plain_name;
 use super::{plural, Category, Check, Ctx, Hit, Item, Outcome, Severity, V};
 use crate::dates::human_age;
+use crate::lockfile::{Lock, Locked};
 use crate::model::{b, Repo, Runner, RunnerGroup, Secret, SelectedActions};
 use crate::workflows::{Analysis, ArtifactSource, ForkArtifacts, Uses};
 use std::cell::{Cell, RefCell};
@@ -659,9 +660,10 @@ fn untrusted_checkouts(c: &Ctx) -> Outcome {
     let dotcom = crate::github::is_dotcom(&c.snap.api_url);
     let (refused, blocked) = (Cell::new(0), Cell::new(0));
     let mut out = workflow_check_keyed(c, |r, _, a| {
-        // With a lockfile, or where there may be one, an older actions/checkout than `uses:` names can run.
-        let unlocked = r.files.as_ref().is_some_and(|f| f.actions_lock == Some(false));
-        let counts = |l: &&usize| !(dotcom && unlocked && a.refused_checkouts.binary_search(l).is_ok());
+        // The analysis judged a locked actions/checkout by its locked commit. Where a lockfile was not
+        // read, or nobody looked for one, another commit than `uses:` names may run.
+        let settled = Lock::of(r) != Lock::Unknown;
+        let counts = |l: &&usize| !(dotcom && settled && a.refused_checkouts.binary_search(l).is_ok());
         let lines: Vec<&usize> = a.pr_head_checkouts.iter().filter(counts).collect();
         refused.set(refused.get() + a.pr_head_checkouts.len() - lines.len());
         let by_default = dotcom && r.is_public() && a.privileged_triggers == ["pull_request_target"];
@@ -706,9 +708,9 @@ pub fn checks() -> Vec<Check> {
             title: "Privileged workflow checks out untrusted pull request code",
             severity: Severity::High,
             category: Category::Actions,
-            why: "Workflows started by `pull_request_target`, `workflow_run` or `issue_comment` run with the base repository's secrets and, unless restricted, a write token, even when a fork's pull request set them off. One that then checks out and builds the pull request's code hands those secrets to whoever opened it. This is the \"pwn request\" pattern behind several real supply-chain compromises. Since June 2026 (v7, backported to v2 to v6 in July 2026) `actions/checkout` refuses the most common forms of it, and a checkout that is certain to be refused is not listed. It does not refuse code for `issue_comment`, code fetched with git or gh, or code from a fork that has been deleted, and neither `v1`, an older pinned release nor a step with `allow-unsafe-pr-checkout: true` refuses anything. A checkout pinned to a commit that this version of Shipshape does not know is listed too.",
+            why: "Workflows started by `pull_request_target`, `workflow_run` or `issue_comment` run with the base repository's secrets and, unless restricted, a write token, even when a fork's pull request set them off. One that then checks out and builds the pull request's code hands those secrets to whoever opened it. This is the \"pwn request\" pattern behind several real supply-chain compromises. Since June 2026 (v7, backported to v2 to v6 in July 2026) `actions/checkout` refuses the most common forms of it, and a checkout that is certain to be refused is not listed. It does not refuse code for `issue_comment`, code fetched with git or gh, or code from a fork that has been deleted, and neither `v1`, an older pinned release nor a step with `allow-unsafe-pr-checkout: true` refuses anything. A checkout pinned to a commit that this version of Shipshape does not know is listed too. In a workflow onboarded to a workflow dependency lockfile, the commit locked there for `actions/checkout` is what is judged, and where a lockfile could not be read, or in a workflow not onboarded to it that an onboarded workflow calls, no checkout is taken as refused.",
             fix: "Build and test contributor code under `pull_request`, which gets no secrets from forks. Keep the privileged workflow for labelling, commenting or publishing results, and have it treat anything produced from the pull request (artifacts included) as untrusted instead of checking the code out. If it must check out, limit the job to branches of this repository: on `pull_request_target`, `if: github.event.pull_request.head.repo.full_name == github.repository`. A test of `head.repo.fork` is not enough, because it can let a pull request through once its fork has been deleted. Do not rely on `actions/checkout` refusing the code: a current release is worth having as a safety net, but the job fails for forks instead of doing its work, and code that gets in another way still runs with the secrets. Never set `allow-unsafe-pr-checkout`. On public repositories, keep GitHub's default block on `pull_request_target` rather than allowing it in an Actions policy.",
-            refs: &[DOC_PWN, DOC_HARDEN],
+            refs: &[DOC_PWN, DOC_HARDEN, DOC_LOCKFILE],
             run: untrusted_checkouts,
         },
         Check {
@@ -767,10 +769,13 @@ pub fn checks() -> Vec<Check> {
             refs: &[DOC_HARDEN, DOC_LOCKFILE],
             run: |c| {
                 let org = c.org_login.to_ascii_lowercase();
-                // Repositories with a lockfile and an action listed that a lockfile can lock.
-                let locked: RefCell<std::collections::HashSet<String>> = RefCell::default();
-                let mut out = workflow_check(c, |r, _, a| {
-                    let has_lock = r.files.as_ref().is_some_and(|f| f.actions_lock == Some(true));
+                // Repositories with a lockfile that could not be read and an action listed that it may lock.
+                let unread: RefCell<std::collections::HashSet<String>> = RefCell::default();
+                // Uses a lockfile locks for their workflow, by repository.
+                let locked: RefCell<HashMap<String, usize>> = RefCell::default();
+                let mut out = workflow_check(c, |r, path, a| {
+                    let lock = Lock::of(r);
+                    let present = r.files.as_ref().is_some_and(|f| f.actions_lock == Some(true));
                     a.uses
                         .iter()
                         .filter_map(|(line, u)| match u {
@@ -779,9 +784,17 @@ pub fn checks() -> Vec<Check> {
                                 if FIRST_PARTY.contains(&owner.as_str()) || owner == org {
                                     return None;
                                 }
-                                // A reusable workflow call is not locked by the caller's lockfile.
-                                if has_lock && !name.contains("/.github/workflows/") {
-                                    locked.borrow_mut().insert(r.name.clone());
+                                match lock {
+                                    // `lookup` never locks a reusable workflow call.
+                                    Lock::Read(l) if matches!(l.lookup(path, name, reference), Locked::Commit(_)) => {
+                                        *locked.borrow_mut().entry(r.name.clone()).or_default() += 1;
+                                        return None;
+                                    }
+                                    // A reusable workflow call is not locked by the caller's lockfile.
+                                    Lock::Unknown if present && !name.contains("/.github/workflows/") => {
+                                        unread.borrow_mut().insert(r.name.clone());
+                                    }
+                                    _ => {}
                                 }
                                 Some((*line, format!("`{}@{}`", plain_name(name), plain_name(reference))))
                             }
@@ -790,11 +803,32 @@ pub fn checks() -> Vec<Check> {
                         })
                         .collect()
                 });
-                // The lockfile is not read yet, so which workflows it covers is not known: say so on
-                // the item rather than drop it. The hits, which SARIF fingerprints, stay as they are.
-                let locked = locked.into_inner();
-                for item in out.items.iter_mut().filter(|i| locked.contains(&i.repo)) {
-                    item.detail.push_str(" · this repository has a workflow dependency lockfile (`.github/workflows/actions.lock`), which Shipshape does not read yet: in a workflow onboarded to it, a listed action runs the commit locked there, not whatever its tag points at now (`docker://` images and reusable workflow calls are not locked)");
+                // A lockfile that could not be read may cover these: say so on the item rather than
+                // drop it. The hits, which SARIF fingerprints, stay as they are.
+                let (unread, locked) = (unread.into_inner(), locked.into_inner());
+                for item in out.items.iter_mut() {
+                    if unread.contains(&item.repo) {
+                        item.detail.push_str(" · this repository has a workflow dependency lockfile (`.github/workflows/actions.lock`) that could not be read (see Coverage): in a workflow onboarded to it, a listed action runs the commit locked there, not whatever its tag points at now (`docker://` images and reusable workflow calls are not locked)");
+                    }
+                    if let Some(n) = locked.get(&item.repo) {
+                        let them = if *n == 1 { "it" } else { "them" };
+                        item.detail.push_str(&format!(" · {} not listed: the workflow dependency lockfile locks {them}", plural(*n, "use", "uses")));
+                    }
+                }
+                let n: usize = locked.values().sum();
+                if n > 0 {
+                    out.note = format!(
+                        "{} {} of third-party actions by tag or branch in {} {} not listed, because {} workflow dependency lockfile (`.github/workflows/actions.lock`) locks {} to a commit for {}.",
+                        out.note,
+                        plural(n, "use", "uses"),
+                        plural(locked.len(), "repository", "repositories"),
+                        if n == 1 { "was" } else { "were" },
+                        if locked.len() == 1 { "the repository's" } else { "each repository's" },
+                        if n == 1 { "it" } else { "them" },
+                        if n == 1 { "its workflow" } else { "their workflows" },
+                    )
+                    .trim()
+                    .to_string();
                 }
                 let sha_required = c.snap.org_actions_permissions.as_ref().and_then(|v| v.get("sha_pinning_required")).and_then(|v| v.as_bool());
                 if out.status == super::Status::Fail && sha_required == Some(true) {
@@ -1072,7 +1106,7 @@ pub fn checks() -> Vec<Check> {
             title: "Workflows use an action version that a published advisory lists as affected",
             severity: Severity::High,
             category: Category::Actions,
-            why: "GitHub's Advisory Database lists action versions with known problems, from leaking secrets into logs to tags that were briefly pointed at malicious code. Many of those incidents were short and the tags are clean again today, but the advisory still lists the version as affected and names the release that fixes it. An action runs with the job's token and secrets, so this check is High whatever the advisory's own rating; each item shows that rating. Dependabot alerts already cover actions referenced by a version tag in repositories that have them on, and those items are marked; this check also covers actions pinned to a commit (matched through the release tag that points at it), repositories with Dependabot alerts off, and every severity. Like GitHub, Shipshape reads a short tag with zeros added: `@v4` is matched as 4.0.0, so it is listed when an advisory covers 4.0.0 even though `v4` usually points at a later, fixed release today. The tag also moves the other way: when an advisory covers only later releases in its series (such as `>= 4.1.0`), `@v4` may point at one of them now, so that use is listed under Coverage as not matched rather than passed. A version that cannot be matched is listed under Coverage, not passed. Only the `uses:` lines of your own workflows are read, not the actions those actions use.",
+            why: "GitHub's Advisory Database lists action versions with known problems, from leaking secrets into logs to tags that were briefly pointed at malicious code. Many of those incidents were short and the tags are clean again today, but the advisory still lists the version as affected and names the release that fixes it. An action runs with the job's token and secrets, so this check is High whatever the advisory's own rating; each item shows that rating. Dependabot alerts already cover actions referenced by a version tag in repositories that have them on, and those items are marked; this check also covers actions pinned to a commit (matched through the release tag that points at it), repositories with Dependabot alerts off, and every severity. Like GitHub, Shipshape reads a short tag with zeros added: `@v4` is matched as 4.0.0, so it is listed when an advisory covers 4.0.0 even though `v4` usually points at a later, fixed release today. The tag also moves the other way: when an advisory covers only later releases in its series (such as `>= 4.1.0`), `@v4` may point at one of them now. For those uses Shipshape reads the action's tags and judges the full release that points at the same commit as `v4` at scan time (the item says which release and when, and is not marked as raised by Dependabot, which reads `@v4` as 4.0.0); if the tags could not be read, the action has no tag of that name, or no full release shares that commit, the use is listed under Coverage as not matched rather than passed. A version that cannot be matched is listed under Coverage, not passed. Only the `uses:` lines of your own workflows are read, not the actions those actions use.",
             fix: "Move each listed action to the first patched version its advisory names, or later, and pin that release by its full commit SHA with the version in a comment. For an item read from a short tag such as `@v4`, or a short tag listed under Coverage, pin the full release (the first patched version or later, for example `v4.1.3`) or its commit SHA. Where the advisory names no patched version (a range such as `= 1` for a tag that was briefly replaced), move to a specific later release tag or to a commit SHA you have reviewed, not the moving tag. Read the advisory: some ask you to rotate secrets that a job could read during the affected window. The Actions inventory section links every advisory.",
             refs: &[DOC_ADVISORIES, DOC_HARDEN],
             run: advisory_hits,
@@ -1157,13 +1191,23 @@ fn advisory_hits(c: &Ctx) -> Outcome {
                     // A short tag is read as X.0.0, as GitHub does; say so, since `@v4` usually runs a later 4.x.
                     let version = tag.as_deref().unwrap_or(reference);
                     let read_as = padded(version).map(|p| format!(", read as {p} as GitHub does")).unwrap_or_default();
+                    // Dependabot raises version tags as written, not commit pins and not the release a
+                    // short tag was resolved to, where its alerts are on.
+                    let dependabot =
+                        if !pinned && tag.is_none() && r.vulnerability_alerts == Some(true) { ", also raised by Dependabot" } else { "" };
                     let tag = match &tag {
+                        // A moving short tag judged by the release it pointed at when its tags were read.
+                        Some(t) if !pinned => {
+                            let read_at = c.supply.action_repo(name).and_then(|r| r.tags_read_at.as_deref());
+                            // Only a real `YYYY-MM-DD` day is shown; the snapshot may have been edited.
+                            let when = read_at.filter(|at| crate::dates::parse_days(at).is_some()).and_then(|at| at.get(..10));
+                            let when = when.map(|d| format!(" on {d}")).unwrap_or_default();
+                            format!(" (pointed at release `{}` when its tags were read{when})", plain(t))
+                        }
                         Some(t) => format!(" (release `{}`{read_as})", plain(t)),
                         None if !read_as.is_empty() => format!(" ({})", &read_as[2..]),
                         None => String::new(),
                     };
-                    // Dependabot raises version tags, not commit pins, where its alerts are on.
-                    let dependabot = if !pinned && r.vulnerability_alerts == Some(true) { ", also raised by Dependabot" } else { "" };
                     for a in advisories {
                         let patched = a
                             .first_patched
@@ -1192,7 +1236,7 @@ fn advisory_hits(c: &Ctx) -> Outcome {
     if c.snap.action_advisories.is_none() && out.unknown > 0 {
         out.note = supply_unread(c, super::AREA_ACTION_ADVISORIES, "GitHub's advisory database for actions");
     } else if out.unknown > 0 {
-        let text = "Some uses of an action with an advisory could not be matched against its affected versions: a branch, a pre-release tag, a short tag such as `@v1` that can point at a later release the advisory lists, a commit no release tag points at, a commit whose release tags were not read (past the lookup limit, or the lookup failed), an advisory range that could not be read, or workflows that could not be read. See Coverage.";
+        let text = "Some uses of an action with an advisory could not be matched against its affected versions: a branch, a pre-release tag, a short tag such as `@v1` that can point at a later release the advisory lists and whose current release could not be told, a commit no release tag points at, a commit or short tag whose release tags were not read (past the lookup limit, or the lookup failed), an advisory range that could not be read, or workflows that could not be read. See Coverage.";
         out.note = if out.status == super::Status::Unknown { text.into() } else { format!("{} {text}", out.note).trim().to_string() };
     }
     out
@@ -1482,6 +1526,53 @@ mod untrusted_checkout_tests {
             assert_eq!(f.status, Status::Fail, "{name}");
             assert!(!f.note.contains("not counted"), "{name}: {}", f.note);
         }
+    }
+
+    #[test]
+    fn act001_judges_a_locked_checkout_by_its_locked_commit() {
+        // `REFUSED` uses actions/checkout@v4 in preview.yml.
+        fn lock(commit: Option<&'static str>, workflow: &'static str) -> impl Fn(&mut Snapshot, usize) {
+            move |s: &mut Snapshot, web: usize| {
+                let files = s.repos[web].files.as_mut().unwrap();
+                files.actions_lock = Some(true);
+                let mut lock = crate::model::ActionsLock::default();
+                lock.workflows.insert(workflow.to_string(), commit.map(|_| "actions/checkout@v4".to_string()).into_iter().collect());
+                if let Some(c) = commit {
+                    lock.commits.insert("actions/checkout@v4".into(), c.into());
+                }
+                files.lockfile = Some(lock);
+            }
+        }
+        let preview = ".github/workflows/preview.yml";
+        // v7.0.1, a release that refuses fork code, and a commit Shipshape does not know.
+        let refusing = "3d3c42e5aac5ba805825da76410c181273ba90b1";
+        let unknown = "dddddddddddddddddddddddddddddddddddddddd";
+        let f = refused("pull_request_target", lock(Some(refusing), preview));
+        assert_eq!(f.status, Status::Pass, "{:?}", f.items);
+        assert!(f.note.contains("1 checkout was not counted"), "{}", f.note);
+        // `@v4` is a release that refuses, but the lockfile runs another commit.
+        assert_eq!(refused("pull_request_target", lock(Some(unknown), preview)).status, Status::Fail);
+        // Onboarded without a lock for it: not known what runs.
+        assert_eq!(refused("pull_request_target", lock(None, preview)).status, Status::Fail);
+        // Not onboarded: it runs what `uses:` names.
+        let f = refused("pull_request_target", lock(Some(unknown), ".github/workflows/other.yml"));
+        assert_eq!(f.status, Status::Pass, "{:?}", f.items);
+        // Not onboarded, but called by a workflow that is: what it runs then is not documented.
+        let caller = |calls: &'static str| {
+            let onboard = lock(Some(refusing), ".github/workflows/caller.yml");
+            move |s: &mut Snapshot, web: usize| {
+                onboard(s, web);
+                let text = format!("on: push\njobs:\n  call:\n    uses: {calls} # reusable\n");
+                s.repos[web]
+                    .workflows
+                    .as_mut()
+                    .unwrap()
+                    .push(crate::model::WorkflowFile { path: ".github/workflows/caller.yml".into(), text });
+            }
+        };
+        assert_eq!(refused("pull_request_target", caller("'./.github/workflows/preview.yml'")).status, Status::Fail);
+        let f = refused("pull_request_target", caller("./.github/workflows/other.yml"));
+        assert_eq!(f.status, Status::Pass, "it calls another workflow: {:?}", f.items);
     }
 
     #[test]
@@ -2498,7 +2589,7 @@ mod artifact_poisoning_tests {
 mod short_tag_tests {
     use crate::checks::{self, Finding, Status, AREA_ACTION_VERSIONS};
     use crate::demo::snapshot;
-    use crate::model::{Snapshot, WorkflowFile};
+    use crate::model::{ShortTagRelease, Snapshot, WorkflowFile};
     use serde_json::json;
 
     /// The demo with one workflow left, in `infra`, that uses `vendor_fictional/tool@{reference}`,
@@ -2569,6 +2660,65 @@ mod short_tag_tests {
         // A full version does not move.
         assert_eq!(act017(&one_use("v1.0.0", ">= 1.1.0")).status, Status::Pass);
     }
+
+    /// The short tag resolved by the collector: judged by the release it pointed at, and said so.
+    /// `release` None is no full release on the tag's commit, and `"-"` no tag of that name.
+    fn resolved(reference: &str, range: &str, release: Option<&str>) -> Snapshot {
+        let mut snap = one_use(reference, range);
+        let repo = &mut snap.action_repos.as_mut().unwrap()[0];
+        let found = match release {
+            Some("-") => ShortTagRelease::NoTag,
+            Some(t) => ShortTagRelease::Release(t.into()),
+            None => ShortTagRelease::NoRelease,
+        };
+        repo.short_tags = Some([(reference.to_string(), found)].into());
+        repo.tags_read_at = Some("2026-12-01T09:30:00Z".into());
+        snap.gaps.retain(|g| g.area != AREA_ACTION_VERSIONS);
+        checks::add_derived_gaps(&mut snap);
+        snap
+    }
+
+    #[test]
+    fn a_resolved_short_tag_is_listed_or_passed_by_its_release() {
+        let mut snap = resolved("v1", ">= 1.1.0, < 1.4.1", Some("v1.3.2"));
+        // Dependabot reads `@v1` as 1.0.0, outside the range, so it does not raise this use.
+        snap.repos.iter_mut().find(|r| r.name == "infra").unwrap().vulnerability_alerts = Some(true);
+        let f = act017(&snap);
+        assert_eq!(f.status, Status::Fail, "{}", f.note);
+        let detail = &f.items[0].detail;
+        assert!(
+            detail.starts_with("ci.yml:6 `vendor_fictional/tool@v1` (pointed at release `v1.3.2` when its tags were read on 2026-12-01): GHSA-demo-0000-0009 (high severity) lists `>= 1.1.0, < 1.4.1` as affected"),
+            "{detail}"
+        );
+        assert!(!detail.contains("Dependabot"), "{detail}");
+        // Read as written, `@v1` is 1.0.0 in `< 1.4.1`: Dependabot raises it too, and the item says so.
+        let mut as_written = one_use("v1", "< 1.4.1");
+        as_written.repos.iter_mut().find(|r| r.name == "infra").unwrap().vulnerability_alerts = Some(true);
+        assert!(act017(&as_written).items[0].detail.ends_with(", also raised by Dependabot"));
+        assert!(checks::unmatched_versions(&snap).is_empty());
+
+        let fixed = resolved("v1", ">= 1.1.0, < 1.4.1", Some("v1.4.1"));
+        assert_eq!(act017(&fixed).status, Status::Pass);
+        assert!(checks::unmatched_versions(&fixed).is_empty());
+
+        // No full release shares the tag's commit: still not matched, with the reason.
+        let unresolved = resolved("v1", ">= 1.1.0", None);
+        assert_eq!(act017(&unresolved).status, Status::Unknown);
+        let rows = checks::unmatched_versions(&unresolved);
+        assert!(rows[0].message.contains("and no 1.x release tag points at the commit that `v1` points at"), "{}", rows[0].message);
+
+        // No tag of that name (a branch, or another case): not matched, and the row says so.
+        let branch = resolved("v1", ">= 1.1.0", Some("-"));
+        assert_eq!(act017(&branch).status, Status::Unknown);
+        let rows = checks::unmatched_versions(&branch);
+        assert!(rows[0].message.contains(", and the action has no tag named `v1` (it may be a branch)"), "{}", rows[0].message);
+
+        // A read time that is not a real day is left out, not shown.
+        let mut odd = resolved("v1", ">= 1.1.0, < 1.4.1", Some("v1.3.2"));
+        odd.action_repos.as_mut().unwrap()[0].tags_read_at = Some("2026-13-45T00:00:00Z".into());
+        let detail = act017(&odd).items[0].detail.clone();
+        assert!(detail.contains("(pointed at release `v1.3.2` when its tags were read): "), "{detail}");
+    }
 }
 
 #[cfg(test)]
@@ -2576,6 +2726,7 @@ mod lockfile_tests {
     use crate::checks::{self, Finding, Status};
     use crate::demo::snapshot;
     use crate::model::Snapshot;
+    use crate::workflows::Uses;
 
     fn act004(snap: &Snapshot) -> Finding {
         checks::run(snap).findings.into_iter().find(|f| f.id == "ACT-004").unwrap()
@@ -2583,27 +2734,34 @@ mod lockfile_tests {
 
     #[test]
     fn a_repository_with_a_lockfile_says_its_listed_actions_may_be_locked() {
-        let before = act004(&snapshot());
+        // The demo's `api` has a lockfile that was read; the others were not looked at for one.
+        let mut before = act004(&snapshot());
         assert_eq!(before.status, Status::Fail);
+        before.items.retain(|i| i.repo != "api");
         assert!(before.items.iter().all(|i| !i.detail.contains("lockfile")));
         let mut snap = snapshot();
         for r in &mut snap.repos {
             if let Some(f) = r.files.as_mut() {
                 f.actions_lock = Some(true);
+                f.lockfile = None;
             }
         }
-        let after = act004(&snap);
+        let mut after = act004(&snap);
+        after.items.retain(|i| i.repo != "api");
         assert_eq!(after.status, Status::Fail, "the lockfile is not read, so nothing is cleared");
         assert_eq!(after.items.len(), before.items.len());
         for (b, a) in before.items.iter().zip(&after.items) {
             assert_eq!(a.hits, b.hits, "SARIF locations and fingerprints stay as they were");
             assert!(a.detail.starts_with(&b.detail), "{}", a.detail);
             assert!(
-                a.detail.contains("workflow dependency lockfile (`.github/workflows/actions.lock`), which Shipshape does not read yet"),
+                a.detail.contains("workflow dependency lockfile (`.github/workflows/actions.lock`) that could not be read (see Coverage)"),
                 "{}",
                 a.detail
             );
         }
+        // An older snapshot: the lockfile was found but not kept, and Coverage says so.
+        let gaps = crate::checks::derived_gaps(&snap);
+        assert!(gaps.iter().any(|g| g.area == crate::checks::AREA_LOCKFILE && g.repo == "web-app"), "{gaps:?}");
         // Only a docker image or a reusable workflow call listed: a lockfile does not lock those.
         let web = snap.repos.iter_mut().find(|r| r.name == "web-app").unwrap();
         web.workflows = Some(vec![crate::model::WorkflowFile {
@@ -2615,6 +2773,66 @@ mod lockfile_tests {
         assert!(!item.detail.contains("lockfile"), "{}", item.detail);
         let check = checks::all().into_iter().find(|c| c.id == "ACT-004").unwrap();
         assert!(check.fix.contains("`gh actions-lock`; locked actions need no SHA in the workflow file"), "{}", check.fix);
+    }
+
+    #[test]
+    fn a_read_lockfile_clears_the_actions_it_locks_for_their_workflow() {
+        // The demo's `api` locks the CI workflow's actions: only its container image is listed.
+        let f = act004(&snapshot());
+        let api = f.items.iter().find(|i| i.repo == "api").expect("api listed");
+        assert_eq!(api.hits.len(), 1, "{:?}", api.hits);
+        assert!(api.hits[0].what.contains("docker://"), "{:?}", api.hits);
+        assert!(api.detail.ends_with(" · 1 use not listed: the workflow dependency lockfile locks it"), "{}", api.detail);
+        assert!(f.note.contains("1 use of third-party actions by tag or branch in 1 repository was not listed"), "{}", f.note);
+        assert!(f.note.contains("because the repository's workflow dependency lockfile"), "{}", f.note);
+        let web = f.items.iter().find(|i| i.repo == "web-app").unwrap();
+        assert!(web.hits.iter().any(|h| h.what.contains("setup-pnpm")), "web-app has no lockfile: {:?}", web.hits);
+
+        // Locked in two repositories: each has its own lockfile.
+        let mut snap = snapshot();
+        let lock = snap.repos.iter().find(|r| r.name == "api").unwrap().files.as_ref().unwrap().lockfile.clone().unwrap();
+        let web = snap.repos.iter_mut().find(|r| r.name == "web-app").unwrap();
+        let pins: Vec<(String, String)> = web
+            .workflows
+            .iter()
+            .flatten()
+            .flat_map(|w| crate::workflows::analyze(&w.text).uses.into_iter().map(move |(_, u)| (w.path.clone(), u)))
+            .filter_map(|(path, u)| match u {
+                Uses::Action { name, reference, pinned: false, .. } if name.contains("setup-pnpm") => {
+                    Some((path, format!("{}@{reference}", name.to_ascii_lowercase())))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(!pins.is_empty());
+        let mut web_lock = lock.clone();
+        web_lock.workflows.clear();
+        web_lock.commits.clear();
+        for (path, pin) in pins {
+            web_lock.workflows.entry(path).or_default().push(pin.clone());
+            web_lock.commits.insert(pin, "8e2f4a6c0b1d3e5f7a9c2b4d6e8f0a1c3e5b7d9f".into());
+        }
+        let files = web.files.as_mut().unwrap();
+        files.actions_lock = Some(true);
+        files.lockfile = Some(web_lock);
+        let f = act004(&snap);
+        assert!(f.note.contains("in 2 repositories were not listed, because each repository's workflow dependency lockfile"), "{}", f.note);
+
+        // Locked for another workflow, or under another ref, is not locked for this one.
+        for (workflow, pin) in [
+            (".github/workflows/release.yml", "some-vendor_fictional/setup-pnpm@v4"),
+            (".github/workflows/ci.yml", "some-vendor_fictional/setup-pnpm@v3"),
+        ] {
+            let mut snap = snapshot();
+            let api = snap.repos.iter_mut().find(|r| r.name == "api").unwrap();
+            let lock = api.files.as_mut().unwrap().lockfile.as_mut().unwrap();
+            lock.workflows = [(workflow.to_string(), vec![pin.to_string()])].into();
+            lock.commits = [(pin.to_string(), "8e2f4a6c0b1d3e5f7a9c2b4d6e8f0a1c3e5b7d9f".to_string())].into();
+            let f = act004(&snap);
+            let api = f.items.iter().find(|i| i.repo == "api").unwrap();
+            assert_eq!(api.hits.len(), 2, "{workflow} {pin}: {:?}", api.hits);
+            assert!(!f.note.contains("not listed"), "{}", f.note);
+        }
     }
 
     #[test]

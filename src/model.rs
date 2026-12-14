@@ -280,6 +280,26 @@ pub struct ActionRepo {
     /// (lowercased) and the release tag that points at it, None when no tag does. None when the
     /// tags were not read or not needed.
     pub pinned_tags: Option<std::collections::BTreeMap<String, Option<String>>>,
+    /// For an action with an advisory that covers later releases of a short tag's series: each
+    /// such short tag as written (`v1`) and what it pointed at when the tags were read. None
+    /// when the tags were not read or not needed.
+    pub short_tags: Option<std::collections::BTreeMap<String, ShortTagRelease>>,
+    /// When the tags behind `pinned_tags` and `short_tags` were read (UTC, RFC 3339). A short
+    /// tag can move after that.
+    pub tags_read_at: Option<String>,
+}
+
+/// What a short tag such as `v1` pointed at when an action's tags were read
+/// (`ActionRepo::short_tags`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShortTagRelease {
+    /// The full release in its series on the same commit (`v1.4.2`).
+    Release(String),
+    /// A tag of that name, but no full release in its series points at the same commit.
+    NoRelease,
+    /// No tag of that name: it may be a branch, or written in another case.
+    NoTag,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -364,6 +384,22 @@ pub struct Files {
     /// `.github/workflows/actions.lock`, which makes the commits it lists run whatever
     /// `uses:` says. None in snapshots written before this was looked for.
     pub actions_lock: Option<bool>,
+    /// What that lockfile locks, when it was read. None where there is none, where it could
+    /// not be read (see `gaps`), and in snapshots written before it was read.
+    pub lockfile: Option<ActionsLock>,
+}
+
+/// A workflow dependency lockfile as read from the default branch: which actions each workflow
+/// onboarded to it locks, and the commit each one runs. Only action references and commits are
+/// kept: no repository or owner ids and no host names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActionsLock {
+    /// Workflow path (`.github/workflows/ci.yml`) to the actions it locks, as `owner/repo@ref`
+    /// with owner and repository lowercased. An onboarded workflow without actions has an empty list.
+    pub workflows: std::collections::BTreeMap<String, Vec<String>>,
+    /// `owner/repo@ref` to the commit it runs, in lowercase hex. Only those a workflow lists.
+    pub commits: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

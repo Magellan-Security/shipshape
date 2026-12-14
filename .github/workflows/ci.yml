@@ -38,15 +38,15 @@ jobs:
           cargo run --quiet --locked -- demo --no-open --quiet --out /tmp/demo
           sh site/build.sh target/debug/shipshape /tmp/site
       # Dependabot updates the pins in .github/workflows/ and action.yml, not the copies in
-      # README.md and examples/: each action must be pinned to one commit and version everywhere.
-      - name: Action pins in README.md and examples/ match the workflows
+      # README.md, docs/ and examples/: each action must be pinned to one commit and version everywhere.
+      - name: Action pins in README.md, docs/ and examples/ match the workflows
         run: |
           set -euo pipefail
           grep -ohE 'uses: [A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}( # v[^ ]+)?' \
-              README.md examples/workflows/*.yml .github/workflows/*.yml action.yml \
+              README.md docs/*.md examples/workflows/*.yml .github/workflows/*.yml action.yml \
             | sed -E 's/^uses: //; s/ # / /' | sort -u \
             | awk '{ split($1, a, "@"); n[a[1]]++; seen[a[1]] = seen[a[1]] " [" $0 "]" }
-                   END { bad = 0; for (k in n) if (n[k] > 1) { print "::error::" k " is pinned differently in README.md, examples/, .github/workflows/ or action.yml:" seen[k]; bad = 1 }; exit bad }'
+                   END { bad = 0; for (k in n) if (n[k] > 1) { print "::error::" k " is pinned differently in README.md, docs/, examples/, .github/workflows/ or action.yml:" seen[k]; bad = 1 }; exit bad }'
 
   # The oldest Rust that Cargo.toml says builds Shipshape, with the locked dependencies, so a
   # dependency update that needs a newer Rust fails here instead of for users.
