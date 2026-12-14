@@ -629,7 +629,9 @@ Low · Code security
 
 **Why it matters.** Push protection is on, but delegated bypass is off. In GitHub's words, "by default, anyone with write access to the repository can bypass push protection by specifying a bypass reason". The bypass is recorded and raises an alert, but the secret is in the repository's history by then. Many organizations accept this and review bypass alerts afterwards instead; that works if someone does review them.
 
-**How to fix it.** For a review before a blocked secret is pushed: Settings → Advanced Security → Push protection → "Who can bypass push protection for secret scanning" → Specific roles or teams, and add who may bypass and review requests. Everyone else then has to request a bypass. In an organization security configuration the option is called Bypass privileges.
+**How to fix it.** For a review before a blocked secret is pushed: Settings → Advanced Security → Push protection → "Who can bypass push protection for secret scanning" → Specific roles or teams, and add who may bypass and review requests. Everyone else then has to request a bypass. In an organization security configuration the option is called Bypass privileges. Delegated bypass needs GitHub Team or Enterprise Cloud with GitHub Secret Protection.
+
+**Plan.** Needs GitHub Team or Enterprise Cloud with GitHub Secret Protection. See [Plans and paid features](../README.md#plans-and-paid-features).
 
 **References**
 
@@ -644,7 +646,7 @@ Medium · Code security
 
 **Why it matters.** Someone pushed these secrets past push protection with the reason "It's used in tests" or "It's a false positive". For those two reasons GitHub records the alert as already closed, so it never appears among the open alerts (SEC-001) and nobody else may have looked at it. Many will be genuine test values or real false positives; they deserve a second look, not an assumption that they are leaks. An alert closed with one of these reasons later, by someone reviewing it, is listed too.
 
-**How to fix it.** Open the repository's closed secret scanning alerts and look at the bypassed ones. If a value is a real credential, revoke or rotate it at its provider and reopen the alert. To have a reviewer approve such pushes in future, turn on delegated bypass (SEC-012).
+**How to fix it.** Open the repository's closed secret scanning alerts and look at the bypassed ones. If a value is a real credential, revoke or rotate it at its provider and reopen the alert. To have a reviewer approve such pushes in future, turn on delegated bypass (SEC-012), which needs GitHub Team or Enterprise Cloud with GitHub Secret Protection.
 
 **References**
 
@@ -659,7 +661,7 @@ Medium · Code security
 
 High · Actions & CI/CD
 
-**Why it matters.** Workflows started by `pull_request_target`, `workflow_run` or `issue_comment` run with the base repository's secrets and, unless restricted, a write token, even when a fork's pull request set them off. One that then checks out and builds the pull request's code hands those secrets to whoever opened it. This is the "pwn request" pattern behind several real supply-chain compromises. Since July 2026 `actions/checkout` refuses the most common forms of it, and a checkout that is certain to be refused is not listed. It does not refuse code for `issue_comment`, code fetched with git or gh, or code from a fork that has been deleted, and neither `v1`, an older pinned release nor a step with `allow-unsafe-pr-checkout: true` refuses anything. A checkout pinned to a commit that this version of Shipshape does not know is listed too.
+**Why it matters.** Workflows started by `pull_request_target`, `workflow_run` or `issue_comment` run with the base repository's secrets and, unless restricted, a write token, even when a fork's pull request set them off. One that then checks out and builds the pull request's code hands those secrets to whoever opened it. This is the "pwn request" pattern behind several real supply-chain compromises. Since June 2026 (v7, backported to v2 to v6 in July 2026) `actions/checkout` refuses the most common forms of it, and a checkout that is certain to be refused is not listed. It does not refuse code for `issue_comment`, code fetched with git or gh, or code from a fork that has been deleted, and neither `v1`, an older pinned release nor a step with `allow-unsafe-pr-checkout: true` refuses anything. A checkout pinned to a commit that this version of Shipshape does not know is listed too.
 
 **How to fix it.** Build and test contributor code under `pull_request`, which gets no secrets from forks. Keep the privileged workflow for labelling, commenting or publishing results, and have it treat anything produced from the pull request (artifacts included) as untrusted instead of checking the code out. If it must check out, limit the job to branches of this repository: on `pull_request_target`, `if: github.event.pull_request.head.repo.full_name == github.repository`. A test of `head.repo.fork` is not enough, because it can let a pull request through once its fork has been deleted. Do not rely on `actions/checkout` refusing the code: a current release is worth having as a safety net, but the job fails for forks instead of doing its work, and code that gets in another way still runs with the secrets. Never set `allow-unsafe-pr-checkout`. On public repositories, keep GitHub's default block on `pull_request_target` rather than allowing it in an Actions policy.
 
@@ -705,11 +707,12 @@ Medium · Actions & CI/CD
 
 **Why it matters.** A tag such as `@v4` or a branch such as `@main` can be moved by whoever controls the action's repository. If that account is compromised, the next run of your workflow executes the attacker's code with your secrets. This is how the tj-actions/changed-files compromise in 2025 spread.
 
-**How to fix it.** Pin each third-party action to a full 40-character commit SHA with the version in a comment (`uses: owner/action@<sha> # v1.2.3`) and let Dependabot or Renovate keep the pins current. The Actions setting "Require actions to be pinned to a full-length commit SHA" enforces this, but it also applies to GitHub's own actions and your organization's, which this check does not list.
+**How to fix it.** Pin each third-party action to a full 40-character commit SHA with the version in a comment (`uses: owner/action@<sha> # v1.2.3`) and let Dependabot or Renovate keep the pins current, or onboard the workflows to a workflow dependency lockfile with `gh actions-lock`; locked actions need no SHA in the workflow file, but `docker://` images and reusable workflow calls are not locked and still need one. The Actions setting "Require actions to be pinned to a full-length commit SHA" enforces this, but it also applies to GitHub's own actions and your organization's, which this check does not list.
 
 **References**
 
 - <https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions>
+- <https://docs.github.com/en/actions/concepts/security/workflow-dependency-lockfiles>
 
 **Coverage.** If GitHub refuses the data this check reads, the check is not assessed (`unknown` in findings.json) rather than passed, and the gap is listed under Coverage in the report. See [Authentication](../README.md#authentication) for the scopes and permissions.
 
@@ -878,9 +881,9 @@ Low · Actions & CI/CD
 
 High · Actions & CI/CD
 
-**Why it matters.** A runner group decides which repositories can send jobs to the self-hosted runners in it. When a group with organization runners allows public repositories, anyone who opens a pull request against one of those repositories may get their code run on your machines, which often keep state between jobs and sit inside your network. Runners registered at the enterprise level and shared through an inherited group are not in the organization's runner list, so this check cannot see them.
+**Why it matters.** A runner group decides which repositories can send jobs to the self-hosted runners in it. When a group with organization runners allows public repositories, anyone who opens a pull request against one of those repositories may get their code run on your machines, which often keep state between jobs and sit inside your network. Runners registered at the enterprise level and shared through an inherited group are not in the organization's runner list, so an inherited group that public repositories may use is reported as not assessed rather than passed: check its runners in the enterprise settings.
 
-**How to fix it.** Organization settings → Actions → Runner groups → the group: turn off access for public repositories, or limit Repository access to selected private repositories. If public repositories need self-hosted runners, give them a separate group of ephemeral, isolated runners, limit that group to selected workflows, and require approval for workflows from all external contributors.
+**How to fix it.** Organization settings → Actions → Runner groups → the group: turn off access for public repositories, or limit Repository access to selected private repositories. If public repositories need self-hosted runners, give them a separate group of ephemeral, isolated runners, limit that group to selected workflows on GitHub Enterprise Cloud, and require approval for workflows from all external contributors.
 
 **References**
 
@@ -893,9 +896,9 @@ High · Actions & CI/CD
 
 High · Actions & CI/CD
 
-**Why it matters.** GitHub's Advisory Database lists action versions with known problems, from leaking secrets into logs to tags that were briefly pointed at malicious code. Many of those incidents were short and the tags are clean again today, but the advisory still lists the version as affected and names the release that fixes it. An action runs with the job's token and secrets, so this check is High whatever the advisory's own rating; each item shows that rating. Dependabot alerts already cover actions referenced by a version tag in repositories that have them on, and those items are marked; this check also covers actions pinned to a commit (matched through the release tag that points at it), repositories with Dependabot alerts off, and every severity. Like GitHub, Shipshape reads a short tag with zeros added: `@v4` is matched as 4.0.0, so it is listed when an advisory covers 4.0.0 even though `v4` usually points at a later, fixed release today. A version that cannot be matched is listed under Coverage, not passed. Only the `uses:` lines of your own workflows are read, not the actions those actions use.
+**Why it matters.** GitHub's Advisory Database lists action versions with known problems, from leaking secrets into logs to tags that were briefly pointed at malicious code. Many of those incidents were short and the tags are clean again today, but the advisory still lists the version as affected and names the release that fixes it. An action runs with the job's token and secrets, so this check is High whatever the advisory's own rating; each item shows that rating. Dependabot alerts already cover actions referenced by a version tag in repositories that have them on, and those items are marked; this check also covers actions pinned to a commit (matched through the release tag that points at it), repositories with Dependabot alerts off, and every severity. Like GitHub, Shipshape reads a short tag with zeros added: `@v4` is matched as 4.0.0, so it is listed when an advisory covers 4.0.0 even though `v4` usually points at a later, fixed release today. The tag also moves the other way: when an advisory covers only later releases in its series (such as `>= 4.1.0`), `@v4` may point at one of them now, so that use is listed under Coverage as not matched rather than passed. A version that cannot be matched is listed under Coverage, not passed. Only the `uses:` lines of your own workflows are read, not the actions those actions use.
 
-**How to fix it.** Move each listed action to the first patched version its advisory names, or later, and pin that release by its full commit SHA with the version in a comment. For an item read from a short tag such as `@v4`, pin the full release (the first patched version or later, for example `v4.1.3`) or its commit SHA. Where the advisory names no patched version (a range such as `= 1` for a tag that was briefly replaced), move to a specific later release tag or to a commit SHA you have reviewed, not the moving tag. Read the advisory: some ask you to rotate secrets that a job could read during the affected window. The Actions inventory section links every advisory.
+**How to fix it.** Move each listed action to the first patched version its advisory names, or later, and pin that release by its full commit SHA with the version in a comment. For an item read from a short tag such as `@v4`, or a short tag listed under Coverage, pin the full release (the first patched version or later, for example `v4.1.3`) or its commit SHA. Where the advisory names no patched version (a range such as `= 1` for a tag that was briefly replaced), move to a specific later release tag or to a commit SHA you have reviewed, not the moving tag. Read the advisory: some ask you to rotate secrets that a job could read during the affected window. The Actions inventory section links every advisory.
 
 **References**
 

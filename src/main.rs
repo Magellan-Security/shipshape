@@ -34,10 +34,20 @@ use model::Snapshot;
 const FINDINGS_FORMAT: u32 = 1;
 
 /// Whether a character from a file or from GitHub is safe to print on a terminal:
-/// no control characters, and no bidirectional overrides or isolates that would
-/// make the line read differently from what it says.
+/// no control characters, no bidirectional overrides or isolates that would make the
+/// line read differently from what it says, no invisible zero-width characters that
+/// make two names look the same, and no Unicode line or paragraph separators.
 pub(crate) fn terminal_safe(c: &char) -> bool {
-    !c.is_control() && !matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    !c.is_control()
+        && !matches!(
+            c,
+            '\u{200B}'..='\u{200F}'
+                | '\u{061C}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
 }
 
 /// Text for one terminal line: characters that are not [`terminal_safe`] are dropped.
@@ -92,13 +102,14 @@ enum Cmd {
         #[arg(long)]
         save_snapshot: bool,
         /// Parallel API workers (1-16)
-        #[arg(long, default_value_t = 8)]
-        workers: usize,
+        #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u8).range(1..=16))]
+        workers: u8,
         /// REST API root; for GitHub Enterprise Server use https://HOST/api/v3 and set SHIPSHAPE_TOKEN, GH_ENTERPRISE_TOKEN or GITHUB_ENTERPRISE_TOKEN, or run `gh auth login --hostname HOST` (GH_TOKEN and GITHUB_TOKEN are only sent to github.com)
         #[arg(long, default_value = "https://api.github.com", value_name = "URL")]
         api_url: String,
     },
     /// Re-run the checks on a saved snapshot, without calling GitHub
+    #[command(mut_arg("out", |a| a.help(REPORT_OUT_HELP)))]
     Report {
         /// A snapshot.json written by `scan --save-snapshot`
         snapshot: PathBuf,
@@ -112,7 +123,7 @@ enum Cmd {
     },
     /// List every check
     Checks {
-        /// Print as a Markdown table
+        /// Print the Markdown check catalogue instead (docs/checks.md): a summary table, then a section per check
         #[arg(long)]
         markdown: bool,
         /// List the public incidents mapped to checks instead, as Markdown (docs/incidents.md)
@@ -126,9 +137,12 @@ enum Cmd {
     },
 }
 
+/// `--out` on `report`, which never writes into the scan's own directory by default.
+const REPORT_OUT_HELP: &str = "Directory to write the report into [default: shipshape-reports/<org>-<collected>-report-<now>, and -2, -3, ... if that is taken, so it never replaces earlier files]";
+
 #[derive(clap::Args)]
 struct OutputArgs {
-    /// Directory to write the report into [default: shipshape-reports/<org>-<collected>; `report` adds -report-<now> (and -2, -3, ... if that is taken), so it never replaces earlier files]
+    /// Directory to write the report into [default: shipshape-reports/<org>-<collected>]
     #[arg(long, short, value_name = "DIR")]
     out: Option<PathBuf>,
     /// Do not open the report in a browser (the default when the CI environment variable is true)
@@ -221,7 +235,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if !out.quiet {
                 eprintln!("Shipshape {} · reading {org} (read-only)", env!("CARGO_PKG_VERSION"));
             }
-            let opts = collect::Options { only: repos, include_archived, workers: workers.clamp(1, 16), quiet: out.quiet };
+            let opts = collect::Options { only: repos, include_archived, workers: usize::from(workers), quiet: out.quiet };
             let mut snap = collect::collect(&gh, &org, &opts)?;
             checks::add_derived_gaps(&mut snap);
             finish(&snap, &out, Some(gh.calls()), save_snapshot, None)
@@ -287,6 +301,10 @@ fn finish(snap: &Snapshot, out: &OutputArgs, api_calls: Option<usize>, save_snap
     }
     let delta = out.baseline.as_ref().map(|prior| baseline::compare(prior, &audit, snap));
     let hidden = checks::hidden_repos(snap);
+    // Once per run: the report, the PDF, findings.json and the terminal all show the same paths.
+    let paths = paths::find(snap, &audit);
+    // Only the demo has neither an API call count nor a render time.
+    let demo = api_calls.is_none() && rendered_at.is_none();
     // The wall clock, not `collected_at`: an expiry is a calendar date.
     let acceptance = out.accept.as_ref().map(|file| accept::apply(&audit, file, dates::now_secs() / 86_400));
     let dir = match (&out.out, rendered_at) {
@@ -304,7 +322,20 @@ fn finish(snap: &Snapshot, out: &OutputArgs, api_calls: Option<usize>, save_snap
     };
 
     // The PDF comes first, so the HTML report knows whether it can link to one.
-    let pdf_name = if out.no_pdf { None } else { write_pdf(snap, &audit, api_calls, delta.as_ref(), acceptance.as_ref(), &dir, out.quiet) };
+    let pdf_name = if out.no_pdf {
+        None
+    } else {
+        let meta = report::Meta {
+            api_calls,
+            for_pdf: true,
+            delta: delta.as_ref(),
+            acceptance: acceptance.as_ref(),
+            paths: Some(&paths),
+            demo,
+            ..Default::default()
+        };
+        write_pdf(snap, &audit, &meta, &dir, out.quiet)
+    };
     if pdf_name.is_none() {
         // Do not leave a PDF from an earlier run beside a newer report.
         let _ = std::fs::remove_file(dir.join("report.pdf"));
@@ -316,35 +347,24 @@ fn finish(snap: &Snapshot, out: &OutputArgs, api_calls: Option<usize>, save_snap
         csv: Some("findings.csv".into()),
         delta: delta.as_ref(),
         acceptance: acceptance.as_ref(),
+        paths: Some(&paths),
+        demo,
         ..Default::default()
     };
     write_private(&html_path, report::render(snap, &audit, &meta).as_bytes())?;
-    let findings = findings_json(snap, &audit, delta.as_ref(), acceptance.as_ref());
+    let findings = findings_value(snap, &audit, &paths, delta.as_ref(), acceptance.as_ref());
     write_private(&dir.join("findings.json"), serde_json::to_string_pretty(&findings)?.as_bytes())?;
     // Always: it is small, and the same data as findings.json, laid out for spreadsheets.
     write_private(&dir.join("findings.csv"), export::findings_csv(&audit, delta.as_ref(), acceptance.as_ref()).as_bytes())?;
-    if let Some(path) = &out.sarif {
-        let workflow_ref = std::env::var("GITHUB_WORKFLOW_REF").ok();
-        let anchor = out.sarif_anchor.clone().unwrap_or_else(|| sarif::default_anchor(workflow_ref.as_deref()));
-        let input = sarif::Input { snap, audit: &audit, anchor: &anchor, delta: delta.as_ref(), acceptance: acceptance.as_ref() };
-        let log = sarif::render(&input);
-        let text = serde_json::to_string(&log)?;
-        write_private(path, text.as_bytes())?;
-        // Also with --quiet: each one changes what code scanning shows.
-        for warning in sarif::warnings(&input, &log, text.len()) {
-            eprintln!("shipshape: --sarif: {warning}");
-        }
-    }
     if save_snapshot {
         write_private(&dir.join("snapshot.json"), serde_json::to_string_pretty(snap)?.as_bytes())?;
     }
 
     if !out.quiet {
         eprintln!();
-        let mut lines = summary_lines(snap, &audit, org, delta.as_ref(), acceptance.as_ref());
-        // Only the demo has neither. Its advice, the last line, would have someone widen
-        // their real login to read more of an organization that does not exist.
-        let demo = api_calls.is_none() && rendered_at.is_none();
+        let mut lines = summary(snap, &audit, &paths, org, delta.as_ref(), acceptance.as_ref());
+        // The demo's advice, the last line, would have someone widen their real login to
+        // read more of an organization that does not exist.
         if demo && advice::summary_line(snap).is_some() {
             lines.pop();
         }
@@ -360,6 +380,20 @@ fn finish(snap: &Snapshot, out: &OutputArgs, api_calls: Option<usize>, save_snap
     if should_open(out.no_open, std::env::var("CI").ok().as_deref()) {
         open_in_browser(&shown);
     }
+    // After the report's path, so a SARIF file that cannot be written does not hide where the
+    // report is.
+    if let Some(path) = &out.sarif {
+        let workflow_ref = std::env::var("GITHUB_WORKFLOW_REF").ok();
+        let anchor = out.sarif_anchor.clone().unwrap_or_else(|| sarif::default_anchor(workflow_ref.as_deref()));
+        let input = sarif::Input { snap, audit: &audit, anchor: &anchor, delta: delta.as_ref(), acceptance: acceptance.as_ref() };
+        let log = sarif::render(&input);
+        let text = serde_json::to_string(&log)?;
+        write_private(path, text.as_bytes())?;
+        // Also with --quiet: each one changes what code scanning shows.
+        for warning in sarif::warnings(&input, &log, text.len()) {
+            eprintln!("shipshape: --sarif: {warning}");
+        }
+    }
     // Opt-in only: a job summary is readable by anyone who can see the run.
     if let Some(path) = &out.summary_md {
         append_private(path, &export::summary_markdown(snap, &audit, delta.as_ref(), acceptance.as_ref()))?;
@@ -369,6 +403,11 @@ fn finish(snap: &Snapshot, out: &OutputArgs, api_calls: Option<usize>, save_snap
         Gate { fail_on: out.fail_on, fail_on_new: out.fail_on_new, fail_on_unknown: out.fail_on_unknown, acceptance: acceptance.as_ref() };
     let code = exit_status(&audit, &gate, delta.as_ref(), hidden);
     // Say why, also with --quiet: otherwise a failed CI step has no visible cause.
+    if code == 2 {
+        for line in gate_lines(&audit, &gate, delta.as_ref()) {
+            eprintln!("{line}");
+        }
+    }
     if code == 3 {
         eprintln!(
             "shipshape: exit status 3 (--fail-on-unknown): {}. See Coverage in the report.",
@@ -394,10 +433,22 @@ fn default_dir(org: &str, collected_at: &str, rendered_at: Option<i64>) -> PathB
     PathBuf::from("shipshape-reports").join(name)
 }
 
-/// findings.json: the results for scripts and trend tracking.
+/// [`findings_value`], working out the attack paths.
+#[cfg(test)]
 fn findings_json(
     snap: &Snapshot,
     audit: &Audit,
+    delta: Option<&baseline::Delta>,
+    acceptance: Option<&accept::Acceptance>,
+) -> serde_json::Value {
+    findings_value(snap, audit, &paths::find(snap, audit), delta, acceptance)
+}
+
+/// findings.json: the results for scripts and trend tracking.
+fn findings_value(
+    snap: &Snapshot,
+    audit: &Audit,
+    paths: &paths::Paths,
     delta: Option<&baseline::Delta>,
     acceptance: Option<&accept::Acceptance>,
 ) -> serde_json::Value {
@@ -425,7 +476,7 @@ fn findings_json(
             v["incidents"] = serde_json::json!(incidents::ids(f));
             v
         }).collect::<Vec<_>>(),
-        "attack_paths": paths::find(snap, audit),
+        "attack_paths": paths,
         "baseline": delta,
         "acceptance": acceptance.map(accept::Acceptance::to_json),
     })
@@ -440,33 +491,18 @@ struct Gate<'a> {
     acceptance: Option<&'a accept::Acceptance>,
 }
 
-/// The most severe failing check that is not fully accepted.
-fn gated_worst(audit: &Audit, acceptance: Option<&accept::Acceptance>) -> Option<Severity> {
-    match acceptance {
-        None => audit.worst(),
-        Some(a) => audit.failed().filter(|f| !a.fully_accepted(f)).map(|f| f.severity).min(),
-    }
-}
-
 /// The exit status for a finished run: 2 when a check at or above `fail_on` failed, or
 /// something at or above `fail_on_new` is new or worse since the baseline; else 3 when
 /// `fail_on_unknown` is set and something was not assessed (a check, or repositories the
 /// token could not see or may not have seen); else 0. Items in the accept file count for neither threshold
 /// that ends in 2, except an item that got worse since the baseline.
 fn exit_status(audit: &Audit, gate: &Gate, delta: Option<&baseline::Delta>, hidden: Option<checks::Hidden>) -> u8 {
-    if let Some(threshold) = gate.fail_on {
-        if gated_worst(audit, gate.acceptance).map(|w| w <= threshold).unwrap_or(false) {
-            return 2;
-        }
-    }
-    // What could not be confirmed this time never trips this: that is --fail-on-unknown's job.
-    if let (Some(threshold), Some(delta)) = (gate.fail_on_new, delta) {
-        let accepted = |c: &baseline::Change| gate.acceptance.is_some_and(|a| a.is_accepted(&c.id, &c.repo, &c.name));
-        // An accept entry covers what was reviewed. Worse since the baseline (more open
-        // alerts, a higher severity) is something the entry did not review, so it counts.
-        if delta.new.iter().any(|c| c.severity <= threshold && !accepted(c)) || delta.worse.iter().any(|c| c.severity <= threshold) {
-            return 2;
-        }
+    let worst = match gate.acceptance {
+        None => audit.worst(),
+        Some(a) => audit.failed().filter(|f| !a.fully_accepted(f)).map(|f| f.severity).min(),
+    };
+    if gate.fail_on.is_some_and(|threshold| worst.is_some_and(|w| w <= threshold)) || fail_on_new_count(gate, delta) > 0 {
+        return 2;
     }
     // A check that passed on a partial read counts too: part of it was not assessed.
     // So do repositories the token could not see: every check missed them.
@@ -474,6 +510,42 @@ fn exit_status(audit: &Audit, gate: &Gate, delta: Option<&baseline::Delta>, hidd
         return 3;
     }
     0
+}
+
+/// How many failing checks at or above `--fail-on` are not accepted in full. 0 without it.
+fn fail_on_count(audit: &Audit, gate: &Gate) -> usize {
+    let Some(threshold) = gate.fail_on else { return 0 };
+    audit.failed().filter(|f| f.severity <= threshold && !gate.acceptance.is_some_and(|a| a.fully_accepted(f))).count()
+}
+
+/// How many things at or above `--fail-on-new` are new (and not accepted) or worse since the
+/// baseline. 0 without it. What could not be confirmed this time never counts: that is
+/// --fail-on-unknown's job.
+fn fail_on_new_count(gate: &Gate, delta: Option<&baseline::Delta>) -> usize {
+    let (Some(threshold), Some(delta)) = (gate.fail_on_new, delta) else { return 0 };
+    let accepted = |c: &baseline::Change| gate.acceptance.is_some_and(|a| a.is_accepted(&c.id, &c.repo, &c.name));
+    // An accept entry covers what was reviewed. Worse since the baseline (more open
+    // alerts, a higher severity) is something the entry did not review, so it counts.
+    delta.new.iter().filter(|c| c.severity <= threshold && !accepted(c)).count()
+        + delta.worse.iter().filter(|c| c.severity <= threshold).count()
+}
+
+/// The lines printed with exit status 2, one per threshold that tripped.
+fn gate_lines(audit: &Audit, gate: &Gate, delta: Option<&baseline::Delta>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let (Some(s), n @ 1..) = (gate.fail_on, fail_on_count(audit, gate)) {
+        let what = checks::plural(n, "failing check", "failing checks");
+        out.push(format!("shipshape: exit status 2 (--fail-on {}): {what} at {} or above.", s.key(), s.key()));
+    }
+    if let (Some(s), n @ 1..) = (gate.fail_on_new, fail_on_new_count(gate, delta)) {
+        let what = checks::plural(n, "finding", "findings");
+        out.push(format!(
+            "shipshape: exit status 2 (--fail-on-new {}): {what} at {} or above new or worse since the baseline.",
+            s.key(),
+            s.key()
+        ));
+    }
+    out
 }
 
 /// `exit_status` for a run whose token saw every repository.
@@ -524,10 +596,23 @@ fn path_line(p: &paths::Paths) -> String {
     }
 }
 
-/// The terminal summary, one line each, without the blank lines around it.
+/// [`summary`], working out the attack paths.
+#[cfg(test)]
 fn summary_lines(
     snap: &Snapshot,
     audit: &Audit,
+    org: &str,
+    delta: Option<&baseline::Delta>,
+    acceptance: Option<&accept::Acceptance>,
+) -> Vec<String> {
+    summary(snap, audit, &paths::find(snap, audit), org, delta, acceptance)
+}
+
+/// The terminal summary, one line each, without the blank lines around it.
+fn summary(
+    snap: &Snapshot,
+    audit: &Audit,
+    paths: &paths::Paths,
     org: &str,
     delta: Option<&baseline::Delta>,
     acceptance: Option<&accept::Acceptance>,
@@ -576,7 +661,7 @@ fn summary_lines(
     if top.len() > 8 {
         say!("    … and {} more critical or high (see the report)", top.len() - 8);
     }
-    say!("  {}", path_line(&paths::find(snap, audit)));
+    say!("  {}", path_line(paths));
     // After the top list, so its lines are not read as part of it.
     if let Some(d) = delta {
         let since = terminal_line(d.since.get(..10).unwrap_or(&d.since));
@@ -718,15 +803,7 @@ fn ignore_broken_pipe(result: std::io::Result<()>) -> std::io::Result<()> {
 }
 
 /// Write `report.pdf` into `dir` with an installed browser. Returns its file name.
-fn write_pdf(
-    snap: &Snapshot,
-    audit: &Audit,
-    api_calls: Option<usize>,
-    delta: Option<&baseline::Delta>,
-    acceptance: Option<&accept::Acceptance>,
-    dir: &Path,
-    quiet: bool,
-) -> Option<String> {
+fn write_pdf(snap: &Snapshot, audit: &Audit, meta: &report::Meta, dir: &Path, quiet: bool) -> Option<String> {
     let found = pdf::find_browser();
     if let (Some(bad), false) = (&found.bad_override, quiet) {
         let bad = terminal_line(&bad.display().to_string());
@@ -740,12 +817,11 @@ fn write_pdf(
     };
     let dir = dir.canonicalize().ok()?;
     let source = dir.join(".report-print.html");
-    let meta = report::Meta { api_calls, for_pdf: true, delta, acceptance, ..Default::default() };
-    write_private(&source, report::render(snap, audit, &meta).as_bytes()).ok()?;
+    write_private(&source, report::render(snap, audit, meta).as_bytes()).ok()?;
     let target = dir.join("report.pdf");
-    let ok = pdf::print(&browser, &source, &target, &dir.join(".browser-profile"));
+    let printed = pdf::print(&browser, &source, &target, &dir.join(".browser-profile"));
     let _ = std::fs::remove_file(&source);
-    if ok {
+    if printed.is_ok() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -754,9 +830,20 @@ fn write_pdf(
         Some("report.pdf".to_string())
     } else {
         if !quiet {
-            eprintln!("  The browser could not produce report.pdf; the HTML report is unaffected.");
+            eprintln!("  {}", pdf_failure_message(printed));
         }
         None
+    }
+}
+
+/// Said when the browser did not produce report.pdf.
+fn pdf_failure_message(printed: Result<(), pdf::Failure>) -> String {
+    match printed {
+        Err(pdf::Failure::TimedOut) => format!(
+            "The browser took more than {} seconds to print report.pdf, so it was stopped; the HTML report is unaffected. For a large organization, pass --no-pdf.",
+            pdf::TIMEOUT.as_secs()
+        ),
+        _ => "The browser could not produce report.pdf; the HTML report is unaffected.".to_string(),
     }
 }
 
@@ -775,6 +862,9 @@ fn create_private_dir(dir: &Path) -> Result<()> {
     if dir.is_dir() {
         // An existing directory keeps its permissions; it is not ours to change.
         return Ok(());
+    }
+    if dir.exists() {
+        bail!("{} is a file, not a directory", terminal_line(&dir.display().to_string()));
     }
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
@@ -1475,9 +1565,57 @@ mod tests {
     fn the_summary_org_name_drops_bidi_overrides() {
         // Q3: U+202E would make the line read "acme score 100/100, grade A)".
         assert_eq!(terminal_line("acme\u{202e})A edarg ,001/001 erocs"), "acme)A edarg ,001/001 erocs");
-        for c in ['\u{200e}', '\u{200f}', '\u{061c}', '\u{202a}', '\u{202d}', '\u{2066}', '\u{2069}', '\u{1b}', '\n', '\u{85}'] {
+        let invisible = ['\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{feff}', '\u{2028}', '\u{2029}'];
+        for c in ['\u{200e}', '\u{200f}', '\u{061c}', '\u{202a}', '\u{202d}', '\u{2066}', '\u{2069}', '\u{1b}', '\n', '\u{85}']
+            .into_iter()
+            .chain(invisible)
+        {
             assert_eq!(terminal_line(&format!("a{c}b")), "ab", "{:?}", c);
         }
         assert_eq!(terminal_line("acme-corp"), "acme-corp");
+    }
+
+    #[test]
+    fn exit_status_2_says_which_threshold_tripped() {
+        let snap = demo::snapshot();
+        let audit = checks::run(&snap);
+        let high = audit.failed().filter(|f| f.severity <= Severity::High).count();
+        let lines = gate_lines(&audit, &gate(Some(Severity::High), false), None);
+        assert_eq!(lines, [format!("shipshape: exit status 2 (--fail-on high): {high} failing checks at high or above.")]);
+        assert!(gate_lines(&clean_audit(), &gate(Some(Severity::High), false), None).is_empty());
+        let new = baseline::Delta { new: vec![change("ACT-001", Severity::High)], ..Default::default() };
+        let gate = Gate { fail_on: None, fail_on_new: Some(Severity::High), fail_on_unknown: false, acceptance: None };
+        assert_eq!(exit_code(&clean_audit(), &gate, Some(&new)), 2);
+        assert_eq!(
+            gate_lines(&clean_audit(), &gate, Some(&new)),
+            ["shipshape: exit status 2 (--fail-on-new high): 1 finding at high or above new or worse since the baseline."]
+        );
+    }
+
+    #[test]
+    fn cli_text_says_what_each_option_does() {
+        use clap::CommandFactory as _;
+        let mut cmd = Cli::command();
+        let mut help = |sub: &str| cmd.find_subcommand_mut(sub).unwrap().render_long_help().to_string();
+        assert!(help("checks").contains("Markdown check catalogue"));
+        for sub in ["scan", "demo"] {
+            let text = help(sub);
+            assert!(text.contains("shipshape-reports/<org>-<collected>]") && !text.contains("-report-"), "{sub}: {text}");
+        }
+        assert!(help("report").contains("<org>-<collected>-report-<now>"));
+        // Out of range is a usage error, not a value quietly changed.
+        for bad in ["0", "17", "999"] {
+            assert_eq!(parse_code(&["shipshape", "scan", "acme", "--workers", bad]), 64, "{bad}");
+        }
+        assert!(Cli::try_parse_from(["shipshape", "scan", "acme", "--workers", "16"]).is_ok());
+    }
+
+    #[test]
+    fn out_must_be_a_directory() {
+        let file = std::env::temp_dir().join(format!("shipshape-out-file-{}", std::process::id()));
+        std::fs::write(&file, "x").unwrap();
+        let err = create_private_dir(&file).unwrap_err().to_string();
+        let _ = std::fs::remove_file(&file);
+        assert!(err.ends_with("is a file, not a directory"), "{err}");
     }
 }

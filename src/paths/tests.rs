@@ -772,3 +772,118 @@ fn the_docs_list_every_rule() {
         assert!(docs.contains(&format!("## {}: {}", r.id, r.title)), "docs/attack-paths.md lacks {}", r.id);
     }
 }
+
+/// Private repositories this token could not see may be the victims, or hold the secrets: the
+/// rules that end in a private repository are not assessed, never quietly empty.
+#[test]
+fn hidden_private_repositories_leave_routes_not_assessed() {
+    for classic in [false, true] {
+        let hidden = checks::hidden_private_demo(classic);
+        let p = run(&hidden);
+        let not_assessed: Vec<&str> = p.not_assessed.iter().map(|x| x.id).collect();
+        assert!(not_assessed.contains(&"PATH-001"), "{classic}: {not_assessed:?}");
+        assert!(unread(&hidden, "PATH-001").contains("visible to this token"), "{}", unread(&hidden, "PATH-001"));
+        // PATH-004 is looked for only below write; the demo's base permission is write.
+        let read = {
+            let mut s = hidden.clone();
+            s.org["default_repository_permission"] = json!("read");
+            s
+        };
+        assert!(run(&read).not_assessed.iter().any(|x| x.id == "PATH-004"), "{classic}");
+        assert!(!run(&hidden).not_assessed.iter().any(|x| x.id == "PATH-004"), "{classic}: with write a member needs no fork");
+        // An outside collaborator without a second factor whose only listed access is hidden.
+        let outside = {
+            let mut s = hidden.clone();
+            s.outside_two_factor_disabled = Some(vec!["ghost_fictional".into()]);
+            s
+        };
+        assert!(unread(&outside, "PATH-003").contains("ghost_fictional"), "{classic}: {}", unread(&outside, "PATH-003"));
+        assert!(unread(&outside, "PATH-003").contains("could not see"), "{classic}");
+    }
+    // With nothing public, the hidden repositories reach no shared runner: nothing to say.
+    let mut private_only = checks::hidden_private_demo(false);
+    for r in &mut private_only.repos {
+        r.visibility = "private".into();
+    }
+    assert!(!run(&private_only).not_assessed.iter().any(|x| x.id == "PATH-001"));
+    // Every repository visible: the demo's PATH-001 is found and not marked as hidden.
+    assert!(!unread(&demo::snapshot(), "PATH-001").contains("visible to this token"));
+}
+
+/// PATH-001 makes a route per public repository and runner group, and every one of them ends in
+/// the same private repositories. That list is shared, not copied: copied, 3000 repositories and
+/// 60 groups took 10 GB.
+#[test]
+fn a_shared_runner_in_a_large_organization_shares_its_lists() {
+    let snap = demo_with(|s| {
+        let (public, private) = (repo(s, "web-app").clone(), repo(s, "infra").clone());
+        for n in 0..500 {
+            s.repos.push(Repo { name: format!("pub-{n}"), ..public.clone() });
+            s.repos.push(Repo { name: format!("priv-{n}"), ..private.clone() });
+        }
+        let runner = s.org_runners.as_ref().unwrap()[0].clone();
+        for g in 0..20 {
+            let id = 100 + g;
+            s.runner_groups.as_mut().unwrap().push(RunnerGroup {
+                id,
+                name: format!("farm-{g}"),
+                visibility: "all".into(),
+                // Half of them do not say whether they take public repositories: not settled.
+                allows_public_repositories: if g % 2 == 0 { Some(true) } else { None },
+                ..Default::default()
+            });
+            let mut r = runner.clone();
+            (r.name, r.runner_group_id, r.ephemeral) = (format!("farm-{g}-01"), Some(id), Some(false));
+            s.org_runners.as_mut().unwrap().push(r);
+        }
+    });
+    let audit = checks::run(&snap);
+    let cx = Cx::new(&snap, &audit);
+    let mut out = Out::default();
+    shared_runner(&cx, &mut out);
+    assert!(out.routes.len() >= 500 * 20, "{}", out.routes.len());
+    let last = &out.routes[out.routes.len() - 1].steps[2];
+    assert!(last.len() > 500 && Rc::strong_count(last) > 500, "the private repositories are one shared list");
+    let start = std::time::Instant::now();
+    let p = find(&snap, &audit);
+    let took = start.elapsed();
+    assert!(p.found.iter().any(|p| p.id == "PATH-001"));
+    assert!(took.as_secs() < 30, "attack paths took {took:?}");
+    // One reason per runner group, not one per public repository and group.
+    let reasons = p.not_assessed.iter().filter(|x| x.id == "PATH-001").map(|x| x.reasons.len()).sum::<usize>();
+    assert!((10..100).contains(&reasons), "{reasons} reasons");
+    let shown = unread(&snap, "PATH-001");
+    assert!(shown.contains("Through web-app, pub-0, pub-1, pub-2, pub-3 and 496 more → runner group farm-1 → "), "{shown}");
+}
+
+/// A backtick in a name would end the code span `names` wraps it in.
+#[test]
+fn names_are_plain_inside_their_code_spans() {
+    assert_eq!(names(["a`b", "c"]), "`a b` and `c`");
+    assert_eq!(names(["1", "2", "3", "4", "5", "6", "7"]), "`1`, `2`, `3`, `4`, `5` and 2 more");
+    assert_eq!(names(Vec::<String>::new()), "");
+}
+
+/// Organization secrets are one link per private repository, not one per secret and repository.
+#[test]
+fn organization_secrets_are_one_link_per_repository() {
+    let snap = demo_with(|s| {
+        read_base(s);
+        let mut list: Vec<Secret> =
+            (0..30).map(|n| Secret { name: format!("S{n:02}"), visibility: "all".into(), ..Default::default() }).collect();
+        list.push(Secret { name: "PICKED".into(), visibility: "selected".into(), ..Default::default() });
+        s.org_secrets = Some(list);
+    });
+    let p = get(&snap, "PATH-004");
+    let links = &p.steps[3].links;
+    assert_eq!(links.len(), 2, "{links:?}");
+    assert!(
+        links[0].sure && links[0].detail.contains("organization secrets `S00`") && links[0].detail.contains("and 25 more"),
+        "{links:?}"
+    );
+    // It cites ACT-010 for one of the secrets that check lists; no fix is offered for it.
+    assert_eq!((links[0].check, links[0].item.as_str()), (Some("ACT-010"), "S00"));
+    assert!(links.iter().all(|l| l.fixes.is_empty()));
+    assert!(!links[1].sure && links[1].detail.contains("organization secret `PICKED`; which repositories are selected"), "{links:?}");
+    assert_eq!(fixes(&p), ["ACT-014"]);
+}

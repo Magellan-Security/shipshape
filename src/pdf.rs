@@ -7,7 +7,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the browser may take to print. A very large report can take longer.
+pub const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Why [`print`] produced no PDF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// The browser could not be started, failed, or wrote nothing.
+    Failed,
+    /// The browser took longer than [`TIMEOUT`] and was stopped.
+    TimedOut,
+}
 
 /// What [`find_browser`] found.
 #[derive(Debug, PartialEq)]
@@ -104,9 +114,9 @@ fn candidates(os: &str, local_app_data: Option<&Path>, path_dirs: &[PathBuf]) ->
     out
 }
 
-/// Print `html` (a local file) to `pdf`. Returns false, leaving nothing
-/// behind, if the browser fails or takes too long.
-pub fn print(browser: &Path, html: &Path, pdf: &Path, profile: &Path) -> bool {
+/// Print `html` (a local file) to `pdf`. Leaves nothing behind if the browser fails or
+/// takes too long.
+pub fn print(browser: &Path, html: &Path, pdf: &Path, profile: &Path) -> Result<(), Failure> {
     let _ = std::fs::remove_file(pdf);
     let spawned = Command::new(browser)
         .arg("--headless=new")
@@ -129,27 +139,29 @@ pub fn print(browser: &Path, html: &Path, pdf: &Path, profile: &Path) -> bool {
         .stderr(Stdio::null())
         .spawn();
     let Ok(mut child) = spawned else {
-        return false;
+        return Err(Failure::Failed);
     };
     let started = Instant::now();
     let finished = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status.success(),
+            Ok(Some(status)) if status.success() => break Ok(()),
+            Ok(Some(_)) => break Err(Failure::Failed),
             Ok(None) if started.elapsed() > TIMEOUT => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break false;
+                break Err(Failure::TimedOut);
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-            Err(_) => break false,
+            Err(_) => break Err(Failure::Failed),
         }
     };
     let _ = std::fs::remove_dir_all(profile);
-    let ok = finished && std::fs::metadata(pdf).map(|m| m.len() > 0).unwrap_or(false);
-    if !ok {
+    let written = std::fs::metadata(pdf).map(|m| m.len() > 0).unwrap_or(false);
+    let result = finished.and(if written { Ok(()) } else { Err(Failure::Failed) });
+    if result.is_err() {
         let _ = std::fs::remove_file(pdf);
     }
-    ok
+    result
 }
 
 /// `file://` URL for an absolute path, percent-encoding what a URL cannot carry.
