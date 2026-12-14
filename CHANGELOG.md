@@ -159,9 +159,33 @@ Shipshape has not had a release yet. This section describes what is on `main` to
 - Branch, deploy key, environment, secret and action names with a backtick can no longer end a
   code span in a finding's detail. ACT-001 dates the `actions/checkout` refusal to June 2026
   (v7, backported to v2 to v6 in July 2026).
+- Attack paths when private repositories are hidden from the token: PATH-001 and PATH-004 are
+  listed as not fully assessed instead of disappearing, and an outside collaborator without a
+  second factor whose only access is hidden keeps a "not settled" PATH-003 route.
+- Attack paths in large organizations: PATH-001 shares the lists its routes have in common
+  instead of copying them (3000 repositories and 60 runner groups went from 10.8 GB to about
+  300 MB), the paths are worked out once per run instead of up to four times, routes that are
+  not settled and differ only in where they start share one reason, and a repository's
+  organization secrets are one link. A backtick in a name no longer breaks the formatting of a
+  path.
+- `report.pdf` shows at most 50 affected rows per finding ("And N more: see findings.csv") and
+  leaves out the search text, so a large organization prints within the time limit; when the
+  browser times out, Shipshape says so and suggests `--no-pdf`.
+- Exit status 2 prints which threshold tripped and how many checks or findings tripped it, also
+  with `--quiet`.
+- The demo report's Coverage no longer suggests changing a token for the fictional organization.
+- When `--sarif` cannot be written, the report's path is still printed: the SARIF file and the
+  job summary are written after it.
+- CLI: `--workers` outside 1 to 16 is a usage error instead of being changed silently, `--out`
+  naming a file says it is not a directory, and the help for `checks --markdown` and for `--out`
+  on `scan` and `demo` says what they do.
 
 ### Security
 
+- Control characters and bidirectional overrides or isolates from GitHub become U+FFFD in the
+  report, so a name cannot reorder the sentence around it. Text for the terminal, SARIF and the
+  job summary also leaves out zero-width characters, the byte order mark and Unicode line
+  separators.
 - Report files are written owner-only (`0700` directory, `0600` files).
 - Everything from GitHub is escaped in the report, and the page carries a strict
   Content-Security-Policy. Spreadsheet formulas in `findings.csv` are neutralised.

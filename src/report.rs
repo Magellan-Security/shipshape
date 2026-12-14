@@ -45,8 +45,18 @@ pub struct Meta<'a> {
     pub delta: Option<&'a Delta>,
     /// What the `--accept` file covers, when one was given.
     pub acceptance: Option<&'a Acceptance>,
+    /// The attack paths, worked out once per run. None: `render` works them out.
+    pub paths: Option<&'a Paths>,
+    /// The built-in fictional organization: Coverage does not tell anyone to change a real token.
+    pub demo: bool,
 }
 
+/// Most affected rows a finding shows in the PDF; findings.csv and findings.json have them all.
+const PDF_ITEM_ROWS: usize = 50;
+
+/// Escape for HTML text and attribute values. Control characters and bidirectional overrides
+/// or isolates (anything [`crate::terminal_safe`] refuses, except line breaks and tabs) become
+/// U+FFFD, so a name from GitHub cannot reorder the sentence around it.
 pub fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for c in s.chars() {
@@ -56,6 +66,8 @@ pub fn esc(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&#39;"),
+            '\n' | '\t' => out.push(c),
+            c if !crate::terminal_safe(&c) => out.push('\u{FFFD}'),
             _ => out.push(c),
         }
     }
@@ -292,7 +304,14 @@ pub fn render(snap: &Snapshot, audit: &Audit, meta: &Meta) -> String {
         snap.repos.iter().filter(|r| r.active()).flat_map(|r| ctx.workflows(r).into_iter().flatten().map(|(_, a)| (r.name.as_str(), a))),
     );
 
-    let paths = paths::find(snap, audit);
+    let computed;
+    let paths = match meta.paths {
+        Some(p) => p,
+        None => {
+            computed = paths::find(snap, audit);
+            &computed
+        }
+    };
 
     let mut h = String::with_capacity(256 * 1024);
     let csp = format!(
@@ -349,7 +368,7 @@ pub fn render(snap: &Snapshot, audit: &Audit, meta: &Meta) -> String {
     );
 
     overview(&mut h, snap, audit, meta, failing, unknown, inspected);
-    attack_paths(&mut h, &paths, meta);
+    attack_paths(&mut h, paths, meta);
     findings(&mut h, snap, audit, meta);
     repositories(&mut h, snap, audit, today);
     actions_inventory(&mut h, snap, &inventory);
@@ -914,7 +933,8 @@ fn findings(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta) {
                 write!(h, r###"<div class="group"><h3>{label} <span class="gcount num">{}</span></h3><div class="list">"###, list.len());
         }
         for f in list {
-            finding(h, f, snap, for_pdf && matches!(f.status, Status::Fail | Status::Unknown), marks.as_ref(), meta.acceptance);
+            let open = for_pdf && matches!(f.status, Status::Fail | Status::Unknown);
+            finding(h, f, snap, open, for_pdf, marks.as_ref(), meta.acceptance);
         }
         h.push_str(if collapsed { "</div></details>\n" } else { "</div></div>\n" });
     }
@@ -922,7 +942,17 @@ fn findings(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta) {
     h.push('\n');
 }
 
-fn finding(h: &mut String, f: &Finding, snap: &Snapshot, open: bool, marks: Option<&Marks>, acceptance: Option<&Acceptance>) {
+/// One finding's card. `for_pdf`: the printed variant, with no search text and at most
+/// [`PDF_ITEM_ROWS`] affected rows, so a large organization still prints in time.
+fn finding(
+    h: &mut String,
+    f: &Finding,
+    snap: &Snapshot,
+    open: bool,
+    for_pdf: bool,
+    marks: Option<&Marks>,
+    acceptance: Option<&Acceptance>,
+) {
     // New or worse since the baseline: the organization setting itself, or any affected item.
     let marked = marks.is_some_and(|m| {
         f.status == Status::Fail && (m.get(f.id, "", "").is_some() || f.items.iter().any(|i| m.get(f.id, &i.repo, &i.name).is_some()))
@@ -949,33 +979,39 @@ fn finding(h: &mut String, f: &Finding, snap: &Snapshot, open: bool, marks: Opti
     repos.dedup();
     // What the search box matches: the finding's own words, not the fixed headings,
     // the why/fix text or the reference URLs that every check carries.
-    let mut text: Vec<String> = vec![f.id.to_string(), f.title.replace('`', ""), scope_text(f), f.note.replace('`', "")];
-    if let Some(u) = &f.upgrade {
-        text.push(u.needs.clone());
-    }
-    if marked {
-        text.push("new".into());
-    }
-    if accepted > 0 {
-        text.push("accepted".into());
-    }
-    if expired > 0 {
-        text.push("expired".into());
-    }
-    if !seen.is_empty() {
-        text.push("seen in the wild incident".into());
-    }
-    for (i, ..) in &seen {
-        text.push(i.name.to_string());
-    }
-    for i in &f.items {
-        text.push(i.name.clone());
-        text.push(i.detail.replace('`', ""));
-    }
-    let text = text.iter().map(|t| t.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ").to_lowercase();
+    // The PDF has no search box.
+    let text = if for_pdf {
+        String::new()
+    } else {
+        let mut text: Vec<String> = vec![f.id.to_string(), f.title.replace('`', ""), scope_text(f), f.note.replace('`', "")];
+        if let Some(u) = &f.upgrade {
+            text.push(u.needs.clone());
+        }
+        if marked {
+            text.push("new".into());
+        }
+        if accepted > 0 {
+            text.push("accepted".into());
+        }
+        if expired > 0 {
+            text.push("expired".into());
+        }
+        if !seen.is_empty() {
+            text.push("seen in the wild incident".into());
+        }
+        for (i, ..) in &seen {
+            text.push(i.name.to_string());
+        }
+        for i in &f.items {
+            text.push(i.name.clone());
+            text.push(i.detail.replace('`', ""));
+        }
+        let text = text.iter().map(|t| t.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ").to_lowercase();
+        format!(r###" data-text="{}""###, esc(&text))
+    };
     let _ = write!(
         h,
-        r###"<details class="card finding" id="f-{id}" data-text="{text}" data-sev="{sev}" data-cat="{cat}" data-status="{status}" data-repos="{repos}"{open}>
+        r###"<details class="card finding" id="f-{id}"{text} data-sev="{sev}" data-cat="{cat}" data-status="{status}" data-repos="{repos}"{open}>
 <summary>{pill}<span class="id">{id}</span><span class="title">{title}{needs}{new}{accept_tags}{wild}</span><span class="where">{scope}</span></summary>
 <div class="body">"###,
         open = if open { " open" } else { "" },
@@ -984,7 +1020,6 @@ fn finding(h: &mut String, f: &Finding, snap: &Snapshot, open: bool, marks: Opti
         cat = f.category.key(),
         status = f.status.key(),
         repos = esc(&repos.join(" ")),
-        text = esc(&text),
         pill = pill(f.severity),
         title = if f.status == Status::Pass {
             format!(r###"<span class="muted">Not found: </span>{}"###, rich(f.title))
@@ -1021,7 +1056,8 @@ fn finding(h: &mut String, f: &Finding, snap: &Snapshot, open: bool, marks: Opti
     );
     if !f.items.is_empty() {
         h.push_str(r###"<div class="wide"><h4>Affected</h4><div class="tablewrap"><table><tbody>"###);
-        for i in &f.items {
+        let shown = if for_pdf { PDF_ITEM_ROWS } else { f.items.len() };
+        for i in f.items.iter().take(shown) {
             let mut tag = match marks.and_then(|m| m.get(f.id, &i.repo, &i.name)) {
                 Some(word) => format!(r###" <span class="tag new">{word}</span>"###),
                 None => String::new(),
@@ -1058,6 +1094,9 @@ fn finding(h: &mut String, f: &Finding, snap: &Snapshot, open: bool, marks: Opti
         }
         // Filled by report.js (textContent) when the repository filter hides rows.
         h.push_str(r###"</tbody></table></div><p class="muted others hidden"></p>"###);
+        if f.items.len() > shown {
+            let _ = write!(h, r###"<p class="muted">And {} more: see findings.csv.</p>"###, f.items.len() - shown);
+        }
         if f.unknown > 0 {
             let _ = write!(h, r###"<p class="muted">{} more could not be assessed.</p>"###, f.unknown);
         }
@@ -1582,6 +1621,9 @@ fn token_card(h: &mut String, snap: &Snapshot) {
     );
 }
 
+/// What the demo report says instead of a change to the token.
+const DEMO_HINT: &str = "Nothing to change: this is the fictional demo organization. On a real organization, this column says which scope or permission to add, if any.";
+
 fn coverage(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, inspected: usize) {
     let role = match snap.viewer.role.as_deref() {
         Some("admin") => "organization owner",
@@ -1646,7 +1688,10 @@ fn coverage(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, inspect
                 plural(g.repos.len(), "repository", "repositories")
             };
             let mut how = gap_hint(g.gap, snap);
-            if card && !advice::gap_read_permissions(std::slice::from_ref(g.gap)).is_empty() {
+            if meta.demo {
+                // Advice for a login that exists, about an organization that does not.
+                how = DEMO_HINT.into();
+            } else if card && !advice::gap_read_permissions(std::slice::from_ref(g.gap)).is_empty() {
                 if !how.ends_with('.') {
                     how.push('.');
                 }
@@ -2570,5 +2615,77 @@ mod tests {
         let audit = crate::checks::run(&snap);
         let html = render(&snap, &audit, &Meta { for_pdf: true, ..Default::default() });
         assert!(html.contains(r#"<div class="group"><h3>Could not be assessed "#));
+    }
+
+    #[test]
+    fn bidi_and_control_characters_cannot_reorder_the_report() {
+        // A right-to-left override in a branch name would make the sentence after it read backwards.
+        assert_eq!(esc("main\u{202e}txt.exe"), "main\u{FFFD}txt.exe");
+        for c in
+            ['\u{202a}', '\u{2066}', '\u{2069}', '\u{200e}', '\u{200f}', '\u{061c}', '\u{1b}', '\u{85}', '\u{200b}', '\u{feff}', '\u{2028}']
+        {
+            assert_eq!(esc(&format!("a{c}b")), "a\u{FFFD}b", "{c:?}");
+        }
+        assert_eq!(esc("a\nb\tc é 東京"), "a\nb\tc é 東京");
+        let mut snap = crate::demo::snapshot();
+        for r in &mut snap.repos {
+            r.default_branch = "main\u{202e}evitcetorp".into();
+        }
+        let audit = crate::checks::run(&snap);
+        let html = render(&snap, &audit, &Meta::default());
+        assert!(!html.contains('\u{202e}'), "no override reaches the page");
+        // The checks already turn it into a space in a finding's code span (`plain_name`); the
+        // repositories inventory shows the raw name, where `esc` replaces it.
+        assert!(finding_html(&html, "BP-001").contains("<code>main evitcetorp</code>"), "{}", finding_html(&html, "BP-001"));
+        assert!(html.contains("<code>main\u{FFFD}evitcetorp</code>"), "the inventory escapes the raw branch name");
+    }
+
+    #[test]
+    fn the_pdf_caps_the_affected_rows_of_a_finding() {
+        let mut snap = crate::demo::snapshot();
+        let first = crate::checks::run(&snap).findings.iter().find(|f| f.id == "BP-001").unwrap().items[0].repo.clone();
+        let template = snap.repos.iter().find(|r| r.name == first).unwrap().clone();
+        for n in 0..PDF_ITEM_ROWS + 7 {
+            snap.repos.push(Repo { name: format!("unprotected-{n}"), ..template.clone() });
+        }
+        let audit = crate::checks::run(&snap);
+        let failing = audit.findings.iter().find(|f| f.id == "BP-001").unwrap();
+        let total = failing.items.len();
+        assert!(total > PDF_ITEM_ROWS, "{total}");
+        let rows = |html: &str| finding_html(html, "BP-001").matches("<tr data-repo=").count();
+        let screen = render(&snap, &audit, &Meta::default());
+        assert_eq!(rows(&screen), total);
+        assert!(!finding_html(&screen, "BP-001").contains("see findings.csv"));
+        let pdf = render(&snap, &audit, &Meta { for_pdf: true, ..Default::default() });
+        assert_eq!(rows(&pdf), PDF_ITEM_ROWS);
+        let more = format!("And {} more: see findings.csv.", total - PDF_ITEM_ROWS);
+        assert!(finding_html(&pdf, "BP-001").contains(&more), "{}", finding_html(&pdf, "BP-001"));
+        // The PDF has no search box, so it carries no search text either.
+        assert!(!pdf.contains("data-text=") && screen.contains("data-text="));
+        assert!(!pdf.contains("style=") && !screen.contains("style="));
+    }
+
+    #[test]
+    fn the_demo_report_does_not_tell_anyone_to_change_a_real_token() {
+        let snap = crate::demo::snapshot();
+        let audit = crate::checks::run(&snap);
+        let coverage = |html: &str| html[html.find(r#"<section id="coverage""#).unwrap()..].to_string();
+        let scan = coverage(&render(&snap, &audit, &Meta::default()));
+        assert!(scan.contains("gh auth refresh"), "a real scan names the change");
+        for for_pdf in [false, true] {
+            let demo = coverage(&render(&snap, &audit, &Meta { demo: true, for_pdf, ..Default::default() }));
+            assert!(!demo.contains("gh auth refresh") && !demo.contains("Add the <code>"), "{demo}");
+            assert!(demo.contains("this is the fictional demo organization"), "{demo}");
+        }
+    }
+
+    #[test]
+    fn paths_worked_out_once_are_the_ones_shown() {
+        let snap = crate::demo::snapshot();
+        let audit = crate::checks::run(&snap);
+        let mut paths = paths::find(&snap, &audit);
+        paths.found.retain(|p| p.id == "PATH-003");
+        let html = render(&snap, &audit, &Meta { paths: Some(&paths), ..Default::default() });
+        assert!(html.contains(r#"id="p-PATH-003""#) && !html.contains(r#"id="p-PATH-001""#));
     }
 }

@@ -21,6 +21,12 @@ and no effect on findings, the score, exit codes, baselines, SARIF or CSV.
   own, and keeps a fix for the others from being credited. A route that rests on one is listed under
   "Not fully assessed" with the reason. Shipshape does not collect team access, so where a rule
   would need it the route is not assessed.
+- **Repositories the token could not see are not left out quietly.** When private or internal
+  repositories were hidden from the token (or may have been), PATH-001 is listed as not fully
+  assessed wherever a public repository can reach a shared self-hosted runner group, and so is
+  PATH-004 wherever members read below write: a hidden repository may be the one that shares the
+  runner or holds the secrets. An outside collaborator without a second factor whose access
+  Shipshape cannot see keeps a "not settled" route under PATH-003.
 - **Finding none does not mean there is none,** and accepting a risk (`--accept`) does not close a
   route: the step is marked accepted.
 
@@ -30,6 +36,9 @@ In `findings.json`, `attack_paths` has `found` (each with `id`, `steps` and thei
 Each entry in `breaks` is a set of checks that closes the path when all are fixed; a set of one is a
 fix credited on its own. The report shows the first few links and routes of each path;
 `findings.json` lists them all, which in a large organization can run to thousands of entries.
+Routes that are not settled and differ only in where they start share one reason under
+`not_assessed` (for PATH-001, one per runner group, naming the first few public repositories), and
+a repository's organization secrets are one link, not one per secret.
 
 ## PATH-001: A stranger's pull request reaches private repositories through a shared runner
 
@@ -109,7 +118,8 @@ repositories listed. Looked for only where the base permission is below write.
    workflow that ACT-001 or ACT-002 lists.
 4. There are secrets: repository secrets, or organization secrets that reach it (not on the Free
    plan, where they do not reach private repositories; if the plan could not be read, they are not
-   settled).
+   settled). Organization secrets are named in one link per repository; secrets shared with
+   selected repositories are not settled, since which repositories are selected is not collected.
 
 Turning forking off is not credited: whether forks made before that remain is not settled, so with
 forking off a route that ACT-014 still opens is listed as not fully assessed.
