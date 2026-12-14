@@ -72,7 +72,8 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   SARIF, the GitHub Action, Docker and Homebrew, the check catalogue, token links), the quick
   start near the top, and a new demo screenshot that shows attack paths, with a dark variant
   for GitHub's dark theme. The action and code scanning details moved to
-  `docs/github-action.md`, and CI now checks the action pins there too.
+  `docs/github-action.md`, and CI now checks the action pins there too. A test keeps every
+  check and area count in the README and the landing page in step with the registry.
 - Running without a Rust toolchain: a `Dockerfile` (distroless, non-root) and a HEAD-only
   Homebrew formula in `Formula/`, both building from this repository. Nothing is published.
 - `docs/checks.md` is a check catalogue: one section per check with why it matters, how to fix

@@ -11,14 +11,6 @@ report that says what to fix first and how.**
 **[Open the live demo report](https://magellan-security.github.io/shipshape/demo/)** for a
 fictional organization, in your browser: no install, no token.
 
-<a href="https://magellan-security.github.io/shipshape/demo/">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/report-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="docs/report.png">
-    <img alt="The Shipshape report for a fictional organization: the score, the checks to fix first, Seen in the wild and attack paths" src="docs/report.png">
-  </picture>
-</a>
-
 ## Quick start
 
 You need [Rust](https://rustup.rs) 1.88 or newer, a C compiler, and the
@@ -40,6 +32,14 @@ The report opens in your browser and is saved in `shipshape-reports/` in the cur
 lists your organization's weak points, so do not commit it. The default `gh auth login` is enough
 to start, and the report is most complete for an organization owner. Whatever could not be read is
 listed under Coverage with how to include it.
+
+<a href="https://magellan-security.github.io/shipshape/demo/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/report-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/report.png">
+    <img alt="The Shipshape report for a fictional organization: the score, the checks to fix first, Seen in the wild and attack paths" src="docs/report.png">
+  </picture>
+</a>
 
 ## What you get
 
