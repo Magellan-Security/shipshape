@@ -137,30 +137,178 @@ mod origin_tests {
 /// accepted as command-line arguments, which leak into process listings. Returns the
 /// token and where it came from: the environment variable's name, or `gh`.
 ///
-/// For another host (GitHub Enterprise Server), `GH_TOKEN` and `GITHUB_TOKEN`
-/// are ignored and the `gh` lookup is scoped to that host, so a github.com
-/// token is not sent to another server by accident.
-pub fn discover_token(api_url: &str) -> Option<(String, &'static str)> {
-    let names: &[&str] = if is_dotcom(api_url) {
+/// The `gh` lookup always names the host, in both directions: without `--hostname`, gh
+/// answers for its default host (`GH_HOST`, or the only host it is signed in to), which
+/// could send another server's token to github.com. For another host (GitHub Enterprise
+/// Server), `GH_TOKEN` and `GITHUB_TOKEN` are also ignored, so a github.com token is not
+/// sent to that server by accident.
+pub fn discover_token(api_url: &str) -> Result<(String, &'static str), NoToken> {
+    discover_token_with(api_url, &|name| std::env::var(name).ok(), &run_gh)
+}
+
+/// The environment variables [`discover_token`] reads for this API root, in order.
+fn token_names(api_url: &str) -> &'static [&'static str] {
+    if is_dotcom(api_url) {
         &["SHIPSHAPE_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"]
     } else {
         &["SHIPSHAPE_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
-    };
-    for name in names {
-        if let Ok(v) = std::env::var(name) {
-            if !v.trim().is_empty() {
-                return Some((v.trim().to_string(), name));
-            }
+    }
+}
+
+/// [`discover_token`] with the environment and the GitHub CLI passed in, so tests never run
+/// the real `gh` or read the real environment.
+fn discover_token_with(
+    api_url: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+    gh: &dyn Fn(&[&str]) -> GhAnswer,
+) -> Result<(String, &'static str), NoToken> {
+    let mut empty = Vec::new();
+    for name in token_names(api_url) {
+        match env(name) {
+            Some(v) if !v.trim().is_empty() => return Ok((v.trim().to_string(), name)),
+            Some(_) => empty.push(*name),
+            None => {}
         }
     }
-    let mut cmd = Command::new("gh");
-    cmd.args(["auth", "token"]);
-    if !is_dotcom(api_url) {
-        cmd.args(["--hostname", gh_host(api_url)]);
+    let host = if is_dotcom(api_url) { "github.com" } else { gh_host(api_url) };
+    let answer = match gh(&["auth", "token", "--hostname", host]) {
+        GhAnswer::Token(token) if !token.trim().is_empty() => return Ok((token.trim().to_string(), "gh")),
+        GhAnswer::Token(_) => GhAnswer::NoToken(String::new()),
+        other => other,
+    };
+    // Set for github.com, which this host never gets.
+    let elsewhere = if is_dotcom(api_url) {
+        Vec::new()
+    } else {
+        ["GH_TOKEN", "GITHUB_TOKEN"].into_iter().filter(|n| env(n).is_some_and(|v| !v.trim().is_empty())).collect()
+    };
+    let in_actions = env("GITHUB_ACTIONS").as_deref() == Some("true");
+    Err(NoToken { api_url: api_url.to_string(), empty, elsewhere, gh: answer, in_actions })
+}
+
+/// What `gh auth token` gave.
+#[derive(Debug, PartialEq)]
+pub enum GhAnswer {
+    Token(String),
+    /// `gh` is not on PATH.
+    NotInstalled,
+    /// It ran and printed no token, with the first line it wrote to stderr: usually not
+    /// signed in to that host or the sign-in expired, but also a config it could not read,
+    /// or a gh too old to have `auth token`.
+    NoToken(String),
+    /// It could not be started for another reason.
+    Failed(String),
+}
+
+fn run_gh(args: &[&str]) -> GhAnswer {
+    gh_answer(Command::new("gh").args(args).output())
+}
+
+fn gh_answer(result: std::io::Result<std::process::Output>) -> GhAnswer {
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => GhAnswer::NotInstalled,
+        Err(e) => GhAnswer::Failed(e.to_string()),
+        Ok(out) if out.status.success() => GhAnswer::Token(String::from_utf8_lossy(&out.stdout).trim().to_string()),
+        Ok(out) => GhAnswer::NoToken(first_line(&String::from_utf8_lossy(&out.stderr))),
     }
-    let out = cmd.output().ok()?;
-    let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && !token.is_empty()).then_some((token, "gh"))
+}
+
+/// The first line with text in it, cut to 200 characters, with control characters
+/// replaced: it is printed in the terminal.
+fn first_line(text: &str) -> String {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    let line = match line.char_indices().nth(200) {
+        Some((cut, _)) => format!("{}…", &line[..cut]),
+        None => line.to_string(),
+    };
+    crate::terminal_text(&line)
+}
+
+/// Why no token was found, for a message that says what to do next.
+#[derive(Debug)]
+pub struct NoToken {
+    api_url: String,
+    /// Variables that are set but empty or blank, so they were skipped.
+    empty: Vec<&'static str>,
+    /// `GH_TOKEN` or `GITHUB_TOKEN` set while scanning another host.
+    elsewhere: Vec<&'static str>,
+    gh: GhAnswer,
+    /// Running in GitHub Actions, where `gh auth login` is not the way to give a step a token.
+    in_actions: bool,
+}
+
+/// "A", "A and B", "A, B and C".
+fn and_list(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+impl NoToken {
+    /// Lines for the terminal: what was looked at, what was missing, and the next step.
+    pub fn message(&self, org: &str) -> String {
+        let dotcom = is_dotcom(&self.api_url);
+        let host = if dotcom { "github.com" } else { gh_host(&self.api_url) };
+        let login = if dotcom { "gh auth login".to_string() } else { format!("gh auth login --hostname {host}") };
+        let mut lines = vec![if dotcom { "no GitHub token found.".to_string() } else { format!("no token found for {host}.") }];
+        let plural = |n: &[&str], one: &'static str, many: &'static str| if n.len() == 1 { one } else { many };
+
+        let unset: Vec<&str> = token_names(&self.api_url).iter().copied().filter(|n| !self.empty.contains(n)).collect();
+        if !unset.is_empty() {
+            lines.push(format!("{} {} not set.", and_list(&unset), plural(&unset, "is", "are")));
+        }
+        if !self.empty.is_empty() {
+            let (verb, skipped) = if self.empty.len() == 1 { ("is", "it was") } else { ("are", "they were") };
+            lines.push(format!("{} {verb} set but empty, so {skipped} skipped.", and_list(&self.empty)));
+        }
+        if !self.elsewhere.is_empty() {
+            lines.push(format!(
+                "{} {} set, but Shipshape only sends GH_TOKEN and GITHUB_TOKEN to github.com.",
+                and_list(&self.elsewhere),
+                plural(&self.elsewhere, "is", "are")
+            ));
+        }
+        lines.push(match &self.gh {
+            GhAnswer::NotInstalled => "The GitHub CLI (gh) was not found on PATH.".to_string(),
+            GhAnswer::NoToken(said) => {
+                let said = if said.is_empty() { String::new() } else { format!(" (gh said: {said})") };
+                format!(
+                    "The GitHub CLI (gh) is installed but gave no token for {host}{said}. Usually it is not signed in there, or its sign-in has expired."
+                )
+            }
+            GhAnswer::Token(_) => format!("The GitHub CLI (gh) is installed but gave no token for {host}."),
+            GhAnswer::Failed(e) => format!("The GitHub CLI (gh) could not be run: {e}."),
+        });
+
+        if self.in_actions {
+            // A secret that does not exist, or is not passed to this run, expands to nothing.
+            lines.push(
+                "Next step: give this step a token in `env:`, for example `SHIPSHAPE_TOKEN: ${{ secrets.SHIPSHAPE_TOKEN }}`, \
+                 and check that the secret exists. An Actions secret that does not exist is an empty value, secrets \
+                 are not passed to runs triggered from a fork, and runs triggered by Dependabot get Dependabot \
+                 secrets instead of Actions secrets."
+                    .to_string(),
+            );
+            return lines.join("\n");
+        }
+        let org = if crate::advice::is_github_login(org) { org } else { "ORG" };
+        // The prefilled link is for github.com only.
+        let hint = if dotcom { format!(" (`shipshape token {org}` prints a link that prefills a read-only one)") } else { String::new() };
+        let variable = format!("set SHIPSHAPE_TOKEN to a token{hint}");
+        let step = match (&self.gh, self.empty.first()) {
+            (_, Some(&"SHIPSHAPE_TOKEN")) => format!("put a token in SHIPSHAPE_TOKEN{hint}"),
+            (_, Some(name)) => format!("put a token in {name}, or {variable}"),
+            (GhAnswer::NotInstalled, None) => {
+                format!("{variable}, or install the GitHub CLI from https://cli.github.com and run `{login}`")
+            }
+            (GhAnswer::Failed(_), None) => variable,
+            (_, None) => format!("run `{login}` (`gh auth status` shows what gh has), or {variable}"),
+        };
+        lines.push(format!("Next step: {step}."));
+        lines.join("\n")
+    }
 }
 
 /// The host part of an API root, e.g. `api.github.com` or `ghe.example.com`.
@@ -644,7 +792,141 @@ fn next_link<S: AsRef<str>>(values: &[S]) -> Option<String> {
 
 #[cfg(test)]
 mod token_tests {
-    use super::{gh_host, is_dotcom, token_sources};
+    use super::{discover_token_with, gh_answer, gh_host, is_dotcom, token_sources, GhAnswer};
+    use std::cell::RefCell;
+
+    const DOTCOM: &str = "https://api.github.com";
+
+    /// Token discovery with these variables set and this answer from a stand-in for `gh`,
+    /// which records the arguments it was given. The real `gh` is never run.
+    fn discover(api_url: &str, vars: &[(&str, &str)], answer: GhAnswer) -> (Result<(String, &'static str), String>, Vec<String>) {
+        let calls = RefCell::new(Vec::new());
+        let answer = RefCell::new(Some(answer));
+        let env = |name: &str| vars.iter().find(|(n, _)| *n == name).map(|(_, v)| v.to_string());
+        let gh = |args: &[&str]| {
+            calls.borrow_mut().push(args.join(" "));
+            answer.borrow_mut().take().expect("gh is asked once")
+        };
+        let found = discover_token_with(api_url, &env, &gh).map_err(|e| e.message("acme"));
+        (found, calls.into_inner())
+    }
+
+    #[test]
+    fn a_variable_wins_and_gh_is_not_asked() {
+        let (found, calls) = discover(DOTCOM, &[("GH_TOKEN", " t1 "), ("GITHUB_TOKEN", "t2")], GhAnswer::NotInstalled);
+        assert_eq!(found, Ok(("t1".to_string(), "GH_TOKEN")));
+        assert!(calls.is_empty());
+        let (found, calls) = discover(DOTCOM, &[("GITHUB_TOKEN", "")], GhAnswer::Token("from-gh\n".into()));
+        assert_eq!(found, Ok(("from-gh".to_string(), "gh")));
+        // Always with the host: without it gh answers for GH_HOST or its only signed-in host,
+        // which may be another server.
+        assert_eq!(calls, ["auth token --hostname github.com"]);
+    }
+
+    #[test]
+    fn gh_not_installed_says_how_to_get_a_token() {
+        let (found, _) = discover(DOTCOM, &[], GhAnswer::NotInstalled);
+        let msg = found.unwrap_err();
+        let lines: Vec<&str> = msg.lines().collect();
+        assert_eq!(lines[0], "no GitHub token found.");
+        assert_eq!(lines[1], "SHIPSHAPE_TOKEN, GH_TOKEN and GITHUB_TOKEN are not set.");
+        assert_eq!(lines[2], "The GitHub CLI (gh) was not found on PATH.");
+        assert!(lines[3].starts_with("Next step: set SHIPSHAPE_TOKEN to a token (`shipshape token acme` prints"), "{msg}");
+        assert!(lines[3].ends_with("install the GitHub CLI from https://cli.github.com and run `gh auth login`."), "{msg}");
+        assert!(!msg.contains("installed but"), "{msg}");
+    }
+
+    #[test]
+    fn gh_without_a_sign_in_is_told_apart_from_no_gh() {
+        for answer in [GhAnswer::NoToken(String::new()), GhAnswer::Token("  ".into())] {
+            let (found, _) = discover(DOTCOM, &[], answer);
+            let msg = found.unwrap_err();
+            assert!(msg.contains("gh) is installed but gave no token for github.com."), "{msg}");
+            assert!(!msg.contains("gh said"), "{msg}");
+            assert!(msg.contains("Next step: run `gh auth login` (`gh auth status` shows what gh has), or set SHIPSHAPE_TOKEN"), "{msg}");
+            assert!(!msg.contains("not found on PATH") && !msg.contains("cli.github.com"), "{msg}");
+        }
+        // What gh said is passed on, since the usual reasons are not the only ones.
+        let (found, _) = discover(DOTCOM, &[], GhAnswer::NoToken("failed to read configuration".into()));
+        let msg = found.unwrap_err();
+        assert!(
+            msg.contains("gave no token for github.com (gh said: failed to read configuration). Usually it is not signed in there"),
+            "{msg}"
+        );
+        let (found, _) = discover(DOTCOM, &[], GhAnswer::Failed("permission denied".into()));
+        let msg = found.unwrap_err();
+        assert!(msg.contains("could not be run: permission denied.") && !msg.contains("gh auth login"), "{msg}");
+    }
+
+    #[test]
+    fn an_empty_variable_is_named_as_empty_not_unset() {
+        let (found, _) = discover(DOTCOM, &[("GITHUB_TOKEN", " ")], GhAnswer::NoToken(String::new()));
+        let msg = found.unwrap_err();
+        assert!(msg.contains("SHIPSHAPE_TOKEN and GH_TOKEN are not set."), "{msg}");
+        assert!(msg.contains("GITHUB_TOKEN is set but empty, so it was skipped."), "{msg}");
+        assert!(msg.contains("Next step: put a token in GITHUB_TOKEN, or set SHIPSHAPE_TOKEN"), "{msg}");
+        let (found, _) = discover(DOTCOM, &[("SHIPSHAPE_TOKEN", ""), ("GH_TOKEN", "")], GhAnswer::NotInstalled);
+        let msg = found.unwrap_err();
+        assert!(msg.contains("SHIPSHAPE_TOKEN and GH_TOKEN are set but empty, so they were skipped."), "{msg}");
+        assert!(msg.contains("Next step: put a token in SHIPSHAPE_TOKEN (`shipshape token acme`"), "{msg}");
+        assert_eq!(msg.matches("SHIPSHAPE_TOKEN").count(), 2, "{msg}");
+    }
+
+    #[test]
+    fn in_github_actions_the_next_step_is_the_workflow() {
+        let vars = [("GITHUB_ACTIONS", "true"), ("SHIPSHAPE_TOKEN", "")];
+        let (found, _) = discover(DOTCOM, &vars, GhAnswer::NoToken(String::new()));
+        let msg = found.unwrap_err();
+        assert!(msg.contains("SHIPSHAPE_TOKEN is set but empty"), "{msg}");
+        assert!(msg.contains("Next step: give this step a token in `env:`") && msg.contains("from a fork"), "{msg}");
+        assert!(msg.contains("triggered by Dependabot get Dependabot secrets"), "{msg}");
+        assert!(!msg.contains("gh auth login"), "{msg}");
+    }
+
+    #[test]
+    fn another_host_asks_gh_for_that_host_and_names_its_variables() {
+        let ghes = "https://ghe.example.com/api/v3";
+        let (found, calls) = discover(ghes, &[("GH_TOKEN", "dotcom-token")], GhAnswer::NoToken(String::new()));
+        assert_eq!(calls, ["auth token --hostname ghe.example.com"]);
+        let msg = found.unwrap_err();
+        assert!(
+            msg.starts_with(
+                "no token found for ghe.example.com.\nSHIPSHAPE_TOKEN, GH_ENTERPRISE_TOKEN and GITHUB_ENTERPRISE_TOKEN are not set."
+            ),
+            "{msg}"
+        );
+        assert!(msg.contains("GH_TOKEN is set, but Shipshape only sends GH_TOKEN and GITHUB_TOKEN to github.com."), "{msg}");
+        assert!(msg.contains("run `gh auth login --hostname ghe.example.com`"), "{msg}");
+        assert!(!msg.contains("shipshape token"), "the prefilled link is for github.com: {msg}");
+    }
+
+    #[test]
+    fn an_org_that_is_not_a_login_is_not_pasted_into_the_hint() {
+        let env = |_: &str| None;
+        let msg = discover_token_with(DOTCOM, &env, &|_| GhAnswer::NotInstalled).unwrap_err().message("a b; rm -rf");
+        assert!(msg.contains("`shipshape token ORG`") && !msg.contains("rm -rf"), "{msg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_gh_printed_is_read_by_its_exit_status() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let output = |code: i32, stdout: &str, stderr: &str| {
+            let status = std::process::ExitStatus::from_raw(code << 8);
+            Ok(std::process::Output { status, stdout: stdout.into(), stderr: stderr.into() })
+        };
+        // A refreshable token comes with a warning on stderr; the exit status decides.
+        assert_eq!(gh_answer(output(0, "token-x\n", "! This token will expire\n")), GhAnswer::Token("token-x".into()));
+        assert_eq!(gh_answer(output(1, "", "")), GhAnswer::NoToken(String::new()));
+        assert_eq!(
+            gh_answer(output(1, "", "\n  no oauth token found for github.com\nmore\n")),
+            GhAnswer::NoToken("no oauth token found for github.com".into())
+        );
+        let GhAnswer::NoToken(said) = gh_answer(output(1, "", &format!("\u{1b}[31m{}", "x".repeat(300)))) else { panic!() };
+        assert!(said.starts_with('\u{FFFD}') && said.ends_with('…') && said.chars().count() == 201, "{said}");
+        assert_eq!(gh_answer(Err(std::io::ErrorKind::NotFound.into())), GhAnswer::NotInstalled);
+        assert!(matches!(gh_answer(Err(std::io::ErrorKind::PermissionDenied.into())), GhAnswer::Failed(_)));
+    }
 
     #[test]
     fn the_cli_host_drops_api_for_ghe_com_only() {

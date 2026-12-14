@@ -24,9 +24,10 @@ product: it should be clean, modern and readable by someone who is not a securit
 - **Honest copy.** Check text says what is wrong, why it matters and how to fix it, in plain
   words. No fear-mongering, no "100% secure". The company name is "Magellan Security".
 - **Keep dependencies few.** Adding a crate needs a reason written in the pull request.
-- **Changes go through a pull request.** Before opening one:
-  `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`, and regenerate
-  `docs/checks.md` if a check changed.
+- **Changes go through a pull request.** Before opening one, run the gate in
+  `CONTRIBUTING.md` ("Build and test"), the same one CI runs: fmt, clippy with `--locked` and
+  `-D warnings`, tests, the `docs/checks.md` and `docs/incidents.md` diffs, the demo and
+  `site/build.sh`. Regenerate `docs/checks.md` if a check changed.
 
 ## Layout
 
@@ -36,6 +37,7 @@ src/github.rs      read-only API client (ureq)
 src/collect.rs     organization -> Snapshot; records what it could not read as gaps
 src/model.rs       the Snapshot types
 src/workflows.rs   line-based workflow file analysis
+src/lockfile.rs    workflow dependency lockfiles (.github/workflows/actions.lock) for ACT-004 and ACT-001
 src/actions_supply.rs  advisory version matching and the Actions inventory (ACT-017, ACT-018)
 src/checks/        the checks (pure functions of a Snapshot) and the score
 src/paths.rs       attack paths: fixed rules over a Snapshot and its Audit (docs/attack-paths.md)

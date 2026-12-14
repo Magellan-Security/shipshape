@@ -228,10 +228,9 @@ fn parse_exit(e: &clap::Error) -> u8 {
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Cmd::Scan { org, out, repos, include_archived, save_snapshot, workers, api_url } => {
-            let (token, source) = github::discover_token(&api_url).with_context(|| {
-                let what = if github::is_dotcom(&api_url) { "GitHub token" } else { "token for this host" };
-                format!("no {what} found. Set {}", github::token_sources(&api_url))
-            })?;
+            // Before collection, which can take minutes and thousands of API calls.
+            check_outputs(&out, save_snapshot)?;
+            let (token, source) = github::discover_token(&api_url).map_err(|e| anyhow::anyhow!(e.message(&org)))?;
             let gh = github::GitHub::new(token, &api_url)?.token_source(source).quiet(out.quiet);
             if !out.quiet {
                 eprintln!("Shipshape {} · reading {org} (read-only)", env!("CARGO_PKG_VERSION"));
@@ -242,6 +241,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             finish(&snap, &out, Some(gh.calls()), save_snapshot, None)
         }
         Cmd::Report { snapshot, out } => {
+            check_outputs(&out, false)?;
             let text = std::fs::read_to_string(&snapshot).with_context(|| format!("could not read {}", snapshot.display()))?;
             let mut snap = load_snapshot(&text, &snapshot)?;
             checks::add_derived_gaps(&mut snap);
@@ -431,7 +431,122 @@ fn default_dir(org: &str, collected_at: &str, rendered_at: Option<i64>) -> PathB
     if let Some(secs) = rendered_at {
         name.push_str(&format!("-report-{}", stamp(&dates::iso(secs))));
     }
-    PathBuf::from("shipshape-reports").join(name)
+    PathBuf::from(REPORTS_DIR).join(name)
+}
+
+/// Where reports go without `--out`.
+const REPORTS_DIR: &str = "shipshape-reports";
+
+/// Check that every file a run writes can be written, before a scan spends minutes reading
+/// the organization only to fail at the end. `--baseline` and `--accept` are already read
+/// while the arguments are parsed. Nothing is left behind: missing directories are made later.
+fn check_outputs(out: &OutputArgs, save_snapshot: bool) -> Result<()> {
+    let dir = out.out.clone().unwrap_or_else(|| PathBuf::from(REPORTS_DIR));
+    can_create_in(&dir).with_context(|| format!("cannot write the report to {}", dir.display()))?;
+    // Files from an earlier run into the same --out directory are replaced.
+    if let Some(dir) = out.out.as_deref().filter(|d| d.is_dir()) {
+        let snapshot = save_snapshot.then_some("snapshot.json");
+        for name in ["report.html", "findings.json", "findings.csv"].into_iter().chain(snapshot) {
+            let path = dir.join(name);
+            if path.symlink_metadata().is_ok() {
+                can_write_file(&path, WriteMode::Replace, dir).with_context(|| format!("cannot write the report: {}", path.display()))?;
+            }
+        }
+    }
+    for (flag, path, how) in [("--sarif", &out.sarif, WriteMode::Replace), ("--summary-md", &out.summary_md, WriteMode::Append)] {
+        if let Some(path) = path {
+            can_write_file(path, how, &dir).with_context(|| format!("{flag} {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// How a run writes a file, so the check asks for what the write will need.
+#[derive(Clone, Copy)]
+enum WriteMode {
+    /// [`write_private`]: truncated, and its mode set to 0600, which only its owner can do.
+    Replace,
+    /// [`append_private`]: added to, its mode kept.
+    Append,
+}
+
+/// Whether files can be created in `dir`, or in the nearest part of it that exists (the
+/// rest is created with the report).
+fn can_create_in(dir: &Path) -> Result<()> {
+    let mut at = dir;
+    while at.symlink_metadata().is_err() {
+        match at.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => at = parent,
+            _ => {
+                at = Path::new(".");
+                break;
+            }
+        }
+    }
+    if at.is_file() {
+        bail!("{} is a file, not a directory", at.display());
+    }
+    if !at.is_dir() {
+        bail!("{} is not a directory", at.display());
+    }
+    try_create(at)
+}
+
+/// Whether `dir` is the report directory or a directory above it, which the run creates
+/// before it writes `--sarif` or `--summary-md`. Compared by path, without the file system.
+fn made_with_report(dir: &Path, report_dir: &Path) -> bool {
+    let plain = |p: &Path| -> Option<PathBuf> {
+        let abs = std::path::absolute(p).ok()?;
+        Some(abs.components().filter(|c| !matches!(c, std::path::Component::CurDir)).collect())
+    };
+    matches!((plain(dir), plain(report_dir)), (Some(dir), Some(report)) if report.starts_with(&dir))
+}
+
+/// Whether `path` can be written: an existing file is opened for writing without changing
+/// it; otherwise its directory must exist, or be one the run creates for the report
+/// (`report_dir` or above it), and take new files. No other directory is created for it.
+fn can_write_file(path: &Path, how: WriteMode, report_dir: &Path) -> Result<()> {
+    if path.is_dir() {
+        bail!("is a directory, not a file");
+    }
+    if path.exists() {
+        let file = std::fs::OpenOptions::new().write(true).open(path).context("cannot write to it")?;
+        // Sets the mode it already has: nothing changes, but it fails the way the write's
+        // chmod to 0600 would on a file that belongs to another user.
+        #[cfg(unix)]
+        {
+            if matches!(how, WriteMode::Replace) {
+                let mode = file.metadata().context("cannot read its permissions")?.permissions();
+                file.set_permissions(mode).context("cannot make it private (mode 0600): only its owner can")?;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (file, how);
+        return Ok(());
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    if !parent.is_dir() {
+        if made_with_report(parent, report_dir) {
+            return can_create_in(parent);
+        }
+        bail!("{} is not an existing directory", parent.display());
+    }
+    try_create(parent)
+}
+
+/// Create and remove an empty file in `dir`: the one test of write access that holds for
+/// permissions, read-only file systems and access lists alike.
+fn try_create(dir: &Path) -> Result<()> {
+    let probe = dir.join(format!(".shipshape-write-check-{}", std::process::id()));
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            Ok(())
+        }
+        // Someone made a file there, so files can be made there.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("cannot create files in {}", dir.display())),
+    }
 }
 
 /// [`findings_value`], working out the attack paths.
@@ -1609,6 +1724,157 @@ mod tests {
             assert_eq!(parse_code(&["shipshape", "scan", "acme", "--workers", bad]), 64, "{bad}");
         }
         assert!(Cli::try_parse_from(["shipshape", "scan", "acme", "--workers", "16"]).is_ok());
+    }
+
+    /// A fresh directory under the system temp directory, removed when dropped.
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("shipshape-{name}-{}-{}", std::process::id(), dates::now_secs()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+        fn entries(&self) -> Vec<String> {
+            let mut names: Vec<String> =
+                std::fs::read_dir(&self.0).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            names
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn output_checks_leave_nothing_behind() {
+        let tmp = Scratch::new("preflight");
+        std::fs::write(tmp.0.join("old.sarif"), "earlier").unwrap();
+        // Directories that do not exist yet are made with the report, so they pass.
+        can_create_in(&tmp.0.join("a/b/c")).unwrap();
+        can_write_file(&tmp.0.join("new.sarif"), WriteMode::Replace, Path::new("elsewhere")).unwrap();
+        // An existing file is opened without being truncated.
+        can_write_file(&tmp.0.join("old.sarif"), WriteMode::Replace, Path::new("elsewhere")).unwrap();
+        assert_eq!(std::fs::read_to_string(tmp.0.join("old.sarif")).unwrap(), "earlier");
+        assert_eq!(tmp.entries(), ["old.sarif"], "no directory, probe or output file is left");
+    }
+
+    #[test]
+    fn output_checks_name_what_is_wrong() {
+        let tmp = Scratch::new("preflight-bad");
+        let file = tmp.0.join("a-file");
+        std::fs::write(&file, "x").unwrap();
+        let err = |r: Result<()>| format!("{:#}", r.unwrap_err());
+        assert!(err(can_create_in(&file)).ends_with("a-file is a file, not a directory"));
+        assert!(err(can_create_in(&file.join("below"))).ends_with("a-file is a file, not a directory"));
+        assert_eq!(err(can_write_file(&tmp.0, WriteMode::Replace, Path::new("elsewhere"))), "is a directory, not a file");
+        assert!(err(can_write_file(&tmp.0.join("missing/x.sarif"), WriteMode::Replace, Path::new("elsewhere")))
+            .ends_with("missing is not an existing directory"));
+        assert!(err(can_write_file(&file.join("x.md"), WriteMode::Replace, Path::new("elsewhere")))
+            .ends_with("a-file is not an existing directory"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_directory_is_refused_before_anything_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = Scratch::new("preflight-ro");
+        let locked = tmp.0.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("summary.md"), "").unwrap();
+        std::fs::set_permissions(locked.join("summary.md"), std::fs::Permissions::from_mode(0o400)).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        // Root can write anyway; then there is nothing to refuse.
+        let writable = std::fs::write(locked.join("probe"), "").is_ok();
+        let results = [
+            can_create_in(&locked.join("out")),
+            can_write_file(&locked.join("x.sarif"), WriteMode::Replace, Path::new("elsewhere")),
+            can_write_file(&locked.join("summary.md"), WriteMode::Append, Path::new("elsewhere")),
+        ];
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if writable {
+            return;
+        }
+        let [dir, new, old] = results.map(|r| format!("{:#}", r.unwrap_err()));
+        assert!(dir.starts_with("cannot create files in ") && dir.contains("locked"), "{dir}");
+        assert!(new.starts_with("cannot create files in "), "{new}");
+        assert!(old.starts_with("cannot write to it"), "{old}");
+    }
+
+    #[test]
+    fn report_checks_its_outputs_before_writing_anything() {
+        let tmp = Scratch::new("preflight-report");
+        let snapshot = tmp.0.join("snapshot.json");
+        std::fs::write(&snapshot, serde_json::to_string(&demo::snapshot()).unwrap()).unwrap();
+        let out = tmp.0.join("out");
+        let report = |extra: &[&str]| {
+            let mut args =
+                vec!["shipshape", "report", snapshot.to_str().unwrap(), "--no-open", "--no-pdf", "--quiet", "-o", out.to_str().unwrap()];
+            args.extend(extra);
+            run(Cli::try_parse_from(args).unwrap())
+        };
+        let sarif = tmp.0.join("missing/results.sarif");
+        let err = error_line(&report(&["--sarif", sarif.to_str().unwrap()]).unwrap_err());
+        assert!(err.starts_with("shipshape: --sarif ") && err.ends_with("missing is not an existing directory"), "{err}");
+        let err = error_line(&report(&["--summary-md", tmp.0.to_str().unwrap()]).unwrap_err());
+        assert!(err.starts_with("shipshape: --summary-md ") && err.ends_with("is a directory, not a file"), "{err}");
+        assert!(!out.exists(), "nothing was written");
+        // A --sarif or --summary-md file inside the --out directory that the run creates.
+        let sarif = out.join("shipshape.sarif");
+        let summary = out.join("summary.md");
+        let _code = report(&["--sarif", sarif.to_str().unwrap(), "--summary-md", summary.to_str().unwrap()]).unwrap();
+        assert!(sarif.is_file() && summary.is_file() && out.join("report.html").is_file());
+    }
+
+    #[test]
+    fn a_report_directory_the_run_creates_counts_as_existing() {
+        let made = |dir: &str, report: &str| made_with_report(Path::new(dir), Path::new(report));
+        assert!(made("reports", "reports"));
+        assert!(made("./reports", "reports/"));
+        assert!(made("a", "a/b/c"), "a directory above the report directory is created too");
+        assert!(made(REPORTS_DIR, REPORTS_DIR), "without --out");
+        assert!(!made("reports/sub", "reports"));
+        assert!(!made("other", "reports"));
+        let tmp = Scratch::new("preflight-made");
+        let out = tmp.0.join("new");
+        can_write_file(&out.join("x.sarif"), WriteMode::Replace, &out).unwrap();
+        can_write_file(&out.join("s.md"), WriteMode::Append, &out.join("deeper")).unwrap();
+        let err = format!("{:#}", can_write_file(&out.join("sub/x.sarif"), WriteMode::Replace, &out).unwrap_err());
+        assert!(err.ends_with("sub is not an existing directory"), "{err}");
+        assert_eq!(tmp.entries(), Vec::<String>::new(), "nothing is created");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_report_file_from_an_earlier_run_that_cannot_be_replaced_is_refused_first() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = Scratch::new("preflight-old");
+        let snapshot = tmp.0.join("snapshot.json");
+        std::fs::write(&snapshot, serde_json::to_string(&demo::snapshot()).unwrap()).unwrap();
+        let out = tmp.0.join("out");
+        std::fs::create_dir(&out).unwrap();
+        let old = out.join("findings.json");
+        std::fs::write(&old, "earlier").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o400)).unwrap();
+        // Root can write anyway; then there is nothing to refuse.
+        if std::fs::OpenOptions::new().write(true).open(&old).is_ok() {
+            return;
+        }
+        let args = ["shipshape", "report", snapshot.to_str().unwrap(), "--no-open", "--no-pdf", "--quiet", "-o", out.to_str().unwrap()];
+        let err = error_line(&run(Cli::try_parse_from(args).unwrap()).unwrap_err());
+        assert!(err.starts_with("shipshape: cannot write the report: ") && err.contains("findings.json: cannot write to it"), "{err}");
+        assert!(!out.join("report.html").exists(), "refused before anything was written");
+    }
+
+    #[test]
+    fn baseline_and_accept_files_are_read_before_a_scan_starts() {
+        // Parsed with the arguments, so a scan never starts with one it cannot read (64).
+        let missing = std::env::temp_dir().join(format!("shipshape-missing-{}/x.json", std::process::id()));
+        for flag in ["--baseline", "--accept"] {
+            assert_eq!(parse_code(&["shipshape", "scan", "acme", flag, missing.to_str().unwrap()]), 64, "{flag}");
+        }
     }
 
     #[test]

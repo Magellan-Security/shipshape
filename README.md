@@ -139,7 +139,7 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/out" shipshape demo --no-pd
 To scan an organization, pass the token in from your shell:
 
 ```
-export SHIPSHAPE_TOKEN="$(gh auth token)"   # or a token you made, see Authentication
+export SHIPSHAPE_TOKEN="$(gh auth token --hostname github.com)"   # or a token you made, see Authentication
 docker run --rm --user "$(id -u):$(id -g)" -e SHIPSHAPE_TOKEN -v "$PWD:/out" shipshape scan your-org --no-pdf
 ```
 
@@ -347,7 +347,9 @@ uploads, and GitHub ignores the suppressions on accepted risks, so read
 ### Authentication
 
 Shipshape looks for a token in `SHIPSHAPE_TOKEN`, `GH_TOKEN`, then `GITHUB_TOKEN`, and
-otherwise asks the GitHub CLI (`gh auth token`). Tokens are never accepted on the command line.
+otherwise asks the GitHub CLI for its token for the host being scanned
+(`gh auth token --hostname github.com`). Without one, it says which of these it tried and what
+to do next. Tokens are never accepted on the command line.
 
 | Token | What you get |
 |---|---|
@@ -514,6 +516,10 @@ no score at all. Use it to track one organization over time. It is not a certifi
 - Full workflow analysis. Workflow files are read line by line, not parsed as YAML. It catches
   the common dangerous patterns; pair it with a dedicated workflow linter such as
   [zizmor](https://github.com/zizmorcore/zizmor) for depth.
+- Actions policies for events. Since 2 December 2026 GitHub blocks `pull_request_target` in
+  public repositories unless an Actions policy allows it. Shipshape does not read those
+  policies, so ACT-001 still lists such a workflow (and says GitHub blocks it by default), and
+  an attack path that rests on it is listed as not fully assessed.
 - Ruleset bypass lists are read where GitHub shows them (to repository admins for repository
   rulesets and to organization owners for organization rulesets). Elsewhere the
   administrator-bypass check is marked not assessed for that repository, unless another rule on
