@@ -78,7 +78,7 @@ pub fn summary_markdown(snap: &Snapshot, audit: &Audit, delta: Option<&Delta>, a
         } else {
             let _ = writeln!(
                 m,
-                "**Since the baseline{since}:** {} new, {} worse, {} fixed, {} could not be confirmed.\n",
+                "**Since the baseline{since}:** {} new, {} worse, {} fixed, {} not re-checked.\n",
                 d.new.len(),
                 d.worse.len(),
                 d.fixed.len(),
@@ -405,7 +405,7 @@ mod tests {
             ..Default::default()
         };
         let md = summary_markdown(&snap, &audit, Some(&delta), Some(&acceptance));
-        assert!(md.contains("\n**Since the baseline of 2026-10-01:** 2 new, 0 worse, 1 fixed, 0 could not be confirmed.\n"), "{md}");
+        assert!(md.contains("\n**Since the baseline of 2026-10-01:** 2 new, 0 worse, 1 fixed, 0 not re-checked.\n"), "{md}");
         assert!(md.contains("\n**Accepted risks:** 1. Accepted risks still count toward the score.\n"), "{md}");
         let rows = failing_rows(&md);
         assert!(rows[0].starts_with("| [SEC-001](") && rows[0].ends_with(" | 2 |"), "{}", rows[0]);

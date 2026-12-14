@@ -145,6 +145,17 @@ Shipshape has not had a release yet. This section describes what is on `main` to
 
 ### Fixed
 
+- A check that passes on only part of what it looks at is no longer shown as clear. Before, when
+  the only failing repository could not be read on a later scan (its deploy keys or
+  collaborators, say), INT-003, INT-004, IAM-007 and other per-repository checks went from failing
+  to "Checked and clear" and the score rose. Now the report lists such a check under "Partly
+  assessed, nothing found", the area tiles and the overview count it
+  apart, `findings.json` gives every finding a `partly_assessed` field, and the score gives no
+  credit for what could not be read, so it cannot rise because data went missing; 100 needs every
+  weighted check read in full. With `--baseline`, an earlier failure in a repository the check
+  could not read this time is listed as "not re-checked" (the label for what was called "could
+  not be confirmed"; the `unconfirmed` key is unchanged), never as fixed. The terminal summary,
+  job summary and SARIF already counted these checks as partly assessed and keep doing so.
 - ACT-019 also lists a `gh run download` into the workspace followed by a command in the same
   step that can run a file (not `cd`, `echo` or another `gh run` command), and a
   `dawidd6/action-download-artifact` whose `allow_forks` is an expression or a block scalar (not

@@ -87,7 +87,8 @@ pub struct Delta {
     pub new: Vec<Change>,
     pub worse: Vec<Change>,
     pub fixed: Vec<Change>,
-    /// Failing in the baseline, and not seen failing now, but not seen fixed either.
+    /// Failing in the baseline, and not seen failing now, but not seen fixed either: not
+    /// re-checked. The key keeps its older name, which later runs read back.
     pub unconfirmed: Vec<Change>,
 }
 
@@ -125,6 +126,9 @@ impl Delta {
 /// Why an item in a repository missing from this run is not called fixed, when the
 /// token could not see every private repository.
 pub const HIDDEN: &str = "the repository was not visible to this token: it may be private, or no longer in the organization";
+
+/// Why an item is not called fixed when this check could not read its repository this time.
+pub const NOT_READ: &str = "this check could not read the repository this time";
 
 pub type Key = (String, String, String);
 
@@ -339,6 +343,7 @@ pub fn compare(prior: &Prior, audit: &Audit, snap: &Snapshot) -> Delta {
                 Some(f) if f.status == Status::Unknown => (false, "could not be assessed this time"),
                 _ if !k.1.is_empty() && repo.is_none() => (true, "the repository is no longer in the organization"),
                 _ if repo.is_some_and(|r| !r.active()) => (false, "the repository was not inspected this time"),
+                Some(f) if !k.1.is_empty() && f.unread.iter().any(|r| r.to_lowercase() == k.1) => (false, NOT_READ),
                 Some(f) if f.unknown > 0 => (false, "part of this check could not be assessed this time"),
                 _ => (true, ""),
             };
@@ -546,6 +551,26 @@ mod tests {
         assert!(!has(&delta.fixed, "SEC-001", "web-app", "web-app"));
         let c = delta.unconfirmed.iter().find(|c| c.id == "SEC-001" && c.name == "web-app").expect("SEC-001 web-app unconfirmed");
         assert_eq!(c.reason, "could not be assessed this time");
+    }
+
+    #[test]
+    fn a_failing_repository_that_becomes_unreadable_is_not_re_checked_not_fixed() {
+        let demo = demo::snapshot();
+        let now = checks::failing_repo_unread_demo();
+        let audit = checks::run(&now);
+        let delta = compare(&prior_of(&demo), &audit, &now);
+        for id in ["INT-003", "INT-004", "IAM-007"] {
+            // The check passes on what it read, and that is not a fix.
+            assert_eq!(audit.findings.iter().find(|f| f.id == id).unwrap().status, Status::Pass, "{id}");
+            assert!(!has(&delta.fixed, id, "web-app", "web-app"), "{id}: {:?}", keys(&delta.fixed));
+            let c = delta.unconfirmed.iter().find(|c| c.id == id && c.repo == "web-app").expect("listed as not re-checked");
+            assert_eq!(c.reason, NOT_READ, "{id}");
+        }
+        assert!(delta.new.is_empty() && delta.worse.is_empty() && delta.fixed.is_empty(), "{delta:?}");
+        assert_eq!(delta.unconfirmed.len(), 3, "{delta:?}");
+        // --fail-on-new does not trip on it, and the next run still counts it as failing.
+        let next = parse(&serde_json::to_string(&crate::findings_json(&now, &audit, Some(&delta), None)).unwrap(), "f").unwrap();
+        assert!(compare(&next, &checks::run(&demo), &demo).is_empty(), "readable again and still failing: nothing new");
     }
 
     #[test]
