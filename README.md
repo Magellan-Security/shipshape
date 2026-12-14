@@ -190,7 +190,8 @@ time the data was collected (`--out DIR` picks another):
   `1`) changes when the layout does. `gaps` lists what could not be read (the Coverage
   section), and `hidden_repositories` is set when the token could not see every private
   repository (`count` is null when GitHub did not say how many) or, with `"verified": false`,
-  when Shipshape could not confirm that it saw them all. With `--baseline` it also has
+  when Shipshape could not confirm that it saw them all. `attack_paths` has the
+  [attack paths](#attack-paths). With `--baseline` it also has
   a `baseline` section listing what is new, worse, fixed and could not be confirmed, and with
   `--accept` an `acceptance` section listing what the accept file covers, what expired and any
   warnings. An item of a workflow check also lists every place it was found, as `hits`
@@ -555,6 +556,8 @@ what can be done on the current plan. The plan and product use are also listed u
 ## The report
 
 - **Overview**: a score, failing checks by severity, what to fix first, and each area at a glance.
+- **Attack paths**: routes that several findings make together, and the fixes that close them
+  ([more below](#attack-paths)).
 - **Findings**: every check with why it matters, exactly what is affected, how to fix it and a
   reference. Filter by severity, area or repository, or search.
 - **Repositories, People, Apps, keys & webhooks**: the inventory behind the findings.
@@ -567,6 +570,20 @@ what can be done on the current plan. The plan and product use are also listed u
 
 It follows your light or dark preference, saves as a paginated PDF, and reads the same with
 JavaScript disabled (the script only adds filtering and sorting).
+
+### Attack paths
+
+A low finding can be the link that holds a serious route together. Shipshape looks for four known
+ones: a stranger's pull request reaching private repositories through a shared runner, a stranger's
+comment or pull request changing a default branch, one password taking over an account that can
+change code, and read access being enough to get a private repository's secrets. Each path names
+the repository, job, runner group or person behind every step and what it assumes. A fix is credited
+only when it closes every way through a step, including ways Shipshape could not settle; a route
+that rests on something unsettled is listed as not fully assessed rather than dropped.
+
+The rules are fixed and run on the data already read: no AI, no network, and no effect on the
+findings, the score, exit codes, SARIF or baselines. A path is not proof, and finding none does not
+mean there is none. The rules are in [docs/attack-paths.md](docs/attack-paths.md).
 
 ### The score
 

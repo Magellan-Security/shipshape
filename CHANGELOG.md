@@ -37,6 +37,13 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   and a Coverage section listing what could not be read and why, naming the classic scope or
   fine-grained permission to add (also in the terminal summary and the job summary). It follows the light or dark
   preference, works without JavaScript, and loads nothing from the network.
+- Attack paths: four fixed rules that join findings into routes an attacker could take (a shared
+  self-hosted runner, a stranger's comment changing a default branch, an account without a second
+  factor, a fork of a private repository getting its secrets). The report lists them after the
+  overview with the fixes that close them, `findings.json` has them under `attack_paths`, and the
+  terminal counts them. A fix is credited only when nothing goes round it, and a route that rests
+  on something unsettled is listed as not fully assessed. Paths change no finding, score, exit
+  code, SARIF file or baseline. See `docs/attack-paths.md`.
 - `report.pdf`, made offline with a Chrome, Chromium, Edge or Brave already on the machine
   (`SHIPSHAPE_BROWSER` to choose one, `--no-pdf` to skip it).
 - `findings.json` (with a `format` field) and `findings.csv` for scripts, spreadsheets and

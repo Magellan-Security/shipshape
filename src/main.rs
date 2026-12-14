@@ -14,6 +14,7 @@ mod export;
 mod github;
 mod incidents;
 mod model;
+mod paths;
 mod pdf;
 mod report;
 mod sarif;
@@ -424,6 +425,7 @@ fn findings_json(
             v["incidents"] = serde_json::json!(incidents::ids(f));
             v
         }).collect::<Vec<_>>(),
+        "attack_paths": paths::find(snap, audit),
         "baseline": delta,
         "acceptance": acceptance.map(accept::Acceptance::to_json),
     })
@@ -510,6 +512,18 @@ fn should_open(no_open: bool, ci: Option<&str>) -> bool {
     !no_open && !matches!(ci.map(|v| v.to_ascii_lowercase()), Some(v) if v == "true" || v == "1")
 }
 
+/// One line about the attack paths. Finding none is never put as being safe.
+fn path_line(p: &paths::Paths) -> String {
+    let unsure = match p.not_assessed.len() {
+        0 => String::new(),
+        n => format!("; {n} could not be assessed in full"),
+    };
+    match p.found.len() {
+        0 => format!("Attack paths: none of the {} known patterns found{unsure}. That does not mean there is none.", p.rules),
+        n => format!("Attack paths: {n} of {} known patterns found{unsure} (see the report).", p.rules),
+    }
+}
+
 /// The terminal summary, one line each, without the blank lines around it.
 fn summary_lines(
     snap: &Snapshot,
@@ -562,6 +576,7 @@ fn summary_lines(
     if top.len() > 8 {
         say!("    … and {} more critical or high (see the report)", top.len() - 8);
     }
+    say!("  {}", path_line(&paths::find(snap, audit)));
     // After the top list, so its lines are not read as part of it.
     if let Some(d) = delta {
         let since = terminal_line(d.since.get(..10).unwrap_or(&d.since));
@@ -965,6 +980,31 @@ mod tests {
         assert_eq!(exit_code(&clean_audit(), &gate, Some(&new)), 0, "an accepted new item does not trip it");
         let worse = baseline::Delta { worse: vec![item()], ..Default::default() };
         assert_eq!(exit_code(&clean_audit(), &gate, Some(&worse)), 2, "more open alerts than when it was accepted");
+    }
+
+    #[test]
+    fn attack_paths_are_added_and_change_nothing_else() {
+        let snap = demo::snapshot();
+        let audit = checks::run(&snap);
+        let mut json = findings_json(&snap, &audit, None, None);
+        let paths = json.as_object_mut().unwrap().remove("attack_paths").expect("attack_paths");
+        assert_eq!(paths["found"][0]["id"], "PATH-001");
+        assert_eq!(paths["found"][0]["steps"][0]["links"][0]["check"], "ACT-015");
+        assert!(paths["note"].as_str().unwrap().contains("does not mean there is none"));
+        // A findings.json without the key, and one with it, are both a baseline that matches.
+        let file = |v: &serde_json::Value| baseline::parse(&v.to_string(), "findings.json").expect("a baseline");
+        assert!(baseline::compare(&file(&json), &audit, &snap).is_empty());
+        json["attack_paths"] = paths;
+        assert!(baseline::compare(&file(&json), &audit, &snap).is_empty());
+        // The terminal gives one line, and none found is never put as safe.
+        let lines = summary_lines(&snap, &audit, "acme_fictional", None, None);
+        assert_eq!(
+            lines.iter().filter(|l| l.contains("Attack paths: 2 of 4 known patterns found; 1 could not be assessed in full")).count(),
+            1
+        );
+        let mut p = paths::find(&snap, &audit);
+        p.found.clear();
+        assert!(path_line(&p).contains("That does not mean there is none."));
     }
 
     #[test]

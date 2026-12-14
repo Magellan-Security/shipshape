@@ -179,7 +179,7 @@
   }
 
   // Print the whole report, as report.pdf does: filters off, the collapsed groups open, and every
-  // finding that failed or could not be assessed expanded. Afterwards the screen is put back.
+  // finding that failed or could not be assessed, and every attack path, expanded. Afterwards the screen is put back.
   var beforePrint = null;
   window.addEventListener("beforeprint", function () {
     if (beforePrint) return;
@@ -191,7 +191,7 @@
       opened: []
     };
     setFilter("", "");
-    $$('details.group, .finding[data-status="fail"], .finding[data-status="unknown"]').forEach(function (d) {
+    $$('details.group, .finding[data-status="fail"], .finding[data-status="unknown"], details.path').forEach(function (d) {
       if (!d.open) { d.open = true; beforePrint.opened.push(d); }
     });
   });
@@ -207,10 +207,10 @@
     saved.opened.forEach(function (d) { d.open = false; });
   });
 
-  // A link straight to one finding (report.html#f-SEC-004) opens it.
+  // A link straight to one finding or attack path (report.html#f-SEC-004, #p-PATH-001) opens it.
   function openFromHash() {
     var target = location.hash ? document.getElementById(location.hash.slice(1)) : null;
-    if (!target || !target.classList.contains("finding")) return;
+    if (!target || !(target.classList.contains("finding") || target.classList.contains("path"))) return;
     var group = target.closest("details.group");
     if (group) group.open = true;
     target.open = true;

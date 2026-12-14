@@ -86,7 +86,7 @@ fn admin_bypass(r: &Repo, rules: &[Value]) -> (Vec<String>, bool) {
 
 /// A name from GitHub made safe to put in a code span: backticks would end the
 /// span, and control or bidirectional characters would reach the CSV and the terminal.
-pub(super) fn plain_name(name: &str) -> String {
+pub(crate) fn plain_name(name: &str) -> String {
     name.chars().map(|c| if c == '`' || !crate::terminal_safe(&c) { ' ' } else { c }).collect::<String>().trim().to_string()
 }
 
