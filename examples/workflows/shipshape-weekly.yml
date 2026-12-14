@@ -21,6 +21,10 @@
 #
 # Public repositories: GitHub disables scheduled workflows after 60 days without activity in
 # the repository. Keep retention-days longer than the time between runs.
+#
+# GitHub code scanning (optional, see "GitHub code scanning" in the README): uncomment the job's
+# permissions, sarif: true and the upload step. Shipshape and its action upload nothing; the
+# upload step does, with security-events: write on this job only.
 name: Shipshape
 
 on:
@@ -45,12 +49,18 @@ jobs:
   scan:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # A job's permissions are all its token gets, so these repeat the ones above.
+    # permissions:
+    #   contents: read
+    #   actions: read
+    #   security-events: write # the upload step, to this repository's code scanning
     steps:
       # Only needed for an accept file kept in this repository.
       # - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       #   with:
       #     persist-credentials: false
       - uses: Magellan-Security/shipshape@FULL_COMMIT_SHA
+        id: shipshape
         with:
           organization: your-org
           token: ${{ secrets.SHIPSHAPE_TOKEN }}
@@ -60,3 +70,9 @@ jobs:
           # fail-on: critical          # also fail on anything critical, new or not
           # accept: .github/shipshape-accept.json
           # retention-days: 30         # keep longer than the time between runs
+          # sarif: true                # write a SARIF file for the upload step below
+      # - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+      #   # always(): a failing gate fails the Shipshape step, which would skip the upload.
+      #   if: always() && steps.shipshape.outputs.sarif-file != ''
+      #   with:
+      #     sarif_file: ${{ steps.shipshape.outputs.sarif-file }}

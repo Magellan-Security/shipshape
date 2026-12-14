@@ -1,5 +1,7 @@
 # Shipshape as a composite action: build Shipshape at this commit, scan an organization
 # (read-only), compare with the last passing run, write the job summary and upload the report.
+# With `sarif: true` it also writes a SARIF file for the workflow to upload; the action itself
+# never uploads to code scanning.
 #
 # Rules for this file (CI checks the first two):
 # - No `${{ }}` expressions inside `run:` blocks. Inputs reach the shell through `env:`.
@@ -75,6 +77,14 @@ inputs:
     description: Write the job summary. `true` or `false`.
     required: false
     default: "true"
+  sarif:
+    description: >-
+      Also write the results as SARIF 2.1.0 and give its path as the `sarif-file` output, for a
+      later `github/codeql-action/upload-sarif` step. The action uploads nothing to code scanning
+      itself. In a public repository the file is only written with `allow-public: true`.
+      `true` or `false`.
+    required: false
+    default: "false"
   demo:
     description: Render the built-in fictional organization instead of scanning. Needs no token.
     required: false
@@ -117,6 +127,9 @@ outputs:
   report-dir:
     description: Directory holding report.html, findings.json and findings.csv (in the runner's temporary directory).
     value: ${{ steps.setup.outputs.report-dir }}
+  sarif-file:
+    description: Path of the SARIF file (in report-dir). Empty when `sarif` is false or no file was written.
+    value: ${{ steps.scan.outputs.sarif-file }}
 
 runs:
   using: composite
@@ -136,6 +149,7 @@ runs:
         INPUT_RETENTION_DAYS: ${{ inputs.retention-days }}
         INPUT_ALLOW_PUBLIC: ${{ inputs.allow-public }}
         INPUT_SUMMARY: ${{ inputs.summary }}
+        INPUT_SARIF: ${{ inputs.sarif }}
         # Only whether a token was given, never its value.
         TOKEN_GIVEN: ${{ inputs.token != '' }}
         EVENT_PRIVATE: ${{ github.event.repository.private }}
@@ -148,7 +162,7 @@ runs:
         is_bool() { [[ "$1" == true || "$1" == false ]]; }
         is_severity() { [[ -z "$1" || "$1" =~ ^(critical|high|medium|low|info)$ ]]; }
 
-        for pair in "demo=$INPUT_DEMO" "fail-on-unknown=$INPUT_FAIL_ON_UNKNOWN" "allow-public=$INPUT_ALLOW_PUBLIC" "summary=$INPUT_SUMMARY"; do
+        for pair in "demo=$INPUT_DEMO" "fail-on-unknown=$INPUT_FAIL_ON_UNKNOWN" "allow-public=$INPUT_ALLOW_PUBLIC" "summary=$INPUT_SUMMARY" "sarif=$INPUT_SARIF"; do
           is_bool "${pair#*=}" || fail "${pair%%=*} must be true or false"
         done
         is_severity "$INPUT_FAIL_ON" || fail "fail-on must be one of critical, high, medium, low, info"
@@ -185,6 +199,10 @@ runs:
           share=false
           [[ "$private" == false ]] && why="This repository is public" || why="Could not tell whether this repository is private, so it is treated as public"
           echo "$why: Shipshape uploads no artifacts, writes no job summary and prints no terminal summary (set allow-public: true to change that)."
+          if [[ "$INPUT_SARIF" == true ]]; then
+            [[ "$private" == false ]] && where="in a public repository" || where="when the repository's visibility cannot be read"
+            echo "::warning title=Shipshape::sarif is true, but without allow-public: true no SARIF file is written $where; the sarif-file output stays empty."
+          fi
         fi
         if [[ "$INPUT_BASELINE" == last-passing && "$share" == true ]]; then
           echo "The baseline comes from the last passing run's artifact, kept $INPUT_RETENTION_DAYS days: keep retention-days longer than the time between scheduled runs."
@@ -354,6 +372,7 @@ runs:
         INPUT_ACCEPT: ${{ inputs.accept }}
         INPUT_REPO: ${{ inputs.repo }}
         INPUT_SUMMARY: ${{ inputs.summary }}
+        INPUT_SARIF: ${{ inputs.sarif }}
         SHARE: ${{ steps.setup.outputs.share }}
         REPORT_DIR: ${{ steps.setup.outputs.report-dir }}
         BASELINE_FILE: ${{ steps.baseline.outputs.file }}
@@ -376,8 +395,11 @@ runs:
         elif [[ -n "$INPUT_FAIL_ON_NEW" ]]; then
           echo "::warning title=Shipshape::No baseline ($BASELINE_STATUS), so fail-on-new is not applied this run. If this run passes, it becomes the baseline for the next one."
         fi
+        sarif=""
         if [[ "$SHARE" == true ]]; then
           [[ "$INPUT_SUMMARY" == true ]] && args+=(--summary-md "$GITHUB_STEP_SUMMARY")
+          # Every result points at the running workflow file ($GITHUB_WORKFLOW_REF).
+          [[ "$INPUT_SARIF" == true ]] && sarif="$REPORT_DIR/shipshape.sarif" && args+=("--sarif=$sarif")
         else
           # Workflow logs of a public repository are public too.
           args+=(--quiet)
@@ -404,6 +426,10 @@ runs:
           echo "::error title=Shipshape::Shipshape exited 0 but wrote no findings.json"
           code=1
         fi
+        if [[ "$code" == 0 && -n "$sarif" && ! -f "$sarif" ]]; then
+          echo "::error title=Shipshape::Shipshape exited 0 but wrote no SARIF file"
+          code=1
+        fi
         case "$code" in
           0) reason=ok ;;
           2) reason=fail-on ;;
@@ -414,6 +440,8 @@ runs:
         {
           echo "exit-code=$code"
           echo "exit-reason=$reason"
+          # Empty unless the file is there, so an upload step can skip on it.
+          if [[ -n "$sarif" && -f "$sarif" ]]; then echo "sarif-file=$sarif"; else echo "sarif-file="; fi
           if [[ -f "$findings" ]]; then
             echo "has-findings=true"
             jq -r '"score=\(.score // "")", "grade=\(.grade // "")", "assessed-percent=\(.assessed_percent // "")"' "$findings"

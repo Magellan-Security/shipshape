@@ -7,7 +7,7 @@
 //! `<= 45.0.7`. A ref that is not a release version (a branch, a pre-release tag) and a commit
 //! no release tag points at cannot be matched; they are unknown, never clear.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::model::{ActionAdvisory, ActionRepo, Snapshot};
 use crate::workflows::{Analysis, Uses};
@@ -71,6 +71,8 @@ pub fn repo_of(uses: &str) -> String {
 }
 
 /// Whether an advisory's package names this action: the whole `uses:` path or its repository.
+/// `Supply::named` and the collector look this up by name instead; the tests hold them to it.
+#[cfg(test)]
 pub fn names(package: &str, uses: &str) -> bool {
     let p = package.to_ascii_lowercase();
     p == uses.to_ascii_lowercase() || p == repo_of(uses)
@@ -107,14 +109,92 @@ pub fn severity(a: &ActionAdvisory) -> &str {
     }
 }
 
-pub fn action_repo<'a>(snap: &'a Snapshot, uses: &str) -> Option<&'a ActionRepo> {
-    let key = repo_of(uses);
-    snap.action_repos.as_ref()?.iter().find(|r| r.name == key)
+/// The snapshot's advisories and action repositories looked up by name, so that judging a
+/// `uses:` costs a lookup rather than a pass over every advisory and repository.
+pub struct Supply<'a> {
+    /// None when the advisory database was not read.
+    advisories: Option<HashMap<String, Vec<(usize, &'a ActionAdvisory)>>>,
+    repos: HashMap<&'a str, &'a ActionRepo>,
 }
 
-/// Whether the action's repository is archived; None when that could not be read.
-pub fn archived(snap: &Snapshot, uses: &str) -> Option<bool> {
-    action_repo(snap, uses)?.archived
+impl<'a> Supply<'a> {
+    pub fn new(snap: &'a Snapshot) -> Self {
+        let advisories = snap.action_advisories.as_ref().map(|all| {
+            let mut by_package: HashMap<String, Vec<(usize, &ActionAdvisory)>> = HashMap::new();
+            for (i, a) in all.iter().enumerate() {
+                by_package.entry(a.package.to_ascii_lowercase()).or_default().push((i, a));
+            }
+            by_package
+        });
+        let mut repos = HashMap::new();
+        for r in snap.action_repos.iter().flatten() {
+            repos.entry(r.name.as_str()).or_insert(r);
+        }
+        Supply { advisories, repos }
+    }
+
+    /// The advisories that name this action (see `names`), in the snapshot's order.
+    pub fn named(&self, uses: &str) -> Vec<&'a ActionAdvisory> {
+        let Some(by_package) = &self.advisories else { return Vec::new() };
+        let (path, repo) = (uses.to_ascii_lowercase(), repo_of(uses));
+        let mut hits: Vec<(usize, &ActionAdvisory)> = by_package.get(&path).into_iter().flatten().copied().collect();
+        if repo != path {
+            hits.extend(by_package.get(&repo).into_iter().flatten().copied());
+            hits.sort_by_key(|(i, _)| *i);
+        }
+        hits.into_iter().map(|(_, a)| a).collect()
+    }
+
+    pub fn action_repo(&self, uses: &str) -> Option<&'a ActionRepo> {
+        self.repos.get(repo_of(uses).as_str()).copied()
+    }
+
+    /// Whether the action's repository is archived; None when that could not be read.
+    pub fn archived(&self, uses: &str) -> Option<bool> {
+        self.action_repo(uses)?.archived
+    }
+
+    /// What the advisories say about one `uses:` reference.
+    pub fn judge(&self, uses: &str, reference: &str, pinned: bool) -> Verdict<'a> {
+        if self.advisories.is_none() {
+            return Verdict::Unknown("the advisory database was not read".into());
+        }
+        let named = self.named(uses);
+        if named.is_empty() {
+            return Verdict::Clear;
+        }
+        let (version, tag) = if pinned {
+            let short = reference.get(..7).unwrap_or(reference);
+            match self.action_repo(uses).and_then(|r| r.pinned_tags.as_ref()) {
+                None => return Verdict::Unknown(format!("the release tags of `{}` were not read", repo_of(uses))),
+                Some(tags) => {
+                    match tags.get(&reference.to_ascii_lowercase()).cloned().flatten().and_then(|t| Some((parse_version(&t)?, t))) {
+                        Some((v, t)) => (v, Some(t)),
+                        None => return Verdict::Unknown(format!("no release tag points at commit `{short}`")),
+                    }
+                }
+            }
+        } else {
+            match parse_version(reference) {
+                Some(v) => (v, None),
+                None => return Verdict::Unknown("not a release version (a branch or a pre-release tag)".into()),
+            }
+        };
+        let mut unreadable = None;
+        let mut advisories = Vec::new();
+        for a in named {
+            match in_range(&a.range, version) {
+                Some(true) => advisories.push(a),
+                Some(false) => {}
+                None => unreadable = Some(a),
+            }
+        }
+        match (advisories.is_empty(), unreadable) {
+            (false, _) => Verdict::Affected { advisories, tag },
+            (true, Some(a)) => Verdict::Unknown(format!("the range of {} could not be read", plain(&a.ghsa_id))),
+            (true, None) => Verdict::Clear,
+        }
+    }
 }
 
 pub enum Verdict<'a> {
@@ -124,46 +204,6 @@ pub enum Verdict<'a> {
     Affected { advisories: Vec<&'a ActionAdvisory>, tag: Option<String> },
     /// Why the version could not be matched.
     Unknown(String),
-}
-
-/// What the advisories say about one `uses:` reference.
-pub fn judge<'a>(snap: &'a Snapshot, uses: &str, reference: &str, pinned: bool) -> Verdict<'a> {
-    let Some(all) = snap.action_advisories.as_ref() else {
-        return Verdict::Unknown("the advisory database was not read".into());
-    };
-    let named: Vec<&ActionAdvisory> = all.iter().filter(|a| names(&a.package, uses)).collect();
-    if named.is_empty() {
-        return Verdict::Clear;
-    }
-    let (version, tag) = if pinned {
-        let short = reference.get(..7).unwrap_or(reference);
-        match action_repo(snap, uses).and_then(|r| r.pinned_tags.as_ref()) {
-            None => return Verdict::Unknown(format!("the release tags of `{}` were not read", repo_of(uses))),
-            Some(tags) => match tags.get(&reference.to_ascii_lowercase()).cloned().flatten().and_then(|t| Some((parse_version(&t)?, t))) {
-                Some((v, t)) => (v, Some(t)),
-                None => return Verdict::Unknown(format!("no release tag points at commit `{short}`")),
-            },
-        }
-    } else {
-        match parse_version(reference) {
-            Some(v) => (v, None),
-            None => return Verdict::Unknown("not a release version (a branch or a pre-release tag)".into()),
-        }
-    };
-    let mut unreadable = None;
-    let mut advisories = Vec::new();
-    for a in named {
-        match in_range(&a.range, version) {
-            Some(true) => advisories.push(a),
-            Some(false) => {}
-            None => unreadable = Some(a),
-        }
-    }
-    match (advisories.is_empty(), unreadable) {
-        (false, _) => Verdict::Affected { advisories, tag },
-        (true, Some(a)) => Verdict::Unknown(format!("the range of {} could not be read", plain(&a.ghsa_id))),
-        (true, None) => Verdict::Clear,
-    }
 }
 
 /// One action in the organization-wide inventory.
@@ -185,7 +225,7 @@ pub struct Row<'a> {
 
 /// Every action used by the given workflows (repository name and analysis per file), with the
 /// ones in an advisory's range first, then archived ones, then the most used.
-pub fn inventory<'a>(snap: &'a Snapshot, files: impl IntoIterator<Item = (&'a str, &'a Analysis)>) -> Vec<Row<'a>> {
+pub fn inventory<'a>(supply: &Supply<'a>, files: impl IntoIterator<Item = (&'a str, &'a Analysis)>) -> Vec<Row<'a>> {
     let mut rows: BTreeMap<String, Row<'a>> = BTreeMap::new();
     for (repo, analysis) in files {
         let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -199,9 +239,9 @@ pub fn inventory<'a>(snap: &'a Snapshot, files: impl IntoIterator<Item = (&'a st
                 uses: 0,
                 pinned: 0,
                 refs: BTreeSet::new(),
-                archived: archived(snap, name),
-                note: action_repo(snap, name).map(|r| r.note.as_str()).unwrap_or(""),
-                advisories: snap.action_advisories.iter().flatten().filter(|a| names(&a.package, name)).map(|a| (a, 0)).collect(),
+                archived: supply.archived(name),
+                note: supply.action_repo(name).map(|r| r.note.as_str()).unwrap_or(""),
+                advisories: supply.named(name).into_iter().map(|a| (a, 0)).collect(),
                 unknown: 0,
             });
             row.repos.insert(repo);
@@ -209,7 +249,7 @@ pub fn inventory<'a>(snap: &'a Snapshot, files: impl IntoIterator<Item = (&'a st
             row.uses += 1;
             row.pinned += usize::from(*pinned);
             row.refs.insert(if *pinned { reference.get(..7).unwrap_or(reference).to_string() } else { reference.clone() });
-            match judge(snap, name, reference, *pinned) {
+            match supply.judge(name, reference, *pinned) {
                 Verdict::Affected { advisories, .. } => {
                     for (a, n) in row.advisories.iter_mut() {
                         *n += usize::from(advisories.iter().any(|hit| std::ptr::eq(*hit, *a)));
@@ -329,6 +369,34 @@ mod tests {
             ["GHSA-mrrh-fwg8-r2c", "GHSA-MRRH-fwg8-r2c3", "GHSA-aaaa-bbbb-cccc", "ghsa-mrrh-fwg8-r2c3", "GHSA-mrrh-fwg8-r2c3-", "x\"><b>"]
         {
             assert!(!ghsa_ok(bad), "{bad}");
+        }
+    }
+
+    fn judge<'a>(snap: &'a Snapshot, uses: &str, reference: &str, pinned: bool) -> Verdict<'a> {
+        Supply::new(snap).judge(uses, reference, pinned)
+    }
+
+    #[test]
+    fn advisories_are_found_by_path_or_repository_in_the_snapshots_order() {
+        let snap = Snapshot {
+            action_advisories: Some(vec![
+                adv("GHSA-2222-2222-2222", "super-linter/super-linter/slim", "< 1", None),
+                adv("GHSA-3333-3333-3333", "Super-Linter/Super-Linter", "< 1", None),
+                adv("GHSA-4444-4444-4444", "super-linter/super-linter/slim", "< 2", None),
+                adv("GHSA-5555-5555-5555", "other/action", "< 1", None),
+            ]),
+            ..Default::default()
+        };
+        let supply = Supply::new(&snap);
+        let ids = |uses: &str| supply.named(uses).iter().map(|a| a.ghsa_id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids("super-linter/super-linter/SLIM"), ["GHSA-2222-2222-2222", "GHSA-3333-3333-3333", "GHSA-4444-4444-4444"]);
+        assert_eq!(ids("super-linter/super-linter"), ["GHSA-3333-3333-3333"]);
+        assert!(ids("super-linter/super-linter-x").is_empty());
+        // The index agrees with `names` on every pair.
+        for uses in ["super-linter/super-linter/slim", "super-linter/super-linter", "other/action/sub", "x/y"] {
+            let slow: Vec<String> =
+                snap.action_advisories.iter().flatten().filter(|a| names(&a.package, uses)).map(|a| a.ghsa_id.clone()).collect();
+            assert_eq!(ids(uses), slow, "{uses}");
         }
     }
 

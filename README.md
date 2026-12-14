@@ -60,7 +60,7 @@ startups whose GitHub organization grew faster than anyone had time to configure
 |---|---|
 | Identity & access | Two-factor requirement and stragglers, base permission, owner count, non-owners with organization-wide admin through organization roles, outside collaborators with admin, stale invitations |
 | Organization settings | Who can create public repositories, change visibility, delete or fork; security defaults for new repositories |
-| Branch protection | Unprotected default branches, missing reviews, force pushes, admin bypass (classic rules and ruleset bypass lists), code owner review not required (classic protection and rulesets together) |
+| Branch protection | Unprotected default branches, missing reviews, force pushes (and who is exempt from the block), admin bypass (classic rules and ruleset bypass lists), code owner review not required (classic protection and rulesets together) |
 | Code security | Open secret, Dependabot and code scanning alerts, with leaked secrets ranked by what GitHub reports (still active, publicly leaked, pushed past push protection, found in several repositories); scanners that are switched off; push protection and who can bypass it; bypassed secrets closed as test values or false positives; security policy; no automated dependency updates (Dependabot or Renovate) |
 | Actions & CI/CD | Permissive organization-wide Actions defaults, `pull_request_target` checkouts, artifacts from another run unpacked where privileged steps run, script injection, unpinned third-party actions, action versions a published GitHub advisory lists as affected (commit pins included), actions from archived repositories, writable default tokens, self-hosted runners on public repositories, runner groups that let public repositories use organization runners, secrets or write tokens sent to fork pull requests, workflows from first-time contributors running without approval, old secrets, unprotected production environments |
 | Apps, keys & webhooks | Apps with administrative write access, write deploy keys, unused keys, webhooks without TLS verification or a secret |
@@ -356,6 +356,7 @@ steps:
 | `retention-days` | `30` | How long to keep both artifacts. |
 | `allow-public` | `false` | In a public repository, upload and summarise anyway. |
 | `summary` | `true` | Write the job summary. |
+| `sarif` | `false` | Also write a SARIF file for [GitHub code scanning](#github-code-scanning); the action never uploads it. |
 | `demo` | `false` | Use the fictional demo organization; needs no token. |
 | `github-token` | `github.token` | Used only to check visibility and to find and download the baseline. |
 
@@ -365,7 +366,8 @@ steps:
 | `new`, `worse`, `fixed` | Counts since the baseline; empty when there was no baseline. |
 | `exit-code`, `exit-reason` | Shipshape's exit status and `ok`, `error`, `fail-on`, `fail-on-unknown` or `usage`. |
 | `baseline-status` | `none`, `used` or `skipped:<reason>`. |
-| `report-dir` | The directory with `report.html`, `findings.json` and `findings.csv`. |
+| `report-dir` | The directory with `report.html`, `findings.json` and `findings.csv` (and `shipshape.sarif` with `sarif: true`). |
+| `sarif-file` | The path of the SARIF file; empty when `sarif` is false or no file was written. |
 
 The action fails the step with Shipshape's exit status after the summary and uploads.
 
@@ -394,34 +396,50 @@ access**:
   public repositories, but there the workflow logs, artifacts and alerts shown on pull requests
   are public (the list of alerts still needs write access).
 
+With `sarif: true`, the action writes the file and gives its path as the `sarif-file` output.
+Neither Shipshape nor the action uploads it: you add GitHub's upload step to your workflow, and
+the job that runs it needs `security-events: write` in your repository. Give that permission to
+that job only. The permissions set on a job are all its token gets, so list the others too:
+
 ```yaml
-permissions:
-  contents: read
-  security-events: write  # upload code scanning results
-  actions: read           # only needed in a private repository
-steps:
-  - name: Install Shipshape
-    run: >
-      cargo install --locked
-      --git https://github.com/Magellan-Security/shipshape --rev FULL_COMMIT_SHA
-  - name: Shipshape
-    env:
-      SHIPSHAPE_TOKEN: ${{ secrets.SHIPSHAPE_TOKEN }}
-    run: >
-      shipshape scan your-org --out shipshape-reports/latest
-      --baseline baseline/findings.json --fail-on high
-      --sarif shipshape.sarif
-  - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
-    if: always()  # --fail-on exits non-zero, which would skip the upload
-    with:
-      sarif_file: shipshape.sarif
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read           # the baseline; also needed by the upload in a private repository
+      security-events: write  # the upload step below, to this repository's code scanning
+    steps:
+      - uses: Magellan-Security/shipshape@FULL_COMMIT_SHA
+        id: shipshape
+        with:
+          organization: your-org
+          token: ${{ secrets.SHIPSHAPE_TOKEN }}
+          fail-on-new: high
+          sarif: true
+      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        # always(): a failing gate fails the Shipshape step, which would skip the upload.
+        if: always() && steps.shipshape.outputs.sarif-file != ''
+        with:
+          sarif_file: ${{ steps.shipshape.outputs.sarif-file }}
 ```
 
-The action above does not write SARIF yet, so these steps run the `shipshape` command
-directly: `FULL_COMMIT_SHA` is the commit to build, and `baseline/findings.json` is the
-`findings.json` of an earlier run, for example downloaded from that run's artifact. Shipshape
-stops with a usage error, and writes no SARIF, when a `--baseline` file does not exist, so leave
-`--baseline` out of the first run, or add it only when the file is there.
+In a public repository the action writes no SARIF file unless `allow-public` is true, so the
+output is empty and the upload is skipped. `allow-public` also uploads the report artifact and
+writes the job summary, which anyone can read there, so code scanning from a public repository
+makes those public too; a private repository avoids that. When the action finds a baseline, it
+passes it to Shipshape, which then keeps the results it could not confirm in the file. With
+`baseline: last-passing` that baseline is the last passing run, not the previous run, so a
+result that only a failed run had, or one from before a `baseline: none` run, is not kept and
+can close as fixed when the next run cannot read its data. The same file is also in the report
+artifact. Read how the results appear, below, before the first upload: every
+result points at the workflow file that runs the action, and GitHub ignores the suppressions on
+accepted risks, so dismiss those alerts in GitHub as well.
+
+Outside the action, `shipshape scan your-org --sarif shipshape.sarif` writes the file, and the
+same upload step sends it. Shipshape stops with a usage error, and writes no SARIF, when a
+`--baseline` file does not exist, so leave `--baseline` out of the first run, or add it only
+when the file is there.
 
 How the results appear:
 
@@ -503,7 +521,7 @@ cap how long tokens may live or block personal access tokens altogether.
 | Self-hosted runners (organization): read | Organization self-hosted runners and runner groups |
 | Metadata (repository): read | Repository settings, rulesets, collaborators, private vulnerability reporting |
 | Contents (repository): read | Workflow files, CODEOWNERS, SECURITY.md, Dependabot and Renovate configuration |
-| Administration (repository): read | Branch protection, deploy keys, Dependabot alert and code scanning setup, Actions policy and its list of allowed actions, workflow token and fork pull request settings, self-hosted runners |
+| Administration (repository): read | Branch protection and who is exempt from its force-push block, deploy keys, Dependabot alert and code scanning setup, Actions policy and its list of allowed actions, workflow token and fork pull request settings, self-hosted runners |
 | Secrets (repository): read | Repository Actions secret names |
 | Webhooks (repository): read | Repository webhooks |
 | Actions (repository): read | Deployment environments |

@@ -267,6 +267,8 @@ pub fn snapshot() -> Snapshot {
                 "security": secure,
                 "protection_state": "protected",
                 "protection": {"enforce_admins": {"enabled": true}, "allow_force_pushes": {"enabled": false}, "allow_deletions": {"enabled": false}},
+                // Force pushes are blocked, except for one person and one app (BP-004).
+                "force_push_exempt": [{"kind": "User", "name": "kai_fictional"}, {"kind": "App", "name": "ci-helper_fictional"}],
                 "rules": [],
                 "deploy_keys": [], "hooks": [], "outside_collaborators": [],
                 "vulnerability_alerts": true, "code_scanning_default_setup": "unavailable",
@@ -421,6 +423,16 @@ mod tests {
         let bp1 = audit.findings.iter().find(|f| f.id == "BP-001").unwrap();
         let names: Vec<_> = bp1.items.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, ["api", "legacy-importer"], "rulesets protect billing; classic protection covers web-app and infra");
+        let bp4 = audit.findings.iter().find(|f| f.id == "BP-004").unwrap();
+        let items: Vec<_> = bp4.items.iter().map(|i| (i.name.as_str(), i.detail.as_str())).collect();
+        assert_eq!(
+            items,
+            [
+                ("web-app", "`main`: force pushes are allowed"),
+                ("infra", "`main`: force pushes are blocked, but the branch protection rule exempts user `kai_fictional` and app `ci-helper_fictional`"),
+            ],
+            "billing's ruleset lets only repository admins bypass it, which BP-005 reports"
+        );
     }
 
     #[test]
@@ -570,6 +582,7 @@ mod tests {
         }
         for r in &mut snap.repos {
             r.ruleset_bypass = None;
+            r.force_push_exempt = None;
             r.selected_actions = None;
             r.fork_pr_private = None;
             r.fork_pr_approval = None;
@@ -598,6 +611,7 @@ mod tests {
             ("Fork pull request settings", "api"),
             ("Fork pull request settings", "billing"),
             ("Ruleset bypass lists", "billing"),
+            ("Force-push exemptions", "infra"),
             ("Allowed actions list", "infra"),
             ("Allowed actions list", "billing"),
             ("Organization fork pull request settings (private repositories)", ""),
@@ -630,6 +644,14 @@ mod tests {
         assert_eq!(sec11.unknown, 2);
         assert!(!sec11.note.contains("could not be read with this token"), "SEC-011 blames the token: {}", sec11.note);
         assert!(sec11.note.contains("no Renovate configuration in this snapshot"), "{}", sec11.note);
+        let bp4 = get("BP-004");
+        assert_eq!((bp4.unknown, bp4.items.len()), (2, 1), "infra and billing; web-app allows force pushes: {}", bp4.note);
+        assert!(!bp4.note.contains("could not be read with this token"), "{}", bp4.note);
+        assert!(
+            bp4.note.contains("2 repositories have no list of who is exempt from the force-push block in this snapshot"),
+            "{}",
+            bp4.note
+        );
         let bp5 = get("BP-005");
         assert_eq!(bp5.unknown, 1);
         assert!(!bp5.note.contains("only to people who can edit it"), "{}", bp5.note);

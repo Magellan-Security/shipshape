@@ -93,6 +93,7 @@ jobs:
           # report may be public too, and this exercises the upload and summary steps.
           allow-public: true
           artifact-name: shipshape-action-demo
+          sarif: true
       # allow-public stays false from here on: nothing more is uploaded or summarised.
       - name: Demo run with the first run as the baseline
         id: second
@@ -102,6 +103,8 @@ jobs:
           baseline: ${{ steps.first.outputs.report-dir }}/findings.json
           fail-on-new: low
           artifact-name: shipshape-action-second
+          # Without allow-public, a SARIF file only in a private repository (checked below).
+          sarif: true
       - name: Make a baseline for another organization, and one Shipshape cannot read
         env:
           DIR: ${{ steps.first.outputs.report-dir }}
@@ -140,6 +143,11 @@ jobs:
           ASSESSED: ${{ steps.first.outputs.assessed-percent }}
           FIRST: ${{ steps.first.outputs.exit-code }}/${{ steps.first.outputs.exit-reason }}/${{ steps.first.outputs.baseline-status }}/${{ steps.first.outputs.new }}
           DIR: ${{ steps.first.outputs.report-dir }}
+          SARIF: ${{ steps.first.outputs.sarif-file }}
+          SECOND_SARIF: ${{ steps.second.outputs.sarif-file }}
+          SECOND_DIR: ${{ steps.second.outputs.report-dir }}
+          # true in a private copy of this repository, where the second run writes SARIF too.
+          REPO_PRIVATE: ${{ github.event.repository.private }}
           SECOND: ${{ steps.second.outputs.exit-code }}/${{ steps.second.outputs.baseline-status }}/${{ steps.second.outputs.new }}/${{ steps.second.outputs.worse }}
           THIRD: ${{ steps.third.outputs.exit-code }}/${{ steps.third.outputs.baseline-status }}/${{ steps.third.outputs.new }}
           FOURTH: ${{ steps.fourth.outputs.exit-code }}/${{ steps.fourth.outputs.baseline-status }}/${{ steps.fourth.outputs.new }}
@@ -151,6 +159,15 @@ jobs:
           [[ "$SCORE" =~ ^[0-9]+$ && "$ASSESSED" =~ ^[0-9]+$ && "$GRADE" =~ ^[A-F]$ ]] || { echo "::error::score '$SCORE', grade '$GRADE', assessed '$ASSESSED'"; exit 1; }
           test -s "$DIR/report.html" && test -s "$DIR/findings.json"
           check "first run" "$FIRST" "0/ok/none/"
+          check "first run's SARIF file" "$SARIF" "$DIR/shipshape.sarif"
+          check "SARIF version" "$(jq -r .version "$SARIF")" "2.1.0"
+          # Every result points at the running workflow, this file.
+          check "SARIF anchor" "$(jq -r '[.runs[0].results[].locations[0].physicalLocation.artifactLocation.uri] | unique | join(",")' "$SARIF")" ".github/workflows/ci.yml"
+          if [[ "$REPO_PRIVATE" == true ]]; then
+            check "SARIF without allow-public, private repository" "$SECOND_SARIF" "$SECOND_DIR/shipshape.sarif"
+          else
+            check "SARIF without allow-public, public repository" "$SECOND_SARIF" ""
+          fi
           check "second run" "$SECOND" "0/used/0/0"
           check "another organization's baseline" "$THIRD" "0/skipped:wrong-organization/"
           check "unreadable baseline" "$FOURTH" "0/skipped:unreadable/"
