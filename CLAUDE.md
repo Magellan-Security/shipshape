@@ -31,7 +31,7 @@ product: it should be clean, modern and readable by someone who is not a securit
 ## Layout
 
 ```
-src/main.rs        CLI: scan, report, demo, checks
+src/main.rs        CLI: scan, report, demo, checks, token
 src/github.rs      read-only API client (ureq)
 src/collect.rs     organization -> Snapshot; records what it could not read as gaps
 src/model.rs       the Snapshot types
@@ -43,7 +43,7 @@ src/pdf.rs         report.pdf via an installed Chromium-family browser (headless
 src/demo.rs        fictional organization: demo command and main test fixture
 src/baseline.rs    --baseline / --fail-on-new: compare with an earlier findings.json
 src/accept.rs      --accept: accepted risks with a reason and an expiry
-src/advice.rs      which scope or fine-grained permission to add for a Coverage gap
+src/advice.rs      which scope or fine-grained permission to add for a Coverage gap; prefilled read-only token links
 src/export.rs      CI outputs: --summary-md job summary and findings.csv
 src/sarif.rs       --sarif: SARIF 2.1.0 for GitHub code scanning
 src/dates.rs       day-precision date handling ("how old is this")

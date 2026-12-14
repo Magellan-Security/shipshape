@@ -65,6 +65,7 @@ fn error_line(err: &anyhow::Error) -> String {
     after_help = "Authentication: set SHIPSHAPE_TOKEN, GH_TOKEN or GITHUB_TOKEN, or sign in with the GitHub CLI (`gh auth login`).\n\
 With --api-url for GitHub Enterprise Server: SHIPSHAPE_TOKEN, GH_ENTERPRISE_TOKEN or GITHUB_ENTERPRISE_TOKEN, or `gh auth login --hostname HOST`; GH_TOKEN and GITHUB_TOKEN are only sent to github.com.\n\
 A classic token with `repo` and `read:org` covers most checks; add `admin:org` and `admin:org_hook` for organization-level Actions settings, secrets and webhooks.\n\
+`shipshape token ORG` prints a link that prefills a read-only fine-grained token on github.com.\n\
 Shipshape only reads. It never changes anything in the organization."
 )]
 struct Cli {
@@ -116,6 +117,11 @@ enum Cmd {
         /// List the public incidents mapped to checks instead, as Markdown (docs/incidents.md)
         #[arg(long)]
         incidents: bool,
+    },
+    /// Print a link that prefills a read-only fine-grained token for an organization on github.com (offline; Shipshape never sees the token)
+    Token {
+        /// Organization login, e.g. `acme`
+        org: String,
     },
 }
 
@@ -235,7 +241,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
             ignore_broken_pipe(print_stdout(&text)).context("could not write the list of checks")?;
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Token { org } => token(&org),
     }
+}
+
+/// `shipshape token ORG`: offline, with no token lookup and no request to GitHub.
+fn token(org: &str) -> Result<ExitCode> {
+    let (text, warning) = advice::token_guide(org);
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
+    ignore_broken_pipe(print_stdout(&text)).context("could not write the token link")?;
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Parse and check a snapshot written by `scan --save-snapshot`, and drop the gaps an

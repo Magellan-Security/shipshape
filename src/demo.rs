@@ -780,6 +780,10 @@ mod tests {
         if url.starts_with(ADVISORIES) || url.starts_with(ADVISORIES.trim_start_matches("https://")) {
             return true;
         }
+        // GitHub's page for a new fine-grained token, prefilled with read permissions (Coverage).
+        if url.starts_with(&format!("{}?", crate::advice::TOKEN_TEMPLATE_BASE)) {
+            return true;
+        }
         // The sources of the public incidents in "Seen in the wild": fixed, reviewed references
         // like the checks' own, not demo data. Matched in full, not by host, with or without the
         // scheme as the report shows them.
@@ -809,6 +813,7 @@ mod tests {
             "https://github.com/advisories/GHSA-cxww-7g56-2vh6",
             "github.com/advisories/GHSA-cxww-7g56-2vh6",
             "https://github.com/ultralytics/ultralytics/issues/18027",
+            "https://github.com/settings/personal-access-tokens/new?name=shipshape-read-only&amp;expires_in=7",
         ] {
             assert!(allowed_link(ok), "{ok}");
         }
@@ -821,6 +826,7 @@ mod tests {
             "github.com/someone",
             "https://github.com/advisories-fork/x",
             "https://github.com/ultralytics",
+            "https://github.com/settings/personal-access-tokens/newer",
         ] {
             assert!(!allowed_link(bad), "{bad}");
         }

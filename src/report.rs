@@ -1367,6 +1367,48 @@ fn gap_groups(gaps: &[Gap]) -> Vec<GapGroup<'_>> {
     groups
 }
 
+/// A link to GitHub's prefilled page for a read-only fine-grained token that would read the
+/// refused areas, when [`advice::coverage_template`] has one. Every part of the URL comes
+/// from Shipshape's own allowlist or a checked login, and it still goes through `link`.
+/// A token can read no more than the account that creates it, so unless this scan ran as an
+/// organization owner the card does not promise that the token fills the gaps.
+fn token_card(h: &mut String, snap: &Snapshot) {
+    let Some((template, missing)) = advice::coverage_template(snap) else { return };
+    let owner_scan = snap.viewer.role.as_deref() == Some("admin");
+    let mut labels: Vec<String> = missing.iter().map(|k| advice::label(k)).collect();
+    labels.sort_by_key(|l| (!l.ends_with("(organization)"), l.clone()));
+    let asks = labels.iter().map(|l| format!("<code>{}: read</code>", esc(l))).collect::<Vec<_>>().join(", ");
+    let classic = if advice::classic_scopes(snap).is_some() {
+        " Classic scopes such as `repo` and `admin:org` also allow changes; this token cannot."
+    } else {
+        ""
+    };
+    let creator = if owner_scan {
+        ""
+    } else {
+        "<li>A token reads only what the account that creates it can read. Organization settings, secrets and webhooks need an organization owner to create the token (or to run the scan), and repository settings need admin access to the repository.</li>\n"
+    };
+    let owner = if template.org_left_out {
+        " is the organization".to_string()
+    } else {
+        snap.org.get("login").and_then(|v| v.as_str()).map(|o| format!(" is <code>{}</code>", esc(o))).unwrap_or_default()
+    };
+    let _ = write!(
+        h,
+        r###"<div class="card"><h3>A read-only token for the next scan</h3><ul class="plain">
+<li>{link} on GitHub: a new fine-grained token with every read permission Shipshape uses, since a link cannot add permissions to the token this scan used.{classic}</li>
+<li>For the areas above it asks for {asks}.</li>
+{creator}<li>On that page, check that the resource owner{owner}, and choose All repositories: the link cannot choose them, and private repositories the token is not given are left out. The token expires in 7 days.</li>
+<li>By default an organization owner must approve each fine-grained token, and until then it reads only public resources; a token created by an owner is approved straight away. GitHub documents no permission for the billing reads, so the paid security features may still show as not read.</li>
+</ul></div>"###,
+        link = link(
+            &template.url,
+            if owner_scan { "Create a token with the read permissions that would fill these gaps" } else { "Create a read-only token" }
+        ),
+        classic = rich(classic),
+    );
+}
+
 fn coverage(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, inspected: usize) {
     let role = match snap.viewer.role.as_deref() {
         Some("admin") => "organization owner",
@@ -1441,6 +1483,7 @@ fn coverage(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, inspect
         h.push_str("</tbody></table></div>");
     }
     h.push_str("</div>");
+    token_card(h, snap);
 
     if !unknown.is_empty() {
         h.push_str(r###"<div class="card"><h3>Checks that could not be assessed</h3><div class="tablewrap"><table>"###);
@@ -2113,6 +2156,56 @@ mod tests {
         let handler = &JS[JS.find(r#"clearBtn.addEventListener("click""#).expect("clear handler")..];
         let handler = &handler[..handler.find("});").unwrap()];
         assert!(handler.contains(r#"setFilter("", "");"#) && handler.contains("search.focus()"));
+    }
+
+    #[test]
+    fn coverage_links_to_a_read_only_token_for_the_demo_gaps() {
+        let snap = crate::demo::snapshot();
+        let audit = crate::checks::run(&snap);
+        let html = render(&snap, &audit, &Meta::default());
+        assert!(snap.gaps.iter().any(|g| g.area == "Organization Actions secrets"), "the demo has a mappable gap");
+        let card = &html[html.find("A read-only token for the next scan").expect("token card")..];
+        let card = &card[..card.find("</div>").unwrap()];
+        let href = format!(r#"<a href="{}?name=shipshape-read-only&amp;"#, advice::TOKEN_TEMPLATE_BASE);
+        assert!(card.contains(&href), "{card}");
+        // The demo organization's login is one GitHub cannot issue, so it is left out of the URL
+        // (`advice` tests target_name with a valid login) and the card names no resource owner.
+        assert!(
+            !card.contains("target_name") && card.contains("&amp;expires_in=7&amp;") && card.contains("organization_secrets=read"),
+            "{card}"
+        );
+        assert!(card.contains("check that the resource owner is the organization,"), "{card}");
+        assert!(!card.contains("=write") && !card.contains("=admin"), "{card}");
+        // The demo's token is classic: the card offers a token that cannot change anything.
+        assert!(card.contains("this token cannot") && card.contains("All repositories"), "{card}");
+        assert!(card.contains("<code>Secrets (organization): read</code>"), "{card}");
+        // The demo scanned as an owner, so the token would fill the gaps.
+        assert!(card.contains("would fill these gaps</a>") && !card.contains("account that creates it"), "{card}");
+        assert!(!card.contains("style="));
+        // It follows the table of what was refused.
+        assert!(html.find("<h3>Could not be read</h3>").unwrap() < html.find("A read-only token for the next scan").unwrap());
+        // A member's token reads no more than the member can, so the card promises nothing.
+        for role in [Some("member"), None] {
+            let mut member = snap.clone();
+            member.viewer.role = role.map(str::to_string);
+            member.viewer.scopes = None;
+            member.viewer.token_kind = Some("fine-grained".into());
+            let html = render(&member, &crate::checks::run(&member), &Meta::default());
+            let card = &html[html.find("A read-only token for the next scan").expect("token card")..];
+            let card = &card[..card.find("</div>").unwrap()];
+            assert!(!card.contains("would fill these gaps") && card.contains(">Create a read-only token</a>"), "{role:?}: {card}");
+            assert!(card.contains("need an organization owner to create the token (or to run the scan)"), "{card}");
+            assert!(!card.contains("this token cannot"), "{card}");
+        }
+        // A GitHub App's token gets no card.
+        let mut app = snap.clone();
+        app.viewer.token_kind = Some("installation".into());
+        assert!(!render(&app, &crate::checks::run(&app), &Meta::default()).contains("A read-only token for the next scan"));
+        // Nothing refused: no card.
+        let mut clean = snap.clone();
+        clean.gaps.clear();
+        let html = render(&clean, &crate::checks::run(&clean), &Meta::default());
+        assert!(!html.contains("A read-only token for the next scan"));
     }
 
     #[test]
