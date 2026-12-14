@@ -210,9 +210,11 @@ time the data was collected (`--out DIR` picks another):
   `1`) changes when the layout does. `gaps` lists what could not be read (the Coverage
   section), and `hidden_repositories` is set when the token could not see every private
   repository (`count` is null when GitHub did not say how many) or, with `"verified": false`,
-  when Shipshape could not confirm that it saw them all. `attack_paths` has the
-  [attack paths](#attack-paths). With `--baseline` it also has
-  a `baseline` section listing what is new, worse, fixed and could not be confirmed, and with
+  when Shipshape could not confirm that it saw them all. Each finding's `partly_assessed` is
+  `true` when part of what the check looks at could not be read; a `pass` with it set found
+  nothing in what was read and is not a clean result. `attack_paths` has the
+  [attack paths](#attack-paths). With `--baseline` it also has a `baseline` section listing
+  what is new, worse, fixed and not re-checked (`unconfirmed`), and with
   `--accept` an `acceptance` section listing what the accept file covers, what expired and any
   warnings. An item of a workflow check also lists every place it was found, as `hits`
   (`path`, `line`, `what`, and a fixed `key` where `what` also describes the surroundings), and
@@ -250,8 +252,9 @@ score covers only the named ones.
 the terminal summary and the new `findings.json` say what changed. An affected repository, person
 or setting is **new** when it fails now and did not fail in the baseline (a check that could not be
 assessed then counts as not seen), and **worse** when its severity rose or it has more open alerts.
-It is **fixed** when it no longer fails, and **could not be confirmed** when this run could not tell:
-the check or repository was not assessed this time, the repository is missing and this run cannot
+It is **fixed** when it no longer fails, and **not re-checked** when this run could not tell: the
+check, or that repository for this check, could not be read this time (even if the check passes on
+the rest), part of the check could not be read, the repository is missing and this run cannot
 tell that it saw every repository (GitHub did not give the organization's private repository count,
 or the token listed fewer), or the check is gone. A check added in a newer
 Shipshape counts as new until you take a new baseline. `--fail-on-new` gates on new and worse only.
@@ -453,7 +456,8 @@ what can be done on the current plan. The plan and product use are also listed u
 - **Attack paths**: routes that several findings make together, and the fixes that close them
   ([more below](#attack-paths)).
 - **Findings**: every check with why it matters, exactly what is affected, how to fix it and a
-  reference. Filter by severity, area or repository, or search.
+  reference. Filter by severity, area or repository, or search. A check that found nothing but
+  could not read all of what it looks at is listed as partly assessed, never as clear.
 - **Repositories, People, Apps, keys & webhooks**: the inventory behind the findings.
 - **Actions inventory**: every action the workflows use across the organization, with how many
   repositories and workflows use it, how many uses are pinned to a commit, whether its
@@ -482,12 +486,18 @@ mean there is none. The rules are in [docs/attack-paths.md](docs/attack-paths.md
 ### The score
 
 Each check carries a weight by severity (critical 10, high 6, medium 3, low 1, info 0). A
-passing check earns its weight; a failing one earns the share of what it looked at that passed.
-Open-alert checks (SEC-001 to SEC-003) earn nothing while any alert is open.
+check earns its weight times the share of what it looks at that was read and passed: a passing
+check read in full earns all of it, and what could not be read earns nothing, so a failing
+repository that becomes unreadable does not raise the score, and repositories the token cannot
+see lower it. Open-alert checks (SEC-001 to SEC-003) earn nothing while any alert is open.
 The score is earned over possible, as a percentage. A score of 100 means no weighted check
-(critical to low) is failing; any one that fails caps the score at 99. Checks that could not be
-assessed are left out, and if less than half of the checks (by weight) could be assessed there is
-no score at all. Use it to track one organization over time. It is not a certification.
+(critical to low) is failing or only partly assessed; any one that is caps the score at 99.
+Checks that could not be assessed (nothing read, or half or more of what they look at unread) are
+left out: the share of checks assessed (`assessed_percent`) drops instead of the score. So when
+more data goes missing and a partly assessed check crosses that line, it leaves the score and the
+score can rise; the report lists the check under "Could not be assessed", never as fixed. If less
+than half of the checks (by weight) could be assessed there is no score at all. Use it to track
+one organization over time. It is not a certification.
 
 ## How it is built
 

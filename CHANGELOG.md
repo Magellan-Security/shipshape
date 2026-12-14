@@ -147,6 +147,27 @@ Shipshape has not had a release yet. This section describes what is on `main` to
 
 ### Fixed
 
+- A check that passes on only part of what it looks at is no longer shown as clear. Before, when
+  the only failing repository could not be read on a later scan (its deploy keys or
+  collaborators, say), INT-003, INT-004, IAM-007 and other per-repository checks went from failing
+  to "Checked and clear" and the score rose. Now the report lists such a check under "Partly
+  assessed, nothing found", the area tiles and the overview count it
+  apart, `findings.json` gives every finding a `partly_assessed` field, and the score gives no
+  credit for what could not be read, so a failing repository that becomes unreadable no longer
+  raises it. A failing or partly assessed weighted check caps the score at 99. With `--baseline`,
+  an earlier failure in a repository the check could not read this time is listed as "not
+  re-checked" (the label for what was called "could not be confirmed"; the `unconfirmed` key is
+  unchanged), never as fixed. The terminal summary, job summary and SARIF already counted these
+  checks as partly assessed and keep doing so.
+
+  Scores fall when the token cannot see some repositories or cannot read part of them, because
+  every per-repository check now earns nothing for those: on the demo organization, hiding one
+  private repository takes the score from 38 to between 26 and 32. Compare scores from before
+  and after this change with that in mind. One case is not changed: when so much goes unread
+  that a check has half or more of what it looks at unread, or nothing read, it is "Could not be
+  assessed" and left out of the score, as before, so the score can still rise. The report lists
+  such a check under "Could not be assessed", and `--baseline` lists its earlier failures as not
+  re-checked, never as fixed.
 - ACT-019 also lists a `gh run download` into the workspace followed by a command in the same
   step that can run a file (not `cd`, `echo` or another `gh run` command), and a
   `dawidd6/action-download-artifact` whose `allow_forks` is an expression or a block scalar (not
