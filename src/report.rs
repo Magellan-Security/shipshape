@@ -440,10 +440,13 @@ fn overview(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, failing
     let groups = gap_groups(&snap.gaps);
     if !groups.is_empty() {
         // An unconfirmed repository list leaves no check unassessed, and may have missed nothing.
+        // Only when every area needs a change to the token does the banner blame the token.
         let (read, so, see) = if snap.gaps.iter().any(checks::is_unconfirmed_list) {
             ("read or confirmed", ", and", "See Coverage for what this means.")
-        } else {
+        } else if groups.iter().all(|g| token_gap(g.gap, snap)) {
             ("read with this token", ", so", "See what was missed and how to include it.")
+        } else {
+            ("read or matched", ", so", "See what was missed and how to include it.")
         };
         let _ = write!(
             h,
@@ -875,10 +878,18 @@ fn finding(h: &mut String, f: &Finding, snap: &Snapshot, open: bool, marks: Opti
                 let _ = write!(tag, r###" <span class="tag expired">expired {}</span>"###, esc(d.expires.as_deref().unwrap_or_default()));
             }
             // SEC-001: what GitHub reports about the repository's open secrets, most urgent first.
+            // The tags say it, so the detail leaves out the same words (the terminal, CSV and
+            // findings.json keep them).
+            let mut detail = std::borrow::Cow::Borrowed(i.detail.as_str());
             if f.id == "SEC-001" {
-                let alerts = snap.secret_alerts.iter().flatten().filter(|a| a.repo == i.repo);
-                for (label, class) in crate::checks::code::Triage::of(alerts).tags() {
+                let triage = crate::checks::code::Triage::of(snap.secret_alerts.iter().flatten().filter(|a| a.repo == i.repo));
+                let tags = triage.tags();
+                for (label, class) in &tags {
                     let _ = write!(tag, r###" <span class="tag triage {}">{}</span>"###, esc(class), esc(label));
+                }
+                let summary = triage.summary();
+                if !tags.is_empty() && !summary.is_empty() && triage.inactive == 0 {
+                    detail = std::borrow::Cow::Owned(i.detail.replacen(&format!(": {summary}"), "", 1));
                 }
             }
             let _ = write!(
@@ -886,7 +897,7 @@ fn finding(h: &mut String, f: &Finding, snap: &Snapshot, open: bool, marks: Opti
                 r###"<tr data-repo="{}"><td class="name">{}{tag}</td><td class="detail">{}{note}</td></tr>"###,
                 esc(&i.repo),
                 link(&i.url, &i.name),
-                rich(&i.detail)
+                rich(&detail)
             );
         }
         // Filled by report.js (textContent) when the repository filter hides rows.
@@ -1355,6 +1366,13 @@ struct GapGroup<'a> {
     repos: Vec<&'a str>,
 }
 
+/// Whether a change to the token (or who runs the scan) could fill this gap; false for the gaps
+/// whose Coverage row says there is nothing to change on the token, and for rate limits.
+fn token_gap(gap: &Gap, snap: &Snapshot) -> bool {
+    let hint = gap_hint(gap, snap);
+    !hint.starts_with("Nothing to change on the token") && !hint.starts_with("GitHub rate-limited")
+}
+
 /// The same refusal across many repositories is one line, not fifty.
 fn gap_groups(gaps: &[Gap]) -> Vec<GapGroup<'_>> {
     let mut groups: Vec<GapGroup> = Vec::new();
@@ -1379,10 +1397,12 @@ fn token_card(h: &mut String, snap: &Snapshot) {
     labels.sort_by_key(|l| (!l.ends_with("(organization)"), l.clone()));
     let asks = labels.iter().map(|l| format!("<code>{}: read</code>", esc(l))).collect::<Vec<_>>().join(", ");
     let classic = if advice::classic_scopes(snap).is_some() {
-        " Classic scopes such as `repo` and `admin:org` also allow changes; this token cannot."
+        " The classic scopes in the table above also work, but they allow changes too; this token cannot make any."
     } else {
         ""
     };
+    let fills =
+        if owner_scan { " Created by an organization owner, it can read the areas above that a read permission covers." } else { "" };
     let creator = if owner_scan {
         ""
     } else {
@@ -1396,15 +1416,11 @@ fn token_card(h: &mut String, snap: &Snapshot) {
     let _ = write!(
         h,
         r###"<div class="card"><h3>A read-only token for the next scan</h3><ul class="plain">
-<li>{link} on GitHub: a new fine-grained token with every read permission Shipshape uses, since a link cannot add permissions to the token this scan used.{classic}</li>
-<li>For the areas above it asks for {asks}.</li>
+<li>{link} on GitHub. The link asks for every read permission Shipshape uses, including {asks} for the areas above, because a link cannot add permissions to the token this scan used.{fills}{classic}</li>
 {creator}<li>On that page, check that the resource owner{owner}, and choose All repositories: the link cannot choose them, and private repositories the token is not given are left out. The token expires in 7 days.</li>
 <li>By default an organization owner must approve each fine-grained token, and until then it reads only public resources; a token created by an owner is approved straight away. GitHub documents no permission for the billing reads, so the paid security features may still show as not read.</li>
 </ul></div>"###,
-        link = link(
-            &template.url,
-            if owner_scan { "Create a token with the read permissions that would fill these gaps" } else { "Create a read-only token" }
-        ),
+        link = link(&template.url, "Create a read-only token"),
         classic = rich(classic),
     );
 }
@@ -1454,6 +1470,7 @@ fn coverage(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, inspect
     );
 
     let groups = gap_groups(&snap.gaps);
+    let card = advice::coverage_template(snap).is_some();
     h.push_str(r###"<div class="card"><h3>Could not be read</h3>"###);
     let unknown: Vec<&Finding> = audit.findings.iter().filter(|f| f.status == Status::Unknown).collect();
     if groups.is_empty() && unknown.is_empty() {
@@ -1471,7 +1488,13 @@ fn coverage(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, inspect
             } else {
                 plural(g.repos.len(), "repository", "repositories")
             };
-            let how = gap_hint(g.gap, snap);
+            let mut how = gap_hint(g.gap, snap);
+            if card && !advice::gap_read_permissions(std::slice::from_ref(g.gap)).is_empty() {
+                if !how.ends_with('.') {
+                    how.push('.');
+                }
+                how.push_str(" Or create the read-only token below.");
+            }
             let status = if matches!(g.gap.status, 0 | 200) { String::new() } else { format!("{} ", g.gap.status) };
             let _ = write!(
                 h,
@@ -1815,6 +1838,11 @@ mod tests {
             assert_eq!(html.matches(&format!(r#"<span class="tag triage {class}">{label}</span>"#)).count(), 1, "{label}");
         }
         assert!(!html.contains("found in several repositories</span>"));
+        // The tags say it, so the detail beside them does not say it again.
+        let sec001 = &html[html.find(r#"id="f-SEC-001""#).unwrap()..];
+        let sec001 = &sec001[sec001.find("<h4>Affected</h4>").unwrap()..sec001.find("</table>").unwrap()];
+        assert!(!sec001.contains("GitHub reports 1") && !sec001.contains(": 1 publicly leaked"), "{sec001}");
+        assert!(sec001.contains("1 open alert; oldest open"), "{sec001}");
         // Unknown and inactive validity, or an older snapshot with none of the fields: no tags.
         for a in snap.secret_alerts.iter_mut().flatten() {
             a.validity = Some(if a.title.starts_with("Stripe") { "unknown" } else { "inactive" }.into());
@@ -2177,10 +2205,19 @@ mod tests {
         assert!(card.contains("check that the resource owner is the organization,"), "{card}");
         assert!(!card.contains("=write") && !card.contains("=admin"), "{card}");
         // The demo's token is classic: the card offers a token that cannot change anything.
-        assert!(card.contains("this token cannot") && card.contains("All repositories"), "{card}");
+        assert!(card.contains("this token cannot make any") && card.contains("All repositories"), "{card}");
         assert!(card.contains("<code>Secrets (organization): read</code>"), "{card}");
         // The demo scanned as an owner, so the token would fill the gaps.
-        assert!(card.contains("would fill these gaps</a>") && !card.contains("account that creates it"), "{card}");
+        assert!(card.contains("Created by an organization owner, it can read") && !card.contains("account that creates it"), "{card}");
+        // The row above names a classic scope and points to the card, so the two do not compete.
+        let row = &html[html.find("<td class=\"name\">Organization Actions secrets</td>").expect("the row")..];
+        let row = &row[..row.find("</tr>").unwrap()];
+        assert!(row.contains("admin:org") && row.ends_with("</code>. Or create the read-only token below.</td>"), "{row}");
+        // The Action versions row needs nothing on the token, so it does not point to the card,
+        // and the Overview does not blame the token for it.
+        let versions = &html[html.find("<td class=\"name\">Action versions</td>").expect("the row")..];
+        assert!(!versions[..versions.find("</tr>").unwrap()].contains("token below"));
+        assert!(html.contains("2 areas could not be read or matched") && !html.contains("could not be read with this token"));
         assert!(!card.contains("style="));
         // It follows the table of what was refused.
         assert!(html.find("<h3>Could not be read</h3>").unwrap() < html.find("A read-only token for the next scan").unwrap());
@@ -2193,9 +2230,17 @@ mod tests {
             let html = render(&member, &crate::checks::run(&member), &Meta::default());
             let card = &html[html.find("A read-only token for the next scan").expect("token card")..];
             let card = &card[..card.find("</div>").unwrap()];
-            assert!(!card.contains("would fill these gaps") && card.contains(">Create a read-only token</a>"), "{role:?}: {card}");
+            assert!(
+                !card.contains("Created by an organization owner") && card.contains(">Create a read-only token</a>"),
+                "{role:?}: {card}"
+            );
             assert!(card.contains("need an organization owner to create the token (or to run the scan)"), "{card}");
             assert!(!card.contains("this token cannot"), "{card}");
+            // Every area that remains is one a token permission covers: the banner blames the token.
+            let mut only_token = member.clone();
+            only_token.gaps.retain(|g| g.area == "Organization Actions secrets");
+            let html = render(&only_token, &crate::checks::run(&only_token), &Meta::default());
+            assert!(html.contains("1 area could not be read with this token"), "{role:?}");
         }
         // A GitHub App's token gets no card.
         let mut app = snap.clone();

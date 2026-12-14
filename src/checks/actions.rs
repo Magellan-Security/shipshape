@@ -1024,7 +1024,7 @@ pub fn checks() -> Vec<Check> {
             title: "Workflows use an action version that a published advisory lists as affected",
             severity: Severity::High,
             category: Category::Actions,
-            why: "GitHub's Advisory Database lists action versions with known problems, from leaking secrets into logs to tags that were briefly pointed at malicious code (tj-actions/changed-files and reviewdog/action-setup in March 2025). Many of those incidents were short and the tags are clean again today, but the advisory still lists the version as affected and names the release that fixes it. An action runs with the job's token and secrets, so this check is High whatever the advisory's own rating; each item shows that rating. Dependabot alerts already cover actions referenced by a version tag in repositories that have them on, and those items are marked. This check also covers actions pinned to a commit (matched through the release tag that points at the commit, never a `# v1.2.3` comment), repositories with Dependabot alerts off, and every severity. Like GitHub, Shipshape reads a short tag with zeros added: `@v4` is matched as 4.0.0, so it is listed when an advisory covers 4.0.0 even though `v4` usually points at a later 4.x release today; those items say so. A version that cannot be matched (a branch, a pre-release tag, a commit no release tag points at) is listed under Coverage, not passed. Only direct `uses:` references are seen: an action that uses a vulnerable action inside its own steps is not.",
+            why: "GitHub's Advisory Database lists action versions with known problems, from leaking secrets into logs to tags that were briefly pointed at malicious code. Many of those incidents were short and the tags are clean again today, but the advisory still lists the version as affected and names the release that fixes it. An action runs with the job's token and secrets, so this check is High whatever the advisory's own rating; each item shows that rating. Dependabot alerts already cover actions referenced by a version tag in repositories that have them on, and those items are marked; this check also covers actions pinned to a commit (matched through the release tag that points at it), repositories with Dependabot alerts off, and every severity. Like GitHub, Shipshape reads a short tag with zeros added: `@v4` is matched as 4.0.0, so it is listed when an advisory covers 4.0.0 even though `v4` usually points at a later, fixed release today. A version that cannot be matched is listed under Coverage, not passed. Only the `uses:` lines of your own workflows are read, not the actions those actions use.",
             fix: "Move each listed action to the first patched version its advisory names, or later, and pin that release by its full commit SHA with the version in a comment. For an item read from a short tag such as `@v4`, pin the full release (the first patched version or later, for example `v4.1.3`) or its commit SHA. Where the advisory names no patched version (a range such as `= 1` for a tag that was briefly replaced), move to a specific later release tag or to a commit SHA you have reviewed, not the moving tag. Read the advisory: some ask you to rotate secrets that a job could read during the affected window. The Actions inventory section links every advisory.",
             refs: &[DOC_ADVISORIES, DOC_HARDEN],
             run: advisory_hits,
@@ -1044,8 +1044,8 @@ pub fn checks() -> Vec<Check> {
             title: "Privileged workflow unpacks another run's artifacts where later steps run",
             severity: Severity::High,
             category: Category::Actions,
-            why: "Handing work over through an artifact is the usual fix for a pwn request (ACT-001): an unprivileged run builds the pull request, and a workflow started by `workflow_run`, `pull_request_target` or `issue_comment` picks up the result with the repository's secrets. But the artifact was still made by the pull request's code. Unpacked into the workspace, it can overwrite files that a later step runs (a script, a `Makefile`, `package.json`, `.npmrc` or a local action) or, in the workspace root, the configuration an action reads. That step then runs the contributor's code with the secrets. A `branches:` filter on `workflow_run` does not keep forks out: it matches the head branch, whose name a fork picks. Each item also says when the release of the download action in use can write outside its folder or take the artifact from a run in a fork; the second is listed whatever starts the workflow. Shipshape reads the workflow text only: it does not see a download made from code such as `actions/github-script`, and it lists a download even when the later step only reads the files as data.",
-            fix: "Download to `${{ runner.temp }}/artifacts`, as GitHub's `workflow_run` example does, not into the workspace. Treat what is in it as data: read the values you need and check them (a pull request number is a number) instead of running, sourcing or building files from it. Use `actions/download-artifact@v4` (4.1.3 or later) rather than a pin to 4.0.0 to 4.1.2. Upgrade `dawidd6/action-download-artifact` to v6 or later and do not set `allow_forks: true`. Where only artifacts from this repository's own branches are needed, limit the job: on `workflow_run`, `if: github.event.workflow_run.head_repository.full_name == github.repository`.",
+            why: "Handing work over through an artifact is the usual fix for a pwn request (ACT-001): an unprivileged run builds the pull request, and a workflow started by `workflow_run`, `pull_request_target` or `issue_comment` picks up the result with the repository's secrets. But the artifact was still made by the pull request's code. Unpacked into the workspace, it can overwrite files that a later step runs (a script, a `Makefile`, `package.json`, `.npmrc` or a local action) or, in the workspace root, the configuration an action reads. That step then runs the contributor's code with the secrets. A `branches:` filter on `workflow_run` does not keep forks out: it matches the head branch, whose name a fork picks. An item also says when the release of the download action in use has a known flaw: some releases can write files outside the folder they unpack into, and some take artifacts from runs in forks. A release that takes artifacts from forks is listed whatever starts the workflow. Shipshape reads the workflow text only: it does not see a download made from code such as `actions/github-script`, and it lists a download even when the later step only reads the files as data.",
+            fix: "Download to `${{ runner.temp }}/artifacts`, as GitHub's `workflow_run` example does, not into the workspace. Treat what is in it as data: read the values you need and check them (a pull request number is a number) instead of running, sourcing or building files from it. Use `actions/download-artifact` 4.1.3 or later, pinned to a full release such as `v4.1.8` or to its commit SHA, not 4.0.0 to 4.1.2. A bare `@v4` runs a fixed release today, but GitHub's advisory matching reads it as 4.0.0, so ACT-017 and Dependabot list it. Upgrade `dawidd6/action-download-artifact` to v6 or later and do not set `allow_forks: true`. Where only artifacts from this repository's own branches are needed, limit the job: on `workflow_run`, `if: github.event.workflow_run.head_repository.full_name == github.repository`.",
             refs: &[DOC_WORKFLOW_RUN, DOC_PWN, DOC_ARTIFACT_POISONING, GHSA_DOWNLOAD_ARTIFACT, GHSA_DAWIDD6],
             run: artifact_poisoning,
         },
@@ -1167,7 +1167,12 @@ fn archived_actions(c: &Ctx) -> Outcome {
             }
         }
         match (hits.is_empty(), unknown) {
-            (false, _) => V::Fail(evidence(&hits)),
+            (false, 0) => V::Fail(evidence(&hits)),
+            (false, n) => V::Fail(format!(
+                "{} · for {} it could not be read whether the repository is archived (see Coverage)",
+                evidence(&hits),
+                plural(n, "other use", "other uses")
+            )),
             (true, 0) => V::Pass,
             (true, _) => V::Unknown,
         }
@@ -2348,5 +2353,16 @@ mod artifact_poisoning_tests {
         assert!(f.items[0].detail.contains("outside the workspace"), "{}", f.items[0].detail);
         assert!(f.items[0].detail.contains("CVE-2024-42471"), "{}", f.items[0].detail);
         assert_eq!(act019(&text.replace("@v4.1.2", "@v4")).status, Status::Pass);
+    }
+
+    /// ACT-017 reads a bare `@v4` as 4.0.0, so ACT-019 must not recommend one: the two checks
+    /// would give opposite advice for the same line.
+    #[test]
+    fn act019_fix_does_not_recommend_a_short_tag_that_act017_lists() {
+        let check = checks::all().into_iter().find(|c| c.id == "ACT-019").unwrap();
+        for short in ["download-artifact@v4`", "download-artifact@v4 ", "download-artifact@v4)"] {
+            assert!(!check.fix.contains(short), "{}", check.fix);
+        }
+        assert!(check.fix.contains("full release") && check.fix.contains("ACT-017"), "{}", check.fix);
     }
 }

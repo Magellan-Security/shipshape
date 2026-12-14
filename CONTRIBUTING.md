@@ -31,8 +31,11 @@ The same demo report is published at <https://magellan-security.github.io/shipsh
 `.github/workflows/pages.yml` renders it from `main` after every change to `src/`, `assets/`
 or `site/`, so nothing rendered is committed. `site/` holds the landing page, and
 `sh site/build.sh target/debug/shipshape /tmp/site` builds the whole site locally (CI runs it
-too). The demo is public: its accounts use logins GitHub cannot issue, its links go to the
-reserved `github.example` host, and a test fails if the report links to anything else.
+too). The demo is public. The organization, its people and the publishers of its third-party
+actions use logins GitHub cannot issue; GitHub's own actions (`actions/*`) appear as in any
+workflow. Its links go to the reserved `github.example` host, GitHub's documentation and
+advisory database, this repository and the sources of the public incidents, never to a project
+or account page on github.com; a test fails on any link outside that allow-list.
 
 If you add a check or change a check's title, severity, area, or text, regenerate the check
 catalogue and commit it with your change (CI fails if it is out of date):
@@ -71,7 +74,9 @@ The report's "Seen in the wild" entries come from the table in `src/incidents.rs
 there needs:
 
 - a primary source: the project's own post-mortem or issue, the package registry, the security
-  advisory, or a security vendor's analysis, with an `https://` link;
+  advisory, or a security vendor's analysis, with an `https://` link. The published demo shows
+  the sources and links to no project or account page on github.com, so a source there must be
+  an advisory in GitHub's database (`https://github.com/advisories/GHSA-...`); a test checks it;
 - a summary and caveats that say only what the sources say, checked against them;
 - a mapping only to checks whose pattern played a part, worded as "the entry point used", "the
   same pattern as" or "a setting that played a part", never as something Shipshape would have

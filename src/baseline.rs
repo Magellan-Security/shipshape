@@ -168,9 +168,13 @@ pub fn parse(text: &str, source: &str) -> Result<Prior, String> {
 /// counts as failing in the baseline. Otherwise, with each run's findings.json the next
 /// run's baseline, an item that stays unreadable is unconfirmed once and then forgotten:
 /// gone from the comparison, and its code scanning alert closed as fixed.
+///
+/// An item of a check that is no longer in Shipshape is not carried: the run that wrote this
+/// file already said so once, and no later run can ever confirm it.
 fn carry_unconfirmed(prior: &mut Prior) {
     let Some(carried) = prior.baseline.take() else { return };
-    for c in carried.unconfirmed {
+    let ids: HashSet<&str> = checks::all().iter().map(|c| c.id).collect();
+    for c in carried.unconfirmed.into_iter().filter(|c| ids.contains(c.id.as_str())) {
         let at = match prior.findings.iter().position(|f| f.id == c.id) {
             Some(at) => at,
             None => {
@@ -472,6 +476,16 @@ mod tests {
         }
         let delta = compare(&prior, &unread, &snap);
         assert_eq!(keys(&delta.unconfirmed).len(), 3, "{delta:?}");
+
+        // A check that is no longer in Shipshape was reported once; it is not carried for ever.
+        file["baseline"]["unconfirmed"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "GONE-001", "severity": "high", "repo": "", "name": "x"}));
+        let prior = parse(&file.to_string(), "last/findings.json").unwrap();
+        let delta = compare(&prior, &unread, &snap);
+        assert!(!delta.unconfirmed.iter().any(|c| c.id == "GONE-001"), "{delta:?}");
+        assert_eq!(keys(&delta.unconfirmed).len(), 3, "{delta:?}");
     }
 
     #[test]
@@ -576,7 +590,8 @@ mod tests {
             f.items.iter().find(|i| i.name == name).unwrap().detail.clone()
         };
         assert_eq!(alert_counts(&detail("SEC-002", "api")), Some((1, 2)));
-        assert_eq!(alert_counts(&detail("SEC-001", "web-app")), Some((0, 2)));
+        assert_eq!(alert_counts(&detail("SEC-001", "web-app")), Some((0, 1)));
+        assert_eq!(alert_counts(&detail("SEC-001", "billing")), Some((0, 1)));
     }
 
     #[test]
