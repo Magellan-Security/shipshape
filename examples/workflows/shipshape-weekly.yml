@@ -4,6 +4,11 @@
 # artifact can be read by anyone who can read the workflow run. In a public repository the
 # action uploads nothing and writes no summary unless you set allow-public: true.
 #
+# Use a repository kept for this, whose default branch runs no code you do not trust. The
+# action caches its build of Shipshape and later runs start the cached binary with the token
+# without checking it, so a workflow there that runs untrusted code could replace it. Set
+# cache: false to build on every run and trust nothing from the cache.
+#
 # Before the first run:
 # - Add a token that can read the organization as the repository secret SHIPSHAPE_TOKEN (see
 #   Authentication in Shipshape's README). The workflow's own GITHUB_TOKEN cannot read an
@@ -71,6 +76,7 @@ jobs:
           # accept: .github/shipshape-accept.json
           # retention-days: 30         # keep longer than the time between runs
           # sarif: true                # write a SARIF file for the upload step below
+          # cache: false               # build every run instead of trusting the Actions cache
       # - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
       #   # always(): a failing gate fails the Shipshape step, which would skip the upload.
       #   if: always() && steps.shipshape.outputs.sarif-file != ''

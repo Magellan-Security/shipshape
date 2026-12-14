@@ -14,14 +14,21 @@ snapshot. Fixtures, examples and screenshots use the fictional organization in `
 
 ## Build and test
 
-Shipshape needs Rust 1.85 or newer (the `rust-version` in `Cargo.toml`). Before you open a pull
-request, run the same gate as CI:
+Shipshape needs Rust 1.88 or newer (the `rust-version` in `Cargo.toml`; CI builds with that
+version too). Before you open a pull request, run the same gate as CI:
 
 ```
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+cargo run -q --locked -- checks --markdown | diff - docs/checks.md
+cargo run -q --locked -- checks --incidents --markdown | diff - docs/incidents.md
+cargo run -q --locked -- demo --no-open --quiet --no-pdf --out /tmp/shipshape-demo
+sh site/build.sh target/debug/shipshape /tmp/shipshape-site
 ```
+
+The last command refuses an output directory that already exists, so remove
+`/tmp/shipshape-site` (or pick a new one) before you run it again.
 
 `cargo run -- demo` renders the report for the fictional organization without calling GitHub,
 which is the quickest way to see a change to the report. When you work on Shipshape, test

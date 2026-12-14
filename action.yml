@@ -3,10 +3,18 @@
 # With `sarif: true` it also writes a SARIF file for the workflow to upload; the action itself
 # never uploads to code scanning.
 #
+# Run it in a dedicated private repository whose default branch runs no untrusted code. The
+# build is cached under a key anyone can work out from Shipshape's public source, and a cached
+# binary is run with the scan token without being checked, so any workflow on that branch that
+# can write to the Actions cache could replace it. `cache: false` builds every time instead.
+#
 # Rules for this file (CI checks the first two):
 # - No `${{ }}` expressions inside `run:` blocks. Inputs reach the shell through `env:`.
 # - The scan token is mapped into the scan step's `env:` only.
 # - Third-party actions are pinned to a full commit SHA with the version as a comment.
+# - Build commands run from $GITHUB_ACTION_PATH, never the workspace: rustup reads a
+#   rust-toolchain(.toml) in the directory it runs in and its parents, and one in the scanned
+#   repository's checkout could name a toolchain directory with its own `cargo`.
 name: Shipshape
 description: Read-only security audit of a GitHub organization, with a self-contained HTML report.
 author: Magellan Security
@@ -89,6 +97,14 @@ inputs:
     description: Render the built-in fictional organization instead of scanning. Needs no token.
     required: false
     default: "false"
+  cache:
+    description: >-
+      Restore Shipshape's build from the Actions cache, and save it there after a build. The
+      restored binary is run with the token unchecked, so use this only in a repository whose
+      default branch runs no untrusted code. `false` builds Shipshape on every run (a few
+      minutes). `true` or `false`.
+    required: false
+    default: "true"
   github-token:
     description: >-
       Token for this repository's own API, used only to check its visibility and to find and
@@ -150,6 +166,7 @@ runs:
         INPUT_ALLOW_PUBLIC: ${{ inputs.allow-public }}
         INPUT_SUMMARY: ${{ inputs.summary }}
         INPUT_SARIF: ${{ inputs.sarif }}
+        INPUT_CACHE: ${{ inputs.cache }}
         # Only whether a token was given, never its value.
         TOKEN_GIVEN: ${{ inputs.token != '' }}
         EVENT_PRIVATE: ${{ github.event.repository.private }}
@@ -162,7 +179,7 @@ runs:
         is_bool() { [[ "$1" == true || "$1" == false ]]; }
         is_severity() { [[ -z "$1" || "$1" =~ ^(critical|high|medium|low|info)$ ]]; }
 
-        for pair in "demo=$INPUT_DEMO" "fail-on-unknown=$INPUT_FAIL_ON_UNKNOWN" "allow-public=$INPUT_ALLOW_PUBLIC" "summary=$INPUT_SUMMARY" "sarif=$INPUT_SARIF"; do
+        for pair in "demo=$INPUT_DEMO" "fail-on-unknown=$INPUT_FAIL_ON_UNKNOWN" "allow-public=$INPUT_ALLOW_PUBLIC" "summary=$INPUT_SUMMARY" "sarif=$INPUT_SARIF" "cache=$INPUT_CACHE"; do
           is_bool "${pair#*=}" || fail "${pair%%=*} must be true or false"
         done
         is_severity "$INPUT_FAIL_ON" || fail "fail-on must be one of critical, high, medium, low, info"
@@ -229,6 +246,7 @@ runs:
 
     - name: Restore the Shipshape build
       id: cache
+      if: inputs.cache == 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/shipshape
@@ -239,13 +257,17 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        # From the action's own directory, never the workspace: rustup picks the toolchain
+        # from a rust-toolchain(.toml) in the current directory or a parent, and one in the
+        # scanned checkout could point it at a directory holding its own `cargo`.
+        cd "$GITHUB_ACTION_PATH"
         command -v cargo >/dev/null || { echo "::error title=Shipshape::cargo was not found. GitHub's hosted runners include Rust; on a self-hosted runner, install it first."; exit 1; }
-        cargo install --locked --path "$GITHUB_ACTION_PATH" --root "$RUNNER_TEMP/shipshape"
+        cargo install --locked --path . --root "$RUNNER_TEMP/shipshape"
 
     # Saved straight away: a cache saved at the end of the job would be lost whenever the
     # gate fails the job.
     - name: Save the Shipshape build
-      if: steps.cache.outputs.cache-hit != 'true'
+      if: inputs.cache == 'true' && steps.cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/shipshape
@@ -337,11 +359,19 @@ runs:
                    and .head_repository.full_name == $repo
                    and (.event == "schedule" or .event == "workflow_dispatch" or .event == "push")
                    and (.id | tostring) != $self)
-          | .id' "$dir/runs.json")
+          | "\(.id) \(.head_sha)"' "$dir/runs.json")
         [[ -n "$runs" ]] || skip no-passing-run "no earlier successful run of $workflow on $DEFAULT_BRANCH"
 
         expired=0
-        for run in $runs; do
+        tried=0
+        # fd 3, so nothing in the loop can read the list from stdin.
+        while read -r run sha <&3; do
+          [[ "$run" =~ ^[0-9]+$ && "$sha" =~ ^[0-9a-f]{40}$ ]] || continue
+          # A tag push reports the tag as head_branch, so a tag named like the default branch
+          # passes the filter above. Use a run only if the default branch contains its commit.
+          ahead=$(gh api "repos/$GITHUB_REPOSITORY/compare/$sha...$DEFAULT_BRANCH" --jq .status 2>/dev/null)
+          [[ "$ahead" == identical || "$ahead" == ahead ]] || continue
+          tried=$((tried + 1))
           gh api -X GET "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" -f name="$want" -f per_page=10 >"$dir/artifacts.json" 2>/dev/null || continue
           n=$(jq --arg want "$want" '[(.artifacts // [])[] | select(.name == $want and .expired == true)] | length' "$dir/artifacts.json" 2>/dev/null)
           [[ "$n" =~ ^[0-9]+$ ]] && expired=$((expired + n))
@@ -353,11 +383,12 @@ runs:
           unzip -p "$dir/baseline.zip" findings.json >"$dir/findings.json" 2>/dev/null \
             || skip not-shipshape "the $want artifact of run $run has no findings.json"
           check "$dir/findings.json" "findings.json from run $run"
-        done
+        done 3<<<"$runs"
         if (( expired > 0 )); then
           skip expired "the $want artifact of the last passing run has expired; keep retention-days longer than the time between runs"
         fi
-        skip not-found "no $want artifact in the last $(wc -w <<<"$runs" | tr -d ' ') successful runs of $workflow"
+        (( tried > 0 )) || skip no-passing-run "no earlier successful run of $workflow on a commit of $DEFAULT_BRANCH"
+        skip not-found "no $want artifact in the last $tried successful runs of $workflow"
 
     - name: Shipshape
       id: scan

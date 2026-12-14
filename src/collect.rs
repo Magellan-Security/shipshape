@@ -25,6 +25,8 @@ pub struct Options {
 }
 
 const ALERT_LIMIT: usize = 5000;
+/// The rules that apply to one branch are read up to this many.
+const BRANCH_RULES_LIMIT: usize = 1000;
 /// At most this many action repositories are looked up per scan for ACT-018 (50 to a GraphQL
 /// query), and this many commit-pinned actions have their release tags read for ACT-017; the
 /// most used first. The rest are listed under Coverage as not read.
@@ -82,11 +84,18 @@ struct Collector<'a> {
 
 impl Collector<'_> {
     fn gap(&self, repo: &str, area: &str, resp: &Resp) {
+        // A 2xx that is recorded as a gap failed a check on its content; say so rather than
+        // leave an empty reason beside a status that reads as success.
+        let message = if resp.message.is_empty() && resp.ok() {
+            "GitHub's answer did not have what Shipshape needed".to_string()
+        } else {
+            resp.message.clone()
+        };
         self.gaps.lock().unwrap().push(Gap {
             area: area.to_string(),
             repo: repo.to_string(),
             status: resp.status,
-            message: resp.message.clone(),
+            message,
             needed_scopes: resp.needed_scopes.clone(),
             needed_permissions: resp.needed_permissions.clone(),
         });
@@ -332,9 +341,13 @@ pub fn collect(gh: &GitHub, org: &str, opts: &Options) -> Result<Snapshot> {
     }
     let org_resp = gh.get(&format!("orgs/{org}"));
     if !org_resp.ok() {
+        if let Some(why) = not_the_api(gh.api_url(), &org_resp) {
+            bail!("{why}");
+        }
         match org_resp.status {
             401 => bail!("GitHub rejected the token (401). Check {}.", crate::github::token_sources(gh.api_url())),
-            404 => bail!("organization `{org}` was not found, or the token cannot see it"),
+            // GET /orgs/{login} is a 404 for a personal account too: ask whether it is one.
+            404 => bail!("{}", org_not_found(org, &gh.get(&format!("users/{org}")))),
             0 => bail!("could not reach {}: {}", gh.api_url(), org_resp.message),
             code => bail!("could not read organization `{org}`: HTTP {code} {}", org_resp.message),
         }
@@ -790,13 +803,9 @@ impl Collector<'_> {
             } else {
                 self.gap(&name, "Branch protection", &p);
             }
-            let rules = self.gh.paginate(&format!("{base}/rules/branches/{branch}"), None, 1000);
-            if rules.ok() {
-                r.rules = rules.data.as_array().cloned();
-            } else if rules.status == 403 && rules.message.contains("Upgrade") {
-                r.rules = Some(Vec::new());
-            } else {
-                self.gap(&name, "Repository rulesets", &rules);
+            match branch_rules(self.gh.paginate(&format!("{base}/rules/branches/{branch}"), None, BRANCH_RULES_LIMIT)) {
+                Ok(rules) => r.rules = Some(rules),
+                Err(why) => self.gap(&name, "Repository rulesets", &why),
             }
         }
 
@@ -818,21 +827,21 @@ impl Collector<'_> {
 
         // 204 means enabled; 404 "Vulnerability alerts are disabled." means disabled.
         // A bare 404 is what a caller without admin access gets, which says nothing.
-        let va = self.gh.get(&format!("{base}/vulnerability-alerts"));
-        r.vulnerability_alerts = match va.status {
-            204 => Some(true),
-            404 if va.message.to_ascii_lowercase().contains("disabled") => Some(false),
-            _ => {
-                self.gap(&name, "Dependabot alert setting", &va);
+        r.vulnerability_alerts = match alerts_setting(self.gh.get(&format!("{base}/vulnerability-alerts"))) {
+            Ok(on) => Some(on),
+            Err(why) => {
+                self.gap(&name, "Dependabot alert setting", &why);
                 None
             }
         };
         if r.is_public() {
-            let pvr = self.gh.get(&format!("{base}/private-vulnerability-reporting"));
-            r.private_vulnerability_reporting = if pvr.ok() { b(&pvr.data, "enabled") } else { None };
-            if r.private_vulnerability_reporting.is_none() {
-                self.gap(&name, "Private vulnerability reporting", &pvr);
-            }
+            r.private_vulnerability_reporting = match reporting_setting(self.gh.get(&format!("{base}/private-vulnerability-reporting"))) {
+                Ok(on) => Some(on),
+                Err(why) => {
+                    self.gap(&name, "Private vulnerability reporting", &why);
+                    None
+                }
+            };
         }
         let cs = self.gh.get(&format!("{base}/code-scanning/default-setup"));
         r.code_scanning_default_setup = if cs.ok() {
@@ -894,6 +903,72 @@ impl Collector<'_> {
                 })
                 .collect()
         });
+    }
+}
+
+/// The message for a first answer that did not come from GitHub's API: a web page (the API URL
+/// is a site, such as `https://github.com` or an Enterprise Server without `/api/v3`) or a
+/// redirect, which Shipshape does not follow. None for an answer that looks like the API's.
+fn not_the_api(api_url: &str, resp: &Resp) -> Option<String> {
+    let web_page = resp.message == crate::github::NOT_JSON;
+    let redirected = (300..400).contains(&resp.status);
+    (web_page || redirected).then(|| {
+        let what = if redirected { format!(" (it redirected the request, HTTP {})", resp.status) } else { String::new() };
+        format!("{api_url} did not answer like the GitHub API{what}; for GitHub Enterprise Server use https://HOST/api/v3")
+    })
+}
+
+/// The message for an organization login GitHub does not know as an organization, from the
+/// answer to `GET /users/{login}`: a personal account gets its own message.
+fn org_not_found(org: &str, user: &Resp) -> String {
+    if user.ok() && user.data.get("type").and_then(Value::as_str) == Some("User") {
+        format!("`{org}` is a user account. Shipshape audits organizations.")
+    } else {
+        format!("organization `{org}` was not found, or the token cannot see it")
+    }
+}
+
+/// The rules that apply to the default branch, from GitHub's answer. A list cut off at
+/// [`BRANCH_RULES_LIMIT`] is not read: a missing rule could be the one that protects it.
+fn branch_rules(resp: Resp) -> Result<Vec<Value>, Box<Resp>> {
+    if resp.ok() && resp.truncated {
+        let mut cut = resp;
+        cut.status = 0;
+        cut.message = format!("more than {BRANCH_RULES_LIMIT} rules; the list was not read in full");
+        Err(Box::new(cut))
+    } else if resp.ok() {
+        resp.data.as_array().cloned().ok_or_else(|| Box::new(resp))
+    } else if resp.status == 403 && resp.message.contains("Upgrade") {
+        // Private repositories on the Free plan cannot have rulesets.
+        Ok(Vec::new())
+    } else {
+        Err(Box::new(resp))
+    }
+}
+
+/// A 2xx answer whose content did not say what was asked, with a reason for Coverage.
+fn unsaid(mut resp: Resp, what: &str) -> Box<Resp> {
+    if resp.ok() && resp.message.is_empty() {
+        resp.message = format!("GitHub's answer did not say whether {what} (HTTP {})", resp.status);
+    }
+    Box::new(resp)
+}
+
+/// Whether Dependabot alerts are on: 204 means on; 404 "Vulnerability alerts are disabled."
+/// means off. A bare 404 is what a caller without admin access gets, which says nothing.
+fn alerts_setting(resp: Resp) -> Result<bool, Box<Resp>> {
+    match resp.status {
+        204 => Ok(true),
+        404 if resp.message.to_ascii_lowercase().contains("disabled") => Ok(false),
+        _ => Err(unsaid(resp, "Dependabot alerts are on (204) or off (404)")),
+    }
+}
+
+/// Whether private vulnerability reporting is on, from `{"enabled": bool}`.
+fn reporting_setting(resp: Resp) -> Result<bool, Box<Resp>> {
+    match b(&resp.data, "enabled") {
+        Some(on) if resp.ok() => Ok(on),
+        _ => Err(unsaid(resp, "private vulnerability reporting is on")),
     }
 }
 
@@ -1310,7 +1385,7 @@ pub(crate) fn progress_line(n: usize, total: usize, tty: bool) -> Option<String>
     if tty {
         return Some(format!("\r  inspecting repositories {n}/{total}   "));
     }
-    (n == total || n % (total / 10).max(1) == 0).then(|| format!("  inspecting repositories {n}/{total}\n"))
+    (n == total || n.is_multiple_of((total / 10).max(1))).then(|| format!("  inspecting repositories {n}/{total}\n"))
 }
 
 /// Keep only `scheme://host[:port]` of a webhook URL. Paths and query strings
@@ -1347,6 +1422,66 @@ fn encode_segment(seg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_web_page_or_a_redirect_is_not_the_api() {
+        // A wrong --api-url (https://github.com, an Enterprise Server without /api/v3) answers
+        // with a web page; this used to say "could not reach ...: the response was not valid JSON".
+        let page = Resp::failed(crate::github::NOT_JSON.into());
+        let why = not_the_api("https://github.com", &page).unwrap();
+        assert_eq!(why, "https://github.com did not answer like the GitHub API; for GitHub Enterprise Server use https://HOST/api/v3");
+        // A 404 web page too, not "organization not found".
+        let html_404 = Resp::answer(404, Value::Null, crate::github::NOT_JSON);
+        assert!(not_the_api("https://ghe.example.com", &html_404).is_some());
+        let moved = Resp::answer(302, Value::Null, "GitHub answered with a redirect (HTTP 302), which Shipshape does not follow");
+        assert!(not_the_api("https://ghe.example.com", &moved).unwrap().contains("HTTP 302"));
+        // The API's own refusals are left to the usual messages.
+        assert!(not_the_api("https://api.github.com", &Resp::answer(404, json!({"message": "Not Found"}), "Not Found")).is_none());
+        assert!(not_the_api("https://api.github.com", &Resp::failed("network error: timeout".into())).is_none());
+    }
+
+    #[test]
+    fn a_personal_account_is_named_as_one() {
+        let user = Resp::answer(200, json!({"login": "kai_fictional", "type": "User"}), "");
+        assert_eq!(org_not_found("kai_fictional", &user), "`kai_fictional` is a user account. Shipshape audits organizations.");
+        for other in [Resp::answer(404, Value::Null, "Not Found"), Resp::answer(200, json!({"type": "Organization"}), "")] {
+            assert_eq!(org_not_found("acme_fictional", &other), "organization `acme_fictional` was not found, or the token cannot see it");
+        }
+    }
+
+    #[test]
+    fn a_cut_off_rule_list_is_a_gap_not_a_short_list() {
+        let mut cut = Resp::answer(200, json!([{"type": "pull_request"}]), "");
+        cut.truncated = true;
+        let why = branch_rules(cut).unwrap_err();
+        assert_eq!((why.status, why.message.as_str()), (0, "more than 1000 rules; the list was not read in full"));
+        assert_eq!(branch_rules(Resp::answer(200, json!([{"type": "deletion"}]), "")).unwrap().len(), 1);
+        assert!(branch_rules(Resp::answer(403, Value::Null, "Upgrade to GitHub Pro")).unwrap().is_empty());
+        assert_eq!(branch_rules(Resp::answer(404, Value::Null, "Not Found")).unwrap_err().status, 404);
+        assert!(branch_rules(Resp::answer(200, json!({"not": "a list"}), "")).is_err());
+    }
+
+    #[test]
+    fn a_2xx_that_does_not_answer_the_question_says_why() {
+        // These used to reach Coverage as status 200 with an empty reason.
+        let why = alerts_setting(Resp::answer(200, json!({}), "")).unwrap_err();
+        assert_eq!(why.status, 200);
+        assert!(why.message.starts_with("GitHub's answer did not say whether Dependabot alerts"), "{}", why.message);
+        assert_eq!(alerts_setting(Resp::answer(204, Value::Null, "")).ok(), Some(true));
+        assert_eq!(alerts_setting(Resp::answer(404, Value::Null, "Vulnerability alerts are disabled.")).ok(), Some(false));
+        // A bare 404 keeps GitHub's own message.
+        assert_eq!(alerts_setting(Resp::answer(404, Value::Null, "Not Found")).unwrap_err().message, "Not Found");
+
+        let why = reporting_setting(Resp::answer(200, json!({"other": true}), "")).unwrap_err();
+        assert!(why.message.starts_with("GitHub's answer did not say whether private vulnerability reporting"), "{}", why.message);
+        assert_eq!(reporting_setting(Resp::answer(200, json!({"enabled": false}), "")).ok(), Some(false));
+        assert_eq!(reporting_setting(Resp::answer(403, Value::Null, "Forbidden")).unwrap_err().message, "Forbidden");
+
+        // Any other 2xx recorded as a gap gets a reason too.
+        let c = Collector { gh: &GitHub::offline(), org: "acme_fictional", gaps: Mutex::new(Vec::new()) };
+        c.gap("api", "Some area", &Resp::answer(200, Value::Null, ""));
+        assert!(!c.gaps.lock().unwrap()[0].message.is_empty());
+    }
 
     #[test]
     fn redacts_webhook_urls() {

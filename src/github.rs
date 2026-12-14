@@ -4,6 +4,7 @@
 //! mutations) to the GraphQL API. Failures are returned as values, not errors,
 //! so the collector can record what it could not see and carry on.
 
+use std::collections::HashSet;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -18,6 +19,11 @@ const API_VERSION: &str = "2022-11-28";
 const MAX_WAIT_SECS: u64 = 90;
 /// Tries per request, the first one included.
 const ATTEMPTS: u64 = 4;
+/// The message for an answer whose body is not JSON: a web page, or not GitHub's API at all.
+pub const NOT_JSON: &str = "the response was not valid JSON";
+/// How long GraphQL is left alone after GitHub says its budget is used up in a 200 answer
+/// (`errors[].type` `RATE_LIMITED`), which carries no wait of its own.
+const GRAPHQL_RATE_LIMIT_WAIT_SECS: u64 = 60;
 
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -83,7 +89,7 @@ impl Resp {
         (200..300).contains(&self.status)
     }
 
-    fn failed(message: String) -> Self {
+    pub(crate) fn failed(message: String) -> Self {
         Resp {
             status: 0,
             data: Value::Null,
@@ -93,6 +99,12 @@ impl Resp {
             truncated: false,
             next: None,
         }
+    }
+
+    /// An answer as if GitHub had sent it, for tests of what is made of one.
+    #[cfg(test)]
+    pub(crate) fn answer(status: u16, data: Value, message: &str) -> Self {
+        Resp { status, data, message: message.into(), ..Resp::failed(String::new()) }
     }
 }
 
@@ -209,12 +221,14 @@ impl GitHub {
         if !api_url.starts_with("https://") {
             bail!("the API URL must use https");
         }
-        // Redirects are followed, but ureq never forwards the Authorization
-        // header on a redirect, and plain-http hops are refused.
+        // Redirects are not followed. ureq drops the Authorization header on every
+        // redirect, so a followed redirect would be read anonymously, or from another host,
+        // and pass for the answer that was asked for. A 3xx is an answer that was not read.
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(30)))
             .http_status_as_error(false)
             .https_only(true)
+            .max_redirects(0)
             .user_agent(concat!("shipshape/", env!("CARGO_PKG_VERSION")))
             .build()
             .into();
@@ -311,7 +325,8 @@ impl GitHub {
         };
         let status = resp.status().as_u16();
         let header = |name: &str| -> Option<String> { resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string) };
-        let link = header("link");
+        // Every Link header: a server may send the relations in more than one.
+        let links: Vec<String> = resp.headers().get_all("link").iter().filter_map(|v| v.to_str().ok()).map(str::to_string).collect();
         let scopes = header("x-oauth-scopes");
         let needed = header("x-accepted-oauth-scopes").unwrap_or_default();
         let permissions = header("x-accepted-github-permissions").map(|h| normalise_permissions(&h)).unwrap_or_default();
@@ -328,18 +343,30 @@ impl GitHub {
             Ok(text) if text.is_empty() => (Value::Null, None),
             Ok(text) => match serde_json::from_str(&text) {
                 Ok(v) => (v, None),
-                Err(_) => (Value::Null, Some("the response was not valid JSON")),
+                Err(_) => (Value::Null, Some(NOT_JSON)),
             },
+            // ureq reads at most 10 MB into a string.
+            Err(ureq::Error::BodyExceedsLimit(_)) => (Value::Null, Some("the answer was larger than 10 MB, more than Shipshape reads")),
             Err(_) => (Value::Null, Some("the response body could not be read")),
         };
         if let Some(why) = unreadable.filter(|_| (200..300).contains(&status)) {
             return (Resp::failed(why.into()), None);
         }
         let ok = (200..300).contains(&status);
-        let message = if ok { String::new() } else { data.get("message").and_then(Value::as_str).unwrap_or("request failed").to_string() };
+        let message = if ok {
+            String::new()
+        } else if (300..400).contains(&status) {
+            format!("GitHub answered with a redirect (HTTP {status}), which Shipshape does not follow")
+        } else {
+            match (data.get("message").and_then(Value::as_str), unreadable) {
+                (Some(m), _) => m.to_string(),
+                (None, Some(why)) => why.to_string(),
+                (None, None) => "request failed".to_string(),
+            }
+        };
 
         let wait = retry_wait(status, &message, retry_after, remaining, reset, now_secs());
-        let next = link.as_deref().and_then(next_link);
+        let next = next_link(&links);
         (Resp { status, data, message, needed_scopes: needed, needed_permissions: permissions, truncated: false, next }, wait)
     }
 
@@ -421,43 +448,8 @@ impl GitHub {
     /// On success `data` is one JSON array.
     pub fn paginate(&self, path: &str, key: Option<&str>, limit: usize) -> Resp {
         let sep = if path.contains('?') { '&' } else { '?' };
-        let mut url = Some(self.url(&format!("{path}{sep}per_page=100")));
-        let mut items: Vec<Value> = Vec::new();
-        let mut first: Option<Resp> = None;
-        let mut truncated = false;
-        while let Some(u) = url.take() {
-            if origin(&u).is_none() || origin(&u) != origin(&self.api_url) {
-                // Never follow a pagination link to another host.
-                return Resp::failed("pagination link pointed outside the API host".into());
-            }
-            let resp = self.send(&u, None);
-            if !resp.ok() {
-                // A partial list would read as a complete one, so fail the whole call.
-                return resp;
-            }
-            let page = match key {
-                Some(k) => resp.data.get(k).cloned().unwrap_or(Value::Null),
-                None => resp.data.clone(),
-            };
-            url = resp.next.clone();
-            if first.is_none() {
-                first = Some(resp);
-            }
-            match page {
-                Value::Array(mut a) => items.append(&mut a),
-                // Not a list: do not hand back a short list as if it were complete.
-                _ => return Resp::failed("the response was not the list that was asked for".into()),
-            }
-            if items.len() >= limit && url.is_some() {
-                truncated = true;
-                break;
-            }
-        }
-        let mut out = first.unwrap_or_else(|| Resp::failed("no response".into()));
-        out.truncated = truncated;
-        out.data = Value::Array(items);
-        out.next = None;
-        out
+        let first = self.url(&format!("{path}{sep}per_page=100"));
+        paginate_pages(&first, &self.api_url, key, limit, |u| self.send(u, None))
     }
 
     /// Run one GraphQL query. Mutations are refused.
@@ -466,7 +458,12 @@ impl GitHub {
             return Resp::failed("shipshape only sends GraphQL queries".into());
         }
         let body = json!({ "query": query, "variables": variables }).to_string();
-        let mut resp = self.send(&self.graphql_url(), Some(&body));
+        let resp = self.send(&self.graphql_url(), Some(&body));
+        self.graphql_answer(resp, now_secs())
+    }
+
+    /// What a GraphQL answer means. A 200 with `errors` is not data.
+    fn graphql_answer(&self, mut resp: Resp, now: u64) -> Resp {
         if resp.ok() {
             let errors = resp.data.get("errors").and_then(Value::as_array).cloned().unwrap_or_default();
             let has_data = resp.data.get("data").map(|d| !d.is_null()).unwrap_or(false);
@@ -477,9 +474,83 @@ impl GitHub {
                 resp.message =
                     errors.first().and_then(|e| e.get("message")).and_then(Value::as_str).unwrap_or("GraphQL returned no data").to_string();
             }
+            // GitHub reports a used-up GraphQL budget as a 200 with an error of this type.
+            // Hold the remaining queries back, as for a 403 rate limit, instead of sending each.
+            if errors.iter().any(|e| e.get("type").and_then(Value::as_str) == Some("RATE_LIMITED")) {
+                let until = now.saturating_add(GRAPHQL_RATE_LIMIT_WAIT_SECS);
+                self.graphql_exhausted_until.fetch_max(until, Ordering::Relaxed);
+                resp.status = 403;
+                resp.message = format!("GraphQL rate limit exceeded (rate limited until {} UTC)", utc_hhmm(until));
+                if !self.quiet && !self.told_exhausted.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "{}  GitHub's GraphQL rate limit is used up until {} UTC; the remaining queries are listed under Coverage.",
+                        line_break(),
+                        utc_hhmm(until)
+                    );
+                }
+            }
         }
         resp
     }
+}
+
+/// Follow a list's next-page links from `first_url`, with `fetch` sending each request.
+///
+/// A list that cannot be read in full fails as a whole, since a partial list would read as a
+/// complete one: a page that is not a list, a link to another host, a link back to a page
+/// already read, or an empty page that still links to a next one (either would loop for
+/// ever). At most `limit` items and `limit / 100 + 2` pages are read; a list that goes on
+/// past either comes back `truncated`.
+fn paginate_pages(first_url: &str, api_url: &str, key: Option<&str>, limit: usize, mut fetch: impl FnMut(&str) -> Resp) -> Resp {
+    let max_pages = limit.div_ceil(100) + 2;
+    let mut url = Some(first_url.to_string());
+    let mut followed: HashSet<String> = HashSet::new();
+    let mut items: Vec<Value> = Vec::new();
+    let mut first: Option<Resp> = None;
+    let mut truncated = false;
+    while let Some(u) = url.take() {
+        if origin(&u).is_none() || origin(&u) != origin(api_url) {
+            // Never follow a pagination link to another host.
+            return Resp::failed("pagination link pointed outside the API host".into());
+        }
+        if followed.len() >= max_pages {
+            truncated = true;
+            break;
+        }
+        if !followed.insert(u.clone()) {
+            return Resp::failed("pagination did not advance: the next-page link pointed at a page already read".into());
+        }
+        let resp = fetch(&u);
+        if !resp.ok() {
+            // A partial list would read as a complete one, so fail the whole call.
+            return resp;
+        }
+        let page = match key {
+            Some(k) => resp.data.get(k).cloned().unwrap_or(Value::Null),
+            None => resp.data.clone(),
+        };
+        url = resp.next.clone();
+        if first.is_none() {
+            first = Some(resp);
+        }
+        match page {
+            Value::Array(a) if a.is_empty() && url.is_some() => {
+                return Resp::failed("pagination did not advance: an empty page linked to a next one".into());
+            }
+            Value::Array(mut a) => items.append(&mut a),
+            // Not a list: do not hand back a short list as if it were complete.
+            _ => return Resp::failed("the response was not the list that was asked for".into()),
+        }
+        if items.len() >= limit && url.is_some() {
+            truncated = true;
+            break;
+        }
+    }
+    let mut out = first.unwrap_or_else(|| Resp::failed("no response".into()));
+    out.truncated = truncated;
+    out.data = Value::Array(items);
+    out.next = None;
+    out
 }
 
 /// What kind of token this is, from the prefix GitHub gives each kind. Only the kind is
@@ -543,16 +614,32 @@ pub fn normalise_permissions(header: &str) -> String {
         .join("; ")
 }
 
-/// Pull the `rel="next"` URL out of a `Link` header.
-fn next_link(link: &str) -> Option<String> {
-    link.split(',').find_map(|part| {
-        let (url, rel) = part.split_once(';')?;
-        if rel.contains("rel=\"next\"") {
-            Some(url.trim().trim_start_matches('<').trim_end_matches('>').to_string())
-        } else {
-            None
+/// The `rel="next"` URL from the `Link` header values of one answer (RFC 8288): in any of
+/// the values, among several links in one value, with the relation quoted or not, and as one
+/// of several space-separated relations (`rel="next last"`).
+fn next_link<S: AsRef<str>>(values: &[S]) -> Option<String> {
+    for value in values {
+        let mut rest = value.as_ref();
+        while let Some(start) = rest.find('<') {
+            let after = &rest[start + 1..];
+            let end = after.find('>')?;
+            let url = after[..end].trim();
+            let tail = &after[end + 1..];
+            // The parameters run up to the next link.
+            let params_end = tail.find('<').unwrap_or(tail.len());
+            let is_next = tail[..params_end].split([';', ',']).any(|param| {
+                param.split_once('=').is_some_and(|(name, value)| {
+                    name.trim().eq_ignore_ascii_case("rel")
+                        && value.trim().trim_matches('"').split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("next"))
+                })
+            });
+            if is_next && !url.is_empty() {
+                return Some(url.to_string());
+            }
+            rest = &tail[params_end..];
         }
-    })
+    }
+    None
 }
 
 #[cfg(test)]
@@ -598,14 +685,148 @@ mod tests {
     #[test]
     fn parses_next_link() {
         let h = "<https://api.github.com/x?page=2>; rel=\"next\", <https://api.github.com/x?page=9>; rel=\"last\"";
-        assert_eq!(next_link(h).as_deref(), Some("https://api.github.com/x?page=2"));
-        assert_eq!(next_link("<https://api.github.com/x?page=1>; rel=\"prev\""), None);
+        assert_eq!(next_link(&[h]).as_deref(), Some("https://api.github.com/x?page=2"));
+        assert_eq!(next_link(&["<https://api.github.com/x?page=1>; rel=\"prev\""]), None);
         // The advisory list pages with cursors; the next link is followed as it is.
         let cursor = "<https://api.github.com/advisories?ecosystem=actions&per_page=100&after=Y3Vyc29y%3D%3D>; rel=\"next\"";
         assert_eq!(
-            next_link(cursor).as_deref(),
+            next_link(&[cursor]).as_deref(),
             Some("https://api.github.com/advisories?ecosystem=actions&per_page=100&after=Y3Vyc29y%3D%3D")
         );
+    }
+
+    #[test]
+    fn next_link_reads_every_link_header_form() {
+        let want = Some("https://api.github.com/x?page=2".to_string());
+        // Unquoted, upper case, among several relations, with other parameters.
+        assert_eq!(next_link(&["<https://api.github.com/x?page=2>; rel=next"]), want);
+        assert_eq!(next_link(&["<https://api.github.com/x?page=2>; REL=\"Next\""]), want);
+        assert_eq!(next_link(&["<https://api.github.com/x?page=2>; rel=\"next last\""]), want);
+        assert_eq!(next_link(&["<https://api.github.com/x?page=2>; title=\"a\"; rel=\"next\""]), want);
+        // In a second Link header, or after another link in the same one.
+        assert_eq!(
+            next_link(&["<https://api.github.com/x?page=1>; rel=\"prev\"", "<https://api.github.com/x?page=2>; rel=\"next\""]),
+            want
+        );
+        assert_eq!(next_link(&["<https://api.github.com/x?page=1>; rel=\"prev\",<https://api.github.com/x?page=2>;rel=next"]), want);
+        // A relation that only contains the word is not `next`.
+        assert_eq!(next_link(&["<https://api.github.com/x?page=2>; rel=\"nextpage\""]), None);
+        assert_eq!(next_link(&["<https://api.github.com/x?page=2>; anchor=\"next\""]), None);
+        assert_eq!(next_link::<&str>(&[]), None);
+        assert_eq!(next_link(&["garbage; rel=next"]), None);
+    }
+
+    /// A page as GitHub would send it: a list of `n` items, with an optional next link.
+    fn page(n: usize, next: Option<&str>) -> Resp {
+        Resp { next: next.map(str::to_string), ..Resp::answer(200, Value::Array(vec![json!({}); n]), "") }
+    }
+
+    #[test]
+    fn pagination_stops_when_the_next_link_repeats_a_page() {
+        // A server whose next link points at the page itself used to be followed for ever.
+        let api = "https://api.github.com";
+        let mut calls = 0;
+        let r = paginate_pages("https://api.github.com/x?per_page=100", api, None, 5000, |u| {
+            calls += 1;
+            page(100, Some(u))
+        });
+        assert_eq!((r.status, calls), (0, 1));
+        assert!(!r.ok() && r.message.starts_with("pagination did not advance"), "{}", r.message);
+
+        // A cycle over two pages.
+        let mut calls = 0;
+        let r = paginate_pages("https://api.github.com/x?page=1", api, None, 5000, |u| {
+            calls += 1;
+            page(100, Some(if u.ends_with("page=1") { "https://api.github.com/x?page=2" } else { "https://api.github.com/x?page=1" }))
+        });
+        assert_eq!((r.ok(), calls), (false, 2));
+        assert!(r.message.starts_with("pagination did not advance"), "{}", r.message);
+    }
+
+    #[test]
+    fn pagination_fails_on_an_empty_page_that_links_on() {
+        let mut n = 0;
+        let r = paginate_pages("https://api.github.com/x", "https://api.github.com", None, 5000, |_| {
+            n += 1;
+            page(0, Some(&format!("https://api.github.com/x?page={}", n + 1)))
+        });
+        assert_eq!((r.ok(), n), (false, 1));
+        assert!(r.message.contains("empty page"), "{}", r.message);
+        // An empty last page is an empty list, not a failure.
+        let r = paginate_pages("https://api.github.com/x", "https://api.github.com", None, 5000, |_| page(0, None));
+        assert!(r.ok() && !r.truncated && r.data.as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pagination_is_capped_in_pages_and_says_it_was_cut_off() {
+        // Pages of 10 when 100 were asked for: limit 1000 allows 12 pages, then stops.
+        let mut n = 0;
+        let r = paginate_pages("https://api.github.com/x", "https://api.github.com", None, 1000, |_| {
+            n += 1;
+            page(10, Some(&format!("https://api.github.com/x?page={}", n + 1)))
+        });
+        assert_eq!(n, 12);
+        assert!(r.ok() && r.truncated, "{} {}", r.status, r.message);
+        assert_eq!(r.data.as_array().unwrap().len(), 120);
+        // A list that ends within the cap is whole.
+        let mut n = 0;
+        let r = paginate_pages("https://api.github.com/x", "https://api.github.com", Some("items"), 1000, |_| {
+            n += 1;
+            let next = (n < 3).then(|| format!("https://api.github.com/x?page={}", n + 1));
+            Resp { next, ..Resp::answer(200, json!({"items": [1, 2]}), "") }
+        });
+        assert!(r.ok() && !r.truncated);
+        assert_eq!(r.data, json!([1, 2, 1, 2, 1, 2]));
+        // The item limit still applies first.
+        let mut n = 0;
+        let r = paginate_pages("https://api.github.com/x", "https://api.github.com", None, 150, |_| {
+            n += 1;
+            page(100, Some(&format!("https://api.github.com/x?page={}", n + 1)))
+        });
+        assert!(r.ok() && r.truncated && n == 2);
+    }
+
+    #[test]
+    fn pagination_never_leaves_the_api_host() {
+        let mut calls = 0;
+        let r = paginate_pages("https://api.github.com/x", "https://api.github.com", None, 1000, |_| {
+            calls += 1;
+            page(100, Some("https://elsewhere.example/x?page=2"))
+        });
+        assert_eq!((r.ok(), calls), (false, 1));
+        assert!(r.message.contains("outside the API host"), "{}", r.message);
+    }
+
+    #[test]
+    fn redirects_are_not_followed() {
+        // ureq drops the Authorization header on a redirect, so a followed one would be read
+        // anonymously or from another host. With none followed, a 3xx is a failed answer.
+        let gh = GitHub::new("t".into(), "https://api.github.com").unwrap();
+        assert_eq!(gh.agent.config().max_redirects(), 0);
+    }
+
+    #[test]
+    fn a_graphql_rate_limit_in_a_200_holds_back_later_queries() {
+        let gh = GitHub::new("t".into(), "https://api.github.com").unwrap().quiet(true);
+        let now = now_secs();
+        let limited = Resp::answer(
+            200,
+            json!({"data": null, "errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded for user ID 1."}]}),
+            "",
+        );
+        let r = gh.graphql_answer(limited, now);
+        assert!(!r.ok());
+        assert!(r.message.contains("rate limit"), "{}", r.message);
+        assert!(gh.graphql_exhausted_until.load(Ordering::Relaxed) >= now + 60);
+        // The next query is not sent; REST is not affected.
+        let next = gh.graphql("query { viewer { login } }", json!({}));
+        assert_eq!((next.status, gh.calls()), (403, 0));
+        assert!(GitHub::exhausted(&gh.rest_exhausted_until, now_secs()).is_none());
+        // Another GraphQL error does not touch the budget.
+        let other = GitHub::new("t".into(), "https://api.github.com").unwrap();
+        let r = other.graphql_answer(Resp::answer(200, json!({"data": null, "errors": [{"type": "NOT_FOUND", "message": "x"}]}), ""), now);
+        assert_eq!((r.status, r.message.as_str()), (422, "x"));
+        assert_eq!(other.graphql_exhausted_until.load(Ordering::Relaxed), 0);
     }
 
     #[test]

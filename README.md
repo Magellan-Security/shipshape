@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Magellan-Security/shipshape/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Magellan-Security/shipshape/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange)](Cargo.toml)
+[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange)](Cargo.toml)
 [![Read-only: never writes to GitHub](https://img.shields.io/badge/GitHub%20access-read--only-2f4be0)](#how-it-is-built)
 
 A read-only security audit of a GitHub organization. One command, one binary, one
@@ -26,7 +26,7 @@ fictional organization. [Install](#install) also covers Homebrew and scanning fr
 container.
 
 To install Shipshape natively and scan your own organization, you need
-[Rust](https://rustup.rs) 1.85 or newer, a C compiler, and the [GitHub CLI](https://cli.github.com)
+[Rust](https://rustup.rs) 1.88 or newer, a C compiler, and the [GitHub CLI](https://cli.github.com)
 to sign in (or [a token](#authentication)). To scan from the container instead, see
 [Docker](#docker-no-rust-needed).
 
@@ -94,8 +94,9 @@ Summaries, caveats and sources are in [docs/incidents.md](docs/incidents.md).
 ## Install
 
 Nothing is published yet: there is no container image, Homebrew bottle or crates.io release.
-Each way below builds Shipshape from this Git repository, at the latest commit on `main` or at
-a commit you choose.
+Each way below builds Shipshape from this Git repository. Docker and Cargo build the latest
+commit on `main` or a commit you choose; the Homebrew formula builds the latest commit on
+`main` only (`--HEAD`).
 
 ### Docker (no Rust needed)
 
@@ -143,7 +144,7 @@ Use the full name `magellan-security/shipshape/shipshape` as above. To update, r
 
 ### Cargo
 
-With [Rust](https://rustup.rs) 1.85 or newer and a C compiler:
+With [Rust](https://rustup.rs) 1.88 or newer and a C compiler:
 
 ```
 cargo install --locked --git https://github.com/Magellan-Security/shipshape
@@ -311,6 +312,14 @@ steps:
   repository the action uploads nothing, writes no job summary, prints no terminal summary
   and keeps no baseline, unless you set `allow-public: true`. A `baseline` you give as a path
   is still used.
+- **Use a dedicated repository.** Run the action in a private repository kept for it, whose
+  default branch runs no code you do not trust: no workflows from other projects, no build of
+  pull request code once it is merged. The action caches its build of Shipshape under a key
+  anyone can work out from Shipshape's public source, and later runs start the cached binary
+  with the scan token without checking it. Any workflow on the default branch can write to that
+  repository's Actions cache, so one that runs untrusted code could replace the binary and get
+  the token. `cache: false` builds Shipshape on every run instead (a few minutes longer), so
+  nothing from the cache is trusted.
 - **The baseline.** A finding at or above `fail-on-new` that is new or worse fails the run, and
   a failed run is never a baseline, so the same finding fails the next run too:
   - A **new** item keeps failing until it is fixed or listed in an `accept` file. An item
@@ -337,7 +346,8 @@ steps:
   60 days without activity in the repository.
 - **Build time.** The first run builds Shipshape, which takes a few minutes on GitHub's hosted
   runners. Later runs restore the build from the Actions cache, which GitHub clears after 7 days
-  without use. Hosted Linux and macOS runners have Rust; a self-hosted runner needs Rust, `jq`,
+  without use (unless `cache` is `false`). The build runs in the action's own directory, so a
+  `rust-toolchain.toml` in your checkout does not choose the Rust it builds with. Hosted Linux and macOS runners have Rust; a self-hosted runner needs Rust, `jq`,
   `unzip` and the GitHub CLI.
 - **github.com only.** The action does not take an API URL, so it cannot scan GitHub
   Enterprise Server. Run the `shipshape` command with `--api-url` there instead.
@@ -358,6 +368,7 @@ steps:
 | `summary` | `true` | Write the job summary. |
 | `sarif` | `false` | Also write a SARIF file for [GitHub code scanning](#github-code-scanning); the action never uploads it. |
 | `demo` | `false` | Use the fictional demo organization; needs no token. |
+| `cache` | `true` | Restore the build from the Actions cache and save it there. `false` builds every run and trusts nothing from the cache. |
 | `github-token` | `github.token` | Used only to check visibility and to find and download the baseline. |
 
 | Output | What it holds |

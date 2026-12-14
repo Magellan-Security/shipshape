@@ -149,7 +149,6 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   notification and in a terminal warning; `findings.json` still lists everything.
 - `--accept` looks each entry up in an index of the finding's items instead of comparing it
   with every item, so thousands of entries on a large organization no longer slow a run.
-
 - Repositories the token could not see are no longer a pass. When the organization's count
   says private or internal repositories are missing, or a classic token without `repo` may
   have missed some, every per-repository check that covers them and the alert and webhook
@@ -199,6 +198,16 @@ Shipshape has not had a release yet. This section describes what is on `main` to
 - CLI: `--workers` outside 1 to 16 is a usage error instead of being changed silently, `--out`
   naming a file says it is not a directory, and the help for `checks --markdown` and for `--out`
   on `scan` and `demo` says what they do.
+- Collection: a list whose next-page link repeats a page, or an empty page that links on, is
+  recorded under Coverage instead of being followed for ever, and lists stop at a page cap; a
+  default branch with more than 1000 rules is unknown, not read from a cut-off list; next-page
+  links are found in every `Link` header form; a GraphQL rate limit sent as a 200 holds back
+  the remaining queries; Coverage rows for a 200 that did not answer the question, or an answer
+  over 10 MB, say why. A personal account is named as one instead of "organization not found",
+  and an `--api-url` that answers with a web page says to use `https://HOST/api/v3` for GitHub
+  Enterprise Server. The stated minimum Rust version is 1.88, which the locked dependencies
+  need; CI builds with it. The action's `last-passing` baseline only comes from runs on a commit
+  of the default branch, not from a tag with the same name.
 
 ### Security
 
@@ -216,5 +225,11 @@ Shipshape has not had a release yet. This section describes what is on `main` to
 - Tokens are never taken on the command line, and `GH_TOKEN`/`GITHUB_TOKEN` are only sent to
   github.com.
 - Secret values are never requested, and webhook URLs are reduced to scheme and host.
+- The API client follows no redirects: a redirect, which would have been fetched without the
+  token or from another host, is recorded under Coverage. The action builds Shipshape from its
+  own directory, so a `rust-toolchain.toml` in the scanned checkout cannot choose the `cargo`
+  that builds the binary given the token. A `cache` input (on by default) can turn off the
+  build cache, and the README says to run the action in a dedicated private repository whose
+  default branch runs no untrusted code.
 
 [Unreleased]: https://github.com/Magellan-Security/shipshape/commits/main
