@@ -60,6 +60,7 @@ docs/report.png    README screenshot of the demo, light, 1360 px wide (report-da
 Dockerfile         container build from source (distroless, non-root); smoke-tested in CI
 Formula/           HEAD-only Homebrew formula; the repository is its own tap
 site/              the GitHub Pages landing page; site/build.sh adds the demo report (pages.yml)
+                   with link-preview tags (demo-head.html) and image (preview.png)
 action.yml         composite GitHub Action; no `${{ }}` inside `run:` blocks (CI checks)
 examples/workflows/  copy-ready workflows that use the action
 ```

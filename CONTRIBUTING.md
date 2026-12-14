@@ -40,9 +40,21 @@ against the demo and unit tests, or against an organization you own.
 
 The same demo report is published at <https://magellan-security.github.io/shipshape/demo/>.
 `.github/workflows/pages.yml` renders it from `main` after every change to `src/`, `assets/`
-or `site/`, so nothing rendered is committed. `site/` holds the landing page, and
+or `site/`, so the rendered report is not committed. `site/` holds the landing page, and
 `sh site/build.sh target/debug/shipshape /tmp/site` builds the whole site locally (CI runs it
-too). The demo is public. The organization, its people and the publishers of its third-party
+too). Link previews (Open Graph and X card tags) are in `site/index.html` and, for the demo,
+in `site/demo-head.html`, which `build.sh` puts in place of the report's `<title>` line, so a
+report for a real organization carries none. Their image, `site/preview.png`, is the top
+1200x630 of the demo report in light mode. If the overview changes, retake it from the demo
+rendered above, with Chrome or Chromium (`chrome` stands for its binary):
+
+```
+chrome --headless=new --hide-scrollbars --force-device-scale-factor=1 --window-size=1200,630 \
+  --blink-settings=preferredColorScheme=1 --screenshot="$PWD/site/preview.png" \
+  file:///tmp/shipshape-demo/report.html
+```
+
+The demo is public. The organization, its people and the publishers of its third-party
 actions use logins GitHub cannot issue; GitHub's own actions (`actions/*`) appear as in any
 workflow. Its links go to the reserved `github.example` host, GitHub's documentation and
 advisory database, this repository and the sources of the public incidents, never to a project

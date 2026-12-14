@@ -67,7 +67,9 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   third-party actions use logins GitHub cannot issue; GitHub's own `actions/*` appear as in any
   workflow. Its links go to the reserved `github.example` host, GitHub's documentation and
   advisory database, this repository and the sources of the public incidents it cites, and a
-  test fails on any other link.
+  test fails on any other link. The landing page and the demo carry Open Graph and X card tags
+  with a 1200x630 image of the demo report, so shared links show a preview; the published demo
+  is titled as a sample report for a fictional organization.
 - README and landing page: a "What you get" list (checks, attack paths, Seen in the wild,
   SARIF, the GitHub Action, Docker and Homebrew, the check catalogue, token links), the quick
   start near the top, and a new demo screenshot that shows attack paths, with a dark variant
