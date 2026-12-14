@@ -77,11 +77,11 @@ Branch protection is not credited as a fix: requiring one approval opens the way
 **Assumes:** nothing else in the workflow keeps outsiders out, and where a pull request's code is
 checked out, a later step runs something from it.
 
-## PATH-003: One password is enough to take over an account that can change code
+## PATH-003: An account that can change code has no second factor
 
-From someone with the password of one account listed to what it can reach: the whole organization
-for an owner, otherwise the code of the repositories it can write to and the secrets their workflows
-can read.
+From someone who gets the password of one account listed and gets past device verification to what
+it can reach: the whole organization for an owner, otherwise the code of the repositories it can
+write to and the secrets their workflows can read. The password alone is not assumed to be enough.
 
 1. The account has no second factor (IAM-002) and the organization does not require one (IAM-001).
 2. It is an owner, holds an organization role with write or admin on every repository, gets write or

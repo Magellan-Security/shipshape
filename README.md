@@ -593,8 +593,8 @@ JavaScript disabled (the script only adds filtering and sorting).
 
 A low finding can be the link that holds a serious route together. Shipshape looks for four known
 ones: a stranger's pull request reaching private repositories through a shared runner, a stranger's
-comment or pull request changing a default branch, one password taking over an account that can
-change code, and read access being enough to get a private repository's secrets. Each path names
+comment or pull request changing a default branch, an account that can change code and has no
+second factor, and read access being enough to get a private repository's secrets. Each path names
 the repository, job, runner group or person behind every step and what it assumes. A fix is credited
 only when it closes every way through a step, including ways Shipshape could not settle; a route
 that rests on something unsettled is listed as not fully assessed rather than dropped.

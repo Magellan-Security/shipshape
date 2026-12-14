@@ -538,6 +538,11 @@ fn an_account_without_a_second_factor() {
     let snap = demo::snapshot();
     let p = get(&snap, "PATH-003");
     assert!(p.steps[0].links.iter().all(|l| l.detail.starts_with("has no second factor")), "never 'a password alone'");
+    // Device verification can stop a password on its own, so the path never says one is enough.
+    assert!(p.title.contains("has no second factor"), "{}", p.title);
+    for text in [p.title, p.who].into_iter().chain(p.steps.iter().map(|s| s.title)) {
+        assert!(!text.to_lowercase().contains("one password") && !text.contains("enough"), "{text}");
+    }
     assert!(p.assumes.iter().any(|a| a.contains("device verification")));
     // A member who is not an owner, at base read: their team access is not collected, so not assessed.
     let member = demo_with(|s| {

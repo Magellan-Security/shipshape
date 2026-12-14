@@ -656,8 +656,8 @@ pub fn rules() -> Vec<Rule> {
         },
         Rule {
             id: "PATH-003",
-            title: "One password is enough to take over an account that can change code",
-            who: "Someone who gets the password of one of the accounts listed",
+            title: "An account that can change code has no second factor",
+            who: "Someone who gets the password of one of the accounts listed and gets past device verification",
             gains: "What the account can reach: the whole organization for an owner, otherwise the code of the repositories it can write to, and the Actions secrets their workflows can read",
             steps: &["The account has no second factor", "The account can change code or settings"],
             assumes: &[
