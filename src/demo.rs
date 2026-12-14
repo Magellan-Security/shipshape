@@ -145,10 +145,7 @@ pub fn snapshot() -> Snapshot {
             "members_can_change_repo_visibility": true,
             "members_can_delete_repositories": true,
             "members_can_fork_private_repositories": true,
-            "members_can_create_public_pages": true,
-            "dependabot_alerts_enabled_for_new_repositories": false,
-            "secret_scanning_enabled_for_new_repositories": false,
-            "secret_scanning_push_protection_enabled_for_new_repositories": false
+            "members_can_create_public_pages": true
         },
         "members": [
             {"login": "robin_fictional", "html_url": "https://github.example/robin_fictional", "role": "admin"},
