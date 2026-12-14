@@ -1181,16 +1181,18 @@ fn release_tags(
     }
 }
 
-/// A commit or short tag and the release it is, None when none is (`ActionRepo::pinned_tags`).
-type TagMap = BTreeMap<String, Option<String>>;
+/// A pinned commit and the release tag on it, None when none is (`ActionRepo::pinned_tags`).
+type PinMap = BTreeMap<String, Option<String>>;
+/// A short tag and what it points at (`ActionRepo::short_tags`).
+type ShortMap = BTreeMap<String, crate::model::ShortTagRelease>;
 
 /// What one read of an action's tags (`repos/{repo}/tags`) says: the release tag on each
 /// pinned commit, and the full release each short tag points at. None for what was not asked.
-fn read_tags(list: &[Value], pins: Option<&Vec<String>>, shorts: Option<&BTreeSet<String>>) -> (Option<TagMap>, Option<TagMap>) {
+fn read_tags(list: &[Value], pins: Option<&Vec<String>>, shorts: Option<&BTreeSet<String>>) -> (Option<PinMap>, Option<ShortMap>) {
     use crate::actions_supply::{release_for_short_tag, tag_for_commit};
     let tags: Vec<(&str, &str)> = list.iter().filter_map(|t| Some((t["name"].as_str()?, t["commit"]["sha"].as_str()?))).collect();
     let pinned = pins.map(|p| p.iter().map(|sha| (sha.clone(), tag_for_commit(&tags, sha).map(str::to_string))).collect());
-    let short = shorts.map(|s| s.iter().map(|t| (t.clone(), release_for_short_tag(&tags, t).map(str::to_string))).collect());
+    let short = shorts.map(|s| s.iter().map(|t| (t.clone(), release_for_short_tag(&tags, t))).collect());
     (pinned, short)
 }
 
@@ -1930,21 +1932,31 @@ mod tests {
             json!({"name": name, "commit": {"sha": sha, "url": format!("https://api.github.example/repos/vendor_fictional/tool/commits/{sha}")},
                 "zipball_url": "https://api.github.example/zip", "tarball_url": "https://api.github.example/tar", "node_id": "REF_fictional"})
         };
-        vec![tag("v1.4.1", 'a'), tag("v1.4", 'a'), tag("v1.3.2", 'b'), tag("v1.3", 'b'), tag("v1", 'a'), json!({"name": "odd"})]
+        vec![
+            tag("v1.4.1", 'a'),
+            tag("v1.4", 'a'),
+            tag("v1.3.2", 'b'),
+            tag("v1.3", 'b'),
+            tag("v1.2", 'd'),
+            tag("v1", 'a'),
+            json!({"name": "odd"}),
+        ]
     }
 
     #[test]
     fn one_read_of_the_tags_answers_pins_and_short_tags() {
         let list = recorded_tags();
         let pins = vec!["b".repeat(40), "c".repeat(40)];
-        let shorts: BTreeSet<String> = ["v1", "v1.3", "v2"].map(String::from).into();
+        let shorts: BTreeSet<String> = ["v1", "v1.2", "v1.3", "v2"].map(String::from).into();
         let (pinned, short) = read_tags(&list, Some(&pins), Some(&shorts));
         let pinned = pinned.unwrap();
         assert_eq!((pinned[&"b".repeat(40)].as_deref(), pinned[&"c".repeat(40)].as_deref()), (Some("v1.3.2"), None));
         let short = short.unwrap();
-        assert_eq!(short.get("v1").cloned().flatten().as_deref(), Some("v1.4.1"));
-        assert_eq!(short.get("v1.3").cloned().flatten().as_deref(), Some("v1.3.2"));
-        assert_eq!(short.get("v2"), Some(&None), "asked about and not found: recorded as such");
+        use crate::model::ShortTagRelease::{NoRelease, NoTag, Release};
+        assert_eq!(short["v1"], Release("v1.4.1".into()));
+        assert_eq!(short["v1.3"], Release("v1.3.2".into()));
+        assert_eq!(short["v1.2"], NoRelease, "a tag with no full release on its commit");
+        assert_eq!(short["v2"], NoTag, "asked about and not found: recorded as such");
         // What was not asked stays unread.
         assert_eq!(read_tags(&list, None, Some(&shorts)).0, None);
         assert_eq!(read_tags(&list, Some(&pins), None).1, None);

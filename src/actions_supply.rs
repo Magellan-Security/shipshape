@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::model::{ActionAdvisory, ActionRepo, Snapshot};
+use crate::model::{ActionAdvisory, ActionRepo, ShortTagRelease, Snapshot};
 use crate::workflows::{Analysis, Uses};
 
 pub type Version = (u64, u64, u64);
@@ -114,17 +114,21 @@ pub fn tag_for_commit<'a>(tags: &[(&'a str, &str)], sha: &str) -> Option<&'a str
 
 /// The full release a moving short tag points at now: of the release tags in its series
 /// (`v1.4.2` for `v1`, `v1.2.3` for `v1.2`) that point at the same commit as the short tag, the
-/// highest. None when there is no tag of that name or no such release shares its commit. Tag
-/// names are matched exactly, as Git compares them.
-pub fn release_for_short_tag<'a>(tags: &[(&'a str, &str)], short: &str) -> Option<&'a str> {
-    let (start, end) = span(short)?;
-    let (_, commit) = tags.iter().find(|(name, _)| *name == short)?;
+/// highest. Releases on one commit are the same code; the highest is taken as `tag_for_commit`
+/// does for a pinned commit, so a pin and a short tag on that commit get the same verdict. Tag
+/// names are matched exactly, as Git compares them, so `V1` is not `v1`. A name that is not a
+/// short tag (`v1.3.2`) has no release to move to.
+pub fn release_for_short_tag(tags: &[(&str, &str)], short: &str) -> ShortTagRelease {
+    let Some((_, commit)) = tags.iter().find(|(name, _)| *name == short) else {
+        return ShortTagRelease::NoTag;
+    };
+    let Some((start, end)) = span(short) else { return ShortTagRelease::NoRelease };
     tags.iter()
         .filter(|(name, sha)| sha.eq_ignore_ascii_case(commit) && name.split('.').count() == 3)
         .filter_map(|(name, _)| parse_version(name).map(|v| (v, *name)))
         .filter(|(v, _)| *v >= start && *v < end)
         .max()
-        .map(|(_, name)| name)
+        .map_or(ShortTagRelease::NoRelease, |(_, name)| ShortTagRelease::Release(name.to_string()))
 }
 
 /// `owner/repo` of a `uses:` path, lowercased: `super-linter/super-linter/slim` is
@@ -296,9 +300,13 @@ impl<'a> Supply<'a> {
             None => String::new(),
         };
         let moves = format!("`@{shown}` moves to later {series} releases, some of which {} lists as affected", plain(&later.ghsa_id));
-        let release = match self.action_repo(uses).and_then(|r| r.short_tags.as_ref()).map(|t| t.get(reference)) {
-            None | Some(None) => return Verdict::Unknown(format!("{moves}, and the release tags of `{}` were not read", repo_of(uses))),
-            Some(Some(found)) => found.as_deref().and_then(|t| Some((parse_version(t)?, t))),
+        let release = match self.action_repo(uses).and_then(|r| r.short_tags.as_ref()).and_then(|t| t.get(reference)) {
+            None => return Verdict::Unknown(format!("{moves}, and the release tags of `{}` were not read", repo_of(uses))),
+            Some(ShortTagRelease::NoTag) => {
+                return Verdict::Unknown(format!("{moves}, and the action has no tag named `{shown}` (it may be a branch)"));
+            }
+            Some(ShortTagRelease::NoRelease) => None,
+            Some(ShortTagRelease::Release(t)) => parse_version(t).map(|v| (v, t.as_str())),
         };
         // Recorded only when it is a full release in the series; anything else is not trusted.
         let Some((version, tag)) =
@@ -613,19 +621,26 @@ mod resolve_tests {
 
     #[test]
     fn a_short_tag_is_the_highest_full_release_on_its_commit() {
-        assert_eq!(release_for_short_tag(TAGS, "v1"), Some("v1.5.0"), "a retagged commit counts its highest release");
-        assert_eq!(release_for_short_tag(TAGS, "v1.3"), Some("v1.3.2"));
-        assert_eq!(release_for_short_tag(TAGS, "v1.5"), Some("v1.5.0"));
+        let release = |name: &str| ShortTagRelease::Release(name.into());
+        assert_eq!(release_for_short_tag(TAGS, "v1"), release("v1.5.0"), "a retagged commit counts its highest release");
+        assert_eq!(release_for_short_tag(TAGS, "v1.3"), release("v1.3.2"));
+        assert_eq!(release_for_short_tag(TAGS, "v1.5"), release("v1.5.0"));
         // Only a full release in the series counts: not another short tag, another major or a pre-release.
-        assert_eq!(release_for_short_tag(TAGS, "v3"), None);
-        assert_eq!(release_for_short_tag(TAGS, "v4"), None);
+        assert_eq!(release_for_short_tag(TAGS, "v3"), ShortTagRelease::NoRelease);
+        assert_eq!(release_for_short_tag(TAGS, "v4"), ShortTagRelease::NoRelease);
+        assert_eq!(release_for_short_tag(TAGS, "v1.3.2"), ShortTagRelease::NoRelease, "a full version does not move");
         // No tag of that name (it may be a branch), and names compare exactly.
-        assert_eq!(release_for_short_tag(TAGS, "v6"), None);
-        assert_eq!(release_for_short_tag(TAGS, "V1"), None);
-        assert_eq!(release_for_short_tag(TAGS, "v1.3.2"), None, "a full version does not move");
+        assert_eq!(release_for_short_tag(TAGS, "v6"), ShortTagRelease::NoTag);
+        assert_eq!(release_for_short_tag(TAGS, "V1"), ShortTagRelease::NoTag);
     }
 
+    /// `short_tags` as `(tag, release)`: no release is `NoRelease`, and `"-"` is `NoTag`.
     fn snap(short_tags: Option<&[(&str, Option<&str>)]>) -> Snapshot {
+        let found = |v: Option<&str>| match v {
+            Some("-") => ShortTagRelease::NoTag,
+            Some(t) => ShortTagRelease::Release(t.into()),
+            None => ShortTagRelease::NoRelease,
+        };
         let adv = |id: &str, range: &str| ActionAdvisory {
             ghsa_id: id.into(),
             package: "vendor_fictional/tool".into(),
@@ -636,7 +651,7 @@ mod resolve_tests {
             action_advisories: Some(vec![adv("GHSA-2222-2222-2222", ">= 1.2.0, < 1.4.1"), adv("GHSA-3333-3333-3333", ">= 1.9.2")]),
             action_repos: Some(vec![ActionRepo {
                 name: "vendor_fictional/tool".into(),
-                short_tags: short_tags.map(|t| t.iter().map(|(k, v)| (k.to_string(), v.map(str::to_string))).collect()),
+                short_tags: short_tags.map(|t| t.iter().map(|(k, v)| (k.to_string(), found(*v))).collect()),
                 tags_read_at: Some("2026-12-01T09:30:00Z".into()),
                 ..Default::default()
             }]),
@@ -670,6 +685,8 @@ mod resolve_tests {
         assert_eq!(verdict(&at("v1.4.1"), "v1"), "clear", "a release outside every range");
         let none = verdict(&at("v1.4.1"), "v1.9");
         assert!(none.contains("and no 1.9.x release tag points at the commit that `v1.9` points at"), "{none}");
+        let branch = verdict(&snap(Some(&[("v1", Some("-"))])), "v1");
+        assert!(branch.ends_with(", and the action has no tag named `v1` (it may be a branch)"), "{branch}");
         let unasked = verdict(&snap(Some(&[("v1", Some("v1.4.1"))])), "v1.9");
         assert!(unasked.starts_with("unknown: `@v1.9` moves to later 1.9.x releases"), "{unasked}");
         assert!(unasked.ends_with("and the release tags of `vendor_fictional/tool` were not read"), "{unasked}");

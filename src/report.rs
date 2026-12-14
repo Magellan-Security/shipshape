@@ -199,6 +199,9 @@ fn gap_hint(gap: &Gap, snap: &Snapshot) -> String {
     if gap.area == crate::checks::AREA_ACTION_TAGS && gap.status == 0 && message.contains("more than") {
         return "The action has more tags than Shipshape reads, so running the scan again will not help. Find the release that the pinned commit or short tag points at on the action's tags page and compare it with the advisory by hand.".into();
     }
+    if gap.area == crate::checks::AREA_ACTION_TAGS && gap.status == 0 && message.contains("were not looked up") {
+        return "A scan reads the tags of a limited number of actions, the most used first, so running it again reads the same ones. Narrow the run with <code>--repo</code>, or compare the remaining actions with their advisories by hand.".into();
+    }
     if let Some(text) = advice::no_token_fix(&gap.area) {
         return rich(text);
     }
@@ -1774,6 +1777,14 @@ mod tests {
         };
         assert!(gap_hint(&roles(422), &with(Some("read:org, repo"))).contains("Role assignments by hand"));
         assert!(gap_hint(&roles(403), &with(Some("read:org, repo"))).contains("-s admin:org"));
+        // Actions past the tag lookup limit: the same ones would be skipped again.
+        let capped = Gap {
+            area: crate::checks::AREA_ACTION_TAGS.into(),
+            message: "3 actions with an advisory that a workflow pins to a commit or uses by a short tag were not looked up".into(),
+            ..Default::default()
+        };
+        let hint = gap_hint(&capped, &with(Some("repo")));
+        assert!(hint.contains("<code>--repo</code>") && !hint.contains("run the scan again"), "{hint}");
         // Hidden repository and organization bypass lists stay separate rows with their own advice.
         let hidden = |message: &str, scopes: &str| Gap {
             status: 403,
