@@ -361,11 +361,12 @@ Medium · Branch protection
 
 **Why it matters.** A force push can silently rewrite or remove commits on the default branch, including reviewed ones, and erase the evidence.
 
-**How to fix it.** In the branch protection rule, untick Allow force pushes; in a ruleset, add Block force pushes.
+**How to fix it.** In the branch protection rule, untick Allow force pushes; in a ruleset, add Block force pushes. If people, teams or apps are exempt (Allow force pushes → Specify who can force push in the branch protection rule, or the ruleset's bypass list), remove the ones that do not need it: each of them can still rewrite the branch.
 
 **References**
 
 - <https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches>
+- <https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets>
 
 **Coverage.** If GitHub refuses the data this check reads, the check is not assessed (`unknown` in findings.json) rather than passed, and the gap is listed under Coverage in the report. See [Authentication](../README.md#authentication) for the scopes and permissions.
 

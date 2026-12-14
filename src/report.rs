@@ -195,6 +195,11 @@ fn gap_hint(gap: &Gap, snap: &Snapshot) -> String {
     if gap.status == 200 && gap.area == "Ruleset bypass lists" {
         return "Nothing to change on the token; check the bypass lists of the rulesets on these default branches by hand (repository Settings, Rules, Rulesets).".into();
     }
+    // GraphQL answers that came back incomplete (200) or with errors (422).
+    if gap.area == crate::checks::AREA_FORCE_PUSH_EXEMPT && matches!(gap.status, 200 | 422) {
+        return "Check who may force push on these default branches by hand: repository Settings, Branches, the rule's Allow force pushes."
+            .into();
+    }
     let org_roles = [crate::checks::AREA_ORG_ROLES, crate::checks::AREA_ORG_ROLE_ASSIGNMENTS].contains(&gap.area.as_str());
     if org_roles && matches!(gap.status, 200 | 422) {
         return "Nothing to change on the token; check who holds each role under Organization settings, Organization roles, Role assignments by hand.".into();
@@ -1560,6 +1565,10 @@ mod tests {
         // A ruleset bypass list read without its ruleset ids has no files to review.
         let bypass = Gap { status: 200, area: "Ruleset bypass lists".into(), ..Default::default() };
         assert!(gap_hint(&bypass, &with(Some("repo"))).contains("bypass lists"));
+        for status in [200, 422] {
+            let force = Gap { status, area: crate::checks::AREA_FORCE_PUSH_EXEMPT.into(), ..Default::default() };
+            assert!(gap_hint(&force, &with(Some("repo"))).contains("Allow force pushes"), "{status}");
+        }
         // Organization roles GitHub says are not enabled: no scope would help.
         let roles = |status: u16| Gap {
             status,

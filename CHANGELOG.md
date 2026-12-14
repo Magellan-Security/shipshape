@@ -102,6 +102,11 @@ Shipshape has not had a release yet. This section describes what is on `main` to
 - Report layout on phones and in the PDF: on a narrow screen each Actions inventory row stacks
   with its column names instead of scrolling sideways, and in `report.pdf` the "Seen in the
   wild" panel breaks between incidents instead of moving whole to the next page.
+- BP-004 also fails when force pushes are blocked but someone is exempt: the people, teams
+  and apps a classic branch protection rule lets force push (read over GraphQL, kind and name
+  only), or teams, apps and deploy keys a blocking ruleset lets bypass it at any time. Role-wide
+  bypass stays with BP-005. A list that could not be read leaves the repository unknown, with
+  a Coverage row.
 
 ### Fixed
 
