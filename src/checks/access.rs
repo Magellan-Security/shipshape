@@ -7,6 +7,8 @@ use crate::dates::human_age;
 use crate::model::OrgRole;
 
 const DOC_2FA: &str = "https://docs.github.com/en/organizations/keeping-your-organization-secure/managing-two-factor-authentication-for-your-organization/requiring-two-factor-authentication-in-your-organization";
+const DOC_DEVICE: &str =
+    "https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/verifying-new-devices-when-signing-in";
 const DOC_BASE: &str = "https://docs.github.com/en/organizations/managing-user-access-to-your-organizations-repositories/managing-repository-roles/setting-base-permissions-for-an-organization";
 const DOC_ROLES: &str =
     "https://docs.github.com/en/organizations/managing-peoples-access-to-your-organization-with-roles/roles-in-an-organization";
@@ -33,9 +35,9 @@ pub fn checks() -> Vec<Check> {
             title: "Two-factor authentication is not required for the organization",
             severity: Severity::High,
             category: Category::Access,
-            why: "Without the requirement, one phished or reused password is enough to take over a member's account and everything it can reach in the organization.",
+            why: "Without the requirement, members can sign in with a password alone. GitHub may ask for a code sent by email when such an account signs in on a new device, so the account is only as safe as its password and its email inbox. Someone with a leaked, reused or phished password who can also get that code can take over the account and everything it can reach in the organization.",
             fix: "Organization settings → Authentication security → Require two-factor authentication. Members without it lose access to the organization's resources until they enable it, and outside collaborators without it are removed, so warn people first.",
-            refs: &[DOC_2FA],
+            refs: &[DOC_2FA, DOC_DEVICE],
             run: |c| Outcome::from_setting(c.org_bool("two_factor_requirement_enabled"), false, "The organization does not require two-factor authentication."),
         },
         Check {
@@ -43,9 +45,9 @@ pub fn checks() -> Vec<Check> {
             title: "People without two-factor authentication",
             severity: Severity::High,
             category: Category::Access,
-            why: "Each account without a second factor is a single password away from compromise. That includes outside collaborators, who have repository access without being members.",
+            why: "An account without a second factor is protected by its password and, when GitHub asks for device verification on a new device, a code sent to its email. Someone with the password who can also get that code can take over the account. That includes outside collaborators, who have repository access without being members.",
             fix: "Ask each listed person to enable two-factor authentication, then require it for the whole organization so the gap cannot reopen.",
-            refs: &[DOC_2FA],
+            refs: &[DOC_2FA, DOC_DEVICE],
             run: |c| {
                 let Some(members) = c.snap.two_factor_disabled.as_deref() else {
                     return Outcome::unknown("Only organization owners can list this.");
@@ -690,6 +692,21 @@ mod tests {
     use crate::checks::{run, Status};
     use crate::model::Snapshot;
     use serde_json::{json, Value};
+
+    #[test]
+    fn two_factor_text_does_not_say_a_password_alone_is_enough() {
+        // GitHub may ask an account without a second factor for an emailed code on a new
+        // device, so the text never says one password is enough on its own.
+        for check in super::checks().into_iter().filter(|c| c.id == "IAM-001" || c.id == "IAM-002") {
+            let why = check.why.to_lowercase();
+            assert!(!why.contains("one phished") && !why.contains("single password") && !why.contains("is enough"), "{}: {why}", check.id);
+            assert!(
+                why.contains("code") && check.refs.iter().any(|r| r.ends_with("verifying-new-devices-when-signing-in")),
+                "{}",
+                check.id
+            );
+        }
+    }
 
     fn org005(snap: &Snapshot) -> crate::checks::Finding {
         run(snap).findings.into_iter().find(|f| f.id == "ORG-005").expect("ORG-005 runs")
