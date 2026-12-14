@@ -38,6 +38,7 @@ src/model.rs       the Snapshot types
 src/workflows.rs   line-based workflow file analysis
 src/actions_supply.rs  advisory version matching and the Actions inventory (ACT-017, ACT-018)
 src/checks/        the checks (pure functions of a Snapshot) and the score
+src/paths.rs       attack paths: fixed rules over a Snapshot and its Audit (docs/attack-paths.md)
 src/report.rs      HTML rendering; assets/report.css and assets/report.js are inlined
 src/pdf.rs         report.pdf via an installed Chromium-family browser (headless, offline)
 src/demo.rs        fictional organization: demo command and main test fixture
@@ -51,6 +52,7 @@ src/incidents.rs   "Seen in the wild": public incidents mapped to the checks the
 tests/cli.rs       end-to-end tests of the built binary
 docs/checks.md     generated: `cargo run -- checks --markdown`
 docs/incidents.md  generated: `cargo run -- checks --incidents --markdown`
+docs/attack-paths.md  the attack path rules; a test checks it names every rule
 Dockerfile         container build from source (distroless, non-root); smoke-tested in CI
 Formula/           HEAD-only Homebrew formula; the repository is its own tap
 site/              the GitHub Pages landing page; site/build.sh adds the demo report (pages.yml)

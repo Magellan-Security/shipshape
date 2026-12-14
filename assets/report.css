@@ -168,6 +168,9 @@ a.tile:hover { border-color: var(--accent); text-decoration: none; }
 .first .n { font-size: 13px; color: var(--muted); white-space: nowrap; }
 .first li.more { display: block; padding-top: 10px; }
 .first li.more a { font-weight: 600; color: var(--accent-ink); }
+.first .n a { color: var(--accent-ink); font-weight: 600; }
+.first .what { min-width: 0; overflow-wrap: anywhere; }
+.stack > .card.paths-first > h3 { padding: 0; }
 .areas { display: flex; flex-direction: column; gap: 12px; }
 .area { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; align-items: center; color: var(--ink); }
 .area:hover { text-decoration: none; }
@@ -259,6 +262,20 @@ a.tile:hover { border-color: var(--accent); text-decoration: none; }
 .note { background: var(--surface-2); border-radius: 8px; padding: 10px 12px; color: var(--ink-2); }
 .refs { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; font-size: 13px; overflow-wrap: anywhere; }
 .none { padding: 28px; text-align: center; color: var(--muted); }
+/* Attack paths */
+.path { overflow: hidden; scroll-margin-top: 12px; }
+.path > summary { list-style: none; cursor: pointer; display: grid; grid-template-columns: 70px minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 13px 18px; }
+.path > summary::-webkit-details-marker { display: none; }
+.path > summary:hover { background: var(--surface-2); }
+.path > summary:focus-visible { outline-offset: -2px; border-radius: var(--radius); }
+.path .title { font-weight: 600; min-width: 0; }
+.path .where { font-size: 13px; color: var(--muted); white-space: nowrap; }
+.steps { margin: 0; padding-left: 22px; }
+.steps > li { margin-bottom: 12px; }
+.steps .step { font-weight: 600; color: var(--ink); margin: 0 0 2px; }
+.steps ul, .bullets { margin: 4px 0 0; padding-left: 18px; color: var(--ink-2); overflow-wrap: anywhere; }
+.steps ul li, .bullets li { margin: 3px 0; }
+.cite { font: 12px var(--mono); }
 
 /* Tables */
 /* Positioned, so the absolutely positioned .sr text inside a wide table is clipped with it
@@ -316,7 +333,7 @@ footer details summary { cursor: pointer; }
   .body { grid-template-columns: minmax(0, 1fr); }
   .first li { grid-template-columns: auto minmax(0, 1fr); row-gap: 4px; }
   .first .pill { min-width: 0; }
-  .first a { grid-column: 1 / -1; grid-row: 2; }
+  .first a, .first .what { grid-column: 1 / -1; grid-row: 2; }
   .first .n { grid-column: 2; grid-row: 1; text-align: right; white-space: normal; }
   #since .pill { min-width: 0; }
   .finding .title .tag.plan { white-space: normal; display: inline; }

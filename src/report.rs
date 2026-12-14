@@ -23,6 +23,7 @@ use crate::checks::{self, plural, Audit, Category, Finding, Severity, Status};
 use crate::dates::human_age;
 use crate::incidents;
 use crate::model::{Gap, Hook, Repo, Snapshot};
+use crate::paths::{self, Path, Paths};
 
 const CSS: &str = include_str!("../assets/report.css");
 const JS: &str = include_str!("../assets/report.js");
@@ -291,6 +292,8 @@ pub fn render(snap: &Snapshot, audit: &Audit, meta: &Meta) -> String {
         snap.repos.iter().filter(|r| r.active()).flat_map(|r| ctx.workflows(r).into_iter().flatten().map(|(_, a)| (r.name.as_str(), a))),
     );
 
+    let paths = paths::find(snap, audit);
+
     let mut h = String::with_capacity(256 * 1024);
     let csp = format!(
         "default-src 'none'; style-src 'sha256-{}'; script-src 'sha256-{}'; img-src data:; base-uri 'none'; form-action 'none'",
@@ -323,6 +326,7 @@ pub fn render(snap: &Snapshot, audit: &Audit, meta: &Meta) -> String {
 <div class="layout">
 <nav class="side" aria-label="Sections">
   <a href="#overview">Overview</a>
+  <a href="#paths">Attack paths <span class="count">{path_count}</span></a>
   <a href="#findings">Findings <span class="count">{failing}</span></a>
   <a href="#repositories">Repositories <span class="count">{repos}</span></a>
   <a href="#actions-inventory">Actions inventory <span class="count">{used_actions}</span></a>
@@ -338,12 +342,14 @@ pub fn render(snap: &Snapshot, audit: &Audit, meta: &Meta) -> String {
         org = esc(org_login),
         name = esc(org_name),
         when = esc(&when(&snap.collected_at)),
+        path_count = paths.found.len(),
         repos = snap.repos.len(),
         used_actions = inventory.len(),
         gaps = gap_groups(&snap.gaps).len(),
     );
 
     overview(&mut h, snap, audit, meta, failing, unknown, inspected);
+    attack_paths(&mut h, &paths, meta);
     findings(&mut h, snap, audit, meta);
     repositories(&mut h, snap, audit, today);
     actions_inventory(&mut h, snap, &inventory);
@@ -677,6 +683,151 @@ fn since(h: &mut String, audit: &Audit, d: &Delta) {
         h.push_str("</ul>");
     }
     h.push_str("</div>");
+}
+
+/// Most rows shown for one step or list of routes; findings.json has them all.
+const PATH_ROWS: usize = 6;
+
+/// A link to a finding, by its id.
+fn finding_link(id: &str) -> String {
+    format!(r###"<a class="cite" href="#f-{id}" data-open="f-{id}">{id}</a>"###)
+}
+
+fn path_link(id: &str) -> String {
+    format!(r###"<a href="#p-{id}" data-open="p-{id}">{id}</a>"###)
+}
+
+/// The "Attack paths" section: routes that several findings make together, and the fixes that close them.
+fn attack_paths(h: &mut String, paths: &Paths, meta: &Meta) {
+    let mut say = match paths.found.len() {
+        0 => format!("None of the {} known patterns was found in what could be read.", paths.rules),
+        1 => format!("1 of {} known patterns was found.", paths.rules),
+        n => format!("{n} of {} known patterns were found.", paths.rules),
+    };
+    if !paths.not_assessed.is_empty() {
+        let _ = write!(say, " {} could not be assessed in full.", paths.not_assessed.len());
+    }
+    let _ = write!(
+        h,
+        r###"<section id="paths" aria-labelledby="h-paths">
+<div class="head"><h2 id="h-paths">Attack paths</h2><p>Where separate findings add up to one route an attacker could take</p></div>
+<div class="stack">
+<div class="card banner">{INFO_ICON}<p><strong>{say}</strong> {note} Paths do not change the score. <a href="https://github.com/Magellan-Security/shipshape/blob/main/docs/attack-paths.md" target="_blank" rel="noopener noreferrer">How they work</a></p></div>
+"###,
+        say = esc(&say),
+        note = esc(paths.note),
+    );
+    if !paths.fix_first.is_empty() {
+        h.push_str(r###"<div class="card panel paths-first"><h3>Fix first for paths</h3><ol class="first">"###);
+        for f in &paths.fix_first {
+            let closes: Vec<String> = f.closes.iter().map(|p| path_link(p)).collect();
+            let _ = write!(
+                h,
+                r###"<li>{pill}<span class="what"><a href="#f-{id}" data-open="f-{id}">{title}</a><span class="under">{how}</span></span><span class="n">closes {closes}</span></li>"###,
+                pill = pill(f.severity),
+                id = f.check,
+                title = rich(f.title),
+                how = rich(&f.how.join(" ")),
+                closes = closes.join(", "),
+            );
+        }
+        h.push_str("</ol></div>");
+    }
+    if !paths.found.is_empty() {
+        h.push_str(r###"<div class="list">"###);
+        for p in &paths.found {
+            attack_path(h, p, meta);
+        }
+        h.push_str("</div>");
+    }
+    if !paths.not_assessed.is_empty() || !paths.limits.is_empty() {
+        h.push_str(r###"<div class="card"><h3>Not fully assessed</h3><ul class="plain">"###);
+        for x in &paths.not_assessed {
+            let found = if x.partly { " Found, and there may be more." } else { "" };
+            let mut reasons: Vec<String> = x.reasons.iter().take(PATH_ROWS).map(|r| rich(r)).collect();
+            if x.reasons.len() > PATH_ROWS {
+                reasons.push(format!("And {} more (see findings.json).", x.reasons.len() - PATH_ROWS));
+            }
+            let _ = write!(h, r###"<li><strong>{}: {}.</strong>{found} {}</li>"###, x.id, esc(x.title), reasons.join(" "));
+        }
+        for l in &paths.limits {
+            let _ = write!(h, "<li>{}</li>", rich(l));
+        }
+        h.push_str("</ul></div>");
+    }
+    h.push_str("</div></section>\n");
+}
+
+fn attack_path(h: &mut String, p: &Path, meta: &Meta) {
+    let accepted = |l: &paths::Link| l.check.is_some_and(|c| meta.acceptance.is_some_and(|a| a.is_accepted(c, &l.repo, &l.item)));
+    let _ = write!(
+        h,
+        r###"<details class="card path" id="p-{id}"{open}><summary><span class="id">{id}</span><span class="title">{title}</span><span class="where">{routes}</span></summary>
+<div class="body"><div><h4>Who can start it</h4><p>{who}</p></div><div><h4>What they end up with</h4><p>{gains}</p></div>
+<div class="wide"><h4>The route</h4><ol class="steps">"###,
+        id = p.id,
+        open = if meta.for_pdf { " open" } else { "" },
+        title = esc(p.title),
+        routes = plural(p.routes.len(), "route", "routes"),
+        who = esc(p.who),
+        gains = esc(p.gains),
+    );
+    let mut any_accepted = false;
+    for step in &p.steps {
+        let _ = write!(h, r###"<li><p class="step">{}</p><ul>"###, esc(step.title));
+        for l in step.links.iter().take(PATH_ROWS) {
+            let accepted = accepted(l);
+            any_accepted |= accepted;
+            let _ = write!(
+                h,
+                "<li>{lead}{cite}{subject}: {detail}{tag}</li>",
+                lead = if l.sure { "" } else { r###"<span class="tag">not settled</span> "### },
+                cite = l.check.map(|id| format!("{} ", finding_link(id))).unwrap_or_default(),
+                subject = rich(&format!("`{}`", l.subject)),
+                detail = rich(&l.detail),
+                tag = if accepted { r###"<span class="tag accepted">accepted</span>"### } else { "" },
+            );
+        }
+        if step.links.len() > PATH_ROWS {
+            let _ = write!(h, r###"<li class="muted">and {} more (see findings.json)</li>"###, step.links.len() - PATH_ROWS);
+        }
+        h.push_str("</ul></li>");
+    }
+    h.push_str("</ol>");
+    if any_accepted {
+        h.push_str(r###"<p class="note accepted">An accepted risk is part of this route. Accepting a risk does not close the route, so the path is still listed.</p>"###);
+    }
+    h.push_str(r###"<p class="under">A way through marked “not settled” may be open; Shipshape could not tell. Shipshape does not count it as a path, and does not call a fix enough while it may still be open.</p></div><div class="wide"><h4>How to close it</h4>"###);
+    if p.breaks.is_empty() {
+        h.push_str(
+            "<p>No fix that Shipshape checks for, alone or with up to two others, closes every route. Work through the steps above.</p>",
+        );
+    } else {
+        let lead = if p.breaks.len() == 1 { "This closes every route:" } else { "Any one of these closes every route:" };
+        let _ = write!(h, r###"<p>{lead}</p><ul class="bullets">"###);
+        for b in &p.breaks {
+            let cites: Vec<String> = b.checks.iter().map(|c| finding_link(c)).collect();
+            let together = if b.checks.len() > 1 { " together" } else { "" };
+            let _ = write!(h, "<li><strong>{}{together}:</strong> {}</li>", cites.join(" + "), rich(&b.how.join(" ")));
+        }
+        h.push_str("</ul>");
+    }
+    h.push_str(r###"</div><div class="wide"><h4>What this assumes</h4><p>The route above is what Shipshape read. It tested nothing. For the route to work:</p><ul class="bullets">"###);
+    for a in &p.assumes {
+        let _ = write!(h, "<li>{}</li>", rich(a));
+    }
+    h.push_str(r###"</ul></div><div><h4>Where it holds</h4><ul class="bullets">"###);
+    for r in p.routes.iter().take(PATH_ROWS) {
+        let _ = write!(h, "<li>{}</li>", esc(&r.join(" → ")));
+    }
+    if p.routes.len() > PATH_ROWS {
+        let _ = write!(h, r###"<li class="muted">and {} more (see findings.json)</li>"###, p.routes.len() - PATH_ROWS);
+    }
+    h.push_str(r###"</ul></div><div><h4>References</h4><ul class="refs">"###);
+    for url in &p.references {
+        let _ = write!(h, "<li>{}</li>", link(url, url.trim_start_matches("https://")));
+    }
+    h.push_str("</ul></div></div></details>\n");
 }
 
 /// "11 of 13 repositories", "3 affected", "Organization setting".
@@ -1721,6 +1872,71 @@ mod tests {
             all_or_nothing,
             per_repo: failed > 0,
         }
+    }
+
+    /// The attack paths section of a report.
+    fn paths_section(snap: &Snapshot, meta: &Meta) -> String {
+        let html = render(snap, &crate::checks::run(snap), meta);
+        let start = html.find(r#"<section id="paths""#).expect("attack paths section");
+        assert!(html.find(r#"<section id="overview""#).unwrap() < start && start < html.find(r#"<section id="findings""#).unwrap());
+        assert!(html.contains(r##"<a href="#paths">Attack paths <span class="count">"##));
+        html[start..start + html[start..].find("</section>").unwrap()].to_string()
+    }
+
+    #[test]
+    fn attack_paths_are_rendered_for_screen_and_print() {
+        let snap = crate::demo::snapshot();
+        let screen = paths_section(&snap, &Meta::default());
+        assert!(screen.contains("Fix first for paths") && screen.contains(r#"id="p-PATH-001"><summary>"#));
+        assert!(screen.contains("2 of 4 known patterns were found. 1 could not be assessed in full."));
+        assert!(screen.contains(r#"<span class="tag">not settled</span>"#) && screen.contains("Not fully assessed"));
+        assert!(!screen.contains("style=") && !screen.contains("accepted"));
+        let pdf = paths_section(&snap, &Meta { for_pdf: true, ..Default::default() });
+        assert_eq!(pdf.matches(r#" open><summary>"#).count(), 2, "every path is expanded in the PDF");
+        let none = paths_section(&Snapshot::default(), &Meta::default());
+        assert!(none.contains("None of the 4 known patterns was found") && none.contains("does not mean there is none"));
+        assert!(!none.contains("Fix first for paths"));
+    }
+
+    #[test]
+    fn hostile_names_stay_escaped_in_attack_paths() {
+        let mut snap = crate::demo::snapshot();
+        let hostile = "x`\"><img src=x onerror=alert(1)>";
+        for name in ["web-app", "infra"] {
+            snap.repos.iter_mut().find(|r| r.name == name).unwrap().name = format!("{name}{hostile}");
+        }
+        snap.runner_groups.as_mut().unwrap()[1].name = hostile.into();
+        snap.org_runners.as_mut().unwrap()[0].name = hostile.into();
+        snap.two_factor_disabled = Some(vec![format!("sam_fictional{hostile}")]);
+        snap.members.as_mut().unwrap()[1].login = format!("sam_fictional{hostile}");
+        for r in &mut snap.repos {
+            r.default_branch = hostile.into();
+            for w in r.workflows.iter_mut().flatten() {
+                w.path = format!(".github/workflows/{hostile}{}", w.path.rsplit('/').next().unwrap());
+            }
+        }
+        let section = paths_section(&snap, &Meta::default());
+        assert!(section.contains("&lt;img src=x") && !section.contains("<img"), "{section}");
+        assert!(section.contains("PATH-001") && section.contains("PATH-003"));
+    }
+
+    #[test]
+    fn an_accepted_risk_is_marked_in_its_path_and_stays() {
+        let snap = crate::demo::snapshot();
+        let audit = crate::checks::run(&snap);
+        let file = crate::accept::parse(
+            &serde_json::json!({"accepted": [{"check": "ACT-015", "repo": "web-app", "reason": "Reviewed."}]}).to_string(),
+            "accept.json",
+        )
+        .unwrap();
+        let a = crate::accept::apply(&audit, &file, 0);
+        let section = paths_section(&snap, &Meta { acceptance: Some(&a), ..Default::default() });
+        let start = section.find(r#"id="p-PATH-001""#).unwrap();
+        let card = &section[start..start + section[start..].find("</details>").unwrap()];
+        assert!(
+            card.contains(r#"<span class="tag accepted">accepted</span>"#) && card.contains("Accepting a risk does not close the route"),
+            "{card}"
+        );
     }
 
     #[test]

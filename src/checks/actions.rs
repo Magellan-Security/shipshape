@@ -138,7 +138,7 @@ fn judge(sel: &SelectedActions) -> AllowList {
 const PATTERNS_PUBLIC_ONLY: &str = "GitHub's REST API reference says the list of allowed patterns applies only to public repositories, while its guide to the Actions settings makes no such distinction; Shipshape reports a `*` whatever the visibility.";
 
 /// Whether the organization has turned GitHub Actions off for every repository.
-pub(super) fn org_actions_off(snap: &crate::model::Snapshot) -> bool {
+pub(crate) fn org_actions_off(snap: &crate::model::Snapshot) -> bool {
     snap.org_actions_permissions.as_ref().and_then(|p| p.get("enabled_repositories")).and_then(|v| v.as_str()) == Some("none")
 }
 

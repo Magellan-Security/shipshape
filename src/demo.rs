@@ -104,6 +104,13 @@ fn wf_pinned() -> String {
     )
 }
 
+/// Clean on its own: what makes it part of an attack path (PATH-001) is who else can use the runner.
+fn wf_self_hosted() -> String {
+    format!(
+        "name: Plan\non:\n  push:\n    branches: [main]\npermissions:\n  contents: read\njobs:\n  plan:\n    runs-on: [self-hosted, linux]\n    steps:\n      - uses: actions/checkout@{SHA} # v4.2.2\n      - run: make plan\n"
+    )
+}
+
 pub fn snapshot() -> Snapshot {
     let hub = "https://github.example/acme_fictional";
     let secure = json!({
@@ -269,7 +276,7 @@ pub fn snapshot() -> Snapshot {
                 "selected_actions": {"github_owned_allowed": true, "verified_allowed": false, "patterns_allowed": ["example-vendor_fictional/*"]},
                 "secrets": [], "runners": [],
                 "environments": [{"name": "production", "required_reviewers": true, "wait_timer": false, "branch_policy": true, "admins_can_bypass": false}],
-                "workflows": [{"path": ".github/workflows/ci.yml", "text": wf_pinned()}, {"path": ".github/workflows/preview-report.yml", "text": WF_PREVIEW_REPORT}],
+                "workflows": [{"path": ".github/workflows/ci.yml", "text": wf_pinned()}, {"path": ".github/workflows/preview-report.yml", "text": WF_PREVIEW_REPORT}, {"path": ".github/workflows/plan.yml", "text": wf_self_hosted()}],
                 "files": {"codeowners": true, "security_md": false, "dependabot_yml": true, "renovate": false}, "fork_pr_private": {"run_workflows_from_fork_pull_requests": false, "send_write_tokens_to_workflows": false, "send_secrets_and_variables": false, "require_approval_for_fork_pr_workflows": false}
             },
             {
