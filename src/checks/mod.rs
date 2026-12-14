@@ -10,7 +10,7 @@ pub mod repos;
 
 pub(crate) use access::{role_kind, RoleKind};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -262,6 +262,8 @@ pub struct Ctx<'a> {
     pub today: i64,
     pub org_login: String,
     analyses: HashMap<String, Vec<(String, Analysis)>>,
+    /// The advisories and action repositories, looked up by name.
+    pub supply: crate::actions_supply::Supply<'a>,
 }
 
 impl<'a> Ctx<'a> {
@@ -279,6 +281,7 @@ impl<'a> Ctx<'a> {
             today: dates::parse_days(&snap.collected_at).unwrap_or_else(|| dates::now_secs() / 86_400),
             org_login: snap.org.get("login").and_then(|v| v.as_str()).unwrap_or("").to_string(),
             analyses,
+            supply: crate::actions_supply::Supply::new(snap),
         }
     }
 
@@ -521,13 +524,13 @@ pub(crate) fn unmatched_versions(snap: &Snapshot) -> Vec<Gap> {
     let ctx = Ctx::new(snap);
     let mut out = Vec::new();
     for r in snap.repos.iter().filter(|r| r.active() && actions::actions_enabled(r)) {
-        let mut why: Vec<String> = Vec::new();
+        let (mut why, mut seen): (Vec<String>, HashSet<String>) = (Vec::new(), HashSet::new());
         for (_, a) in ctx.workflows(r).into_iter().flatten() {
             for (_, u) in &a.uses {
                 let crate::workflows::Uses::Action { name, reference, pinned, .. } = u else { continue };
-                if let crate::actions_supply::Verdict::Unknown(reason) = crate::actions_supply::judge(snap, name, reference, *pinned) {
+                if let crate::actions_supply::Verdict::Unknown(reason) = ctx.supply.judge(name, reference, *pinned) {
                     let text = format!("{name}@{}: {reason}", reference.get(..12).unwrap_or(reference));
-                    if !why.contains(&text) {
+                    if seen.insert(text.clone()) {
                         why.push(text);
                     }
                 }

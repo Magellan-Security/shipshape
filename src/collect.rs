@@ -3,6 +3,7 @@
 //! Every call here is a read. Anything that cannot be read becomes a `Gap`,
 //! which the report lists under "Coverage" instead of guessing.
 
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -24,6 +25,11 @@ pub struct Options {
 }
 
 const ALERT_LIMIT: usize = 5000;
+/// At most this many action repositories are looked up per scan for ACT-018 (50 to a GraphQL
+/// query), and this many commit-pinned actions have their release tags read for ACT-017; the
+/// most used first. The rest are listed under Coverage as not read.
+const ACTION_REPO_LIMIT: usize = 1000;
+const ACTION_TAG_LIMIT: usize = 100;
 
 const FILES_QUERY: &str = r#"query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
@@ -956,7 +962,7 @@ fn archived_answers(status: u16, data: &Value, n: usize) -> Option<Vec<ArchivedA
 /// is archived, and for an action with an advisory that a workflow pins to a commit, which
 /// release tag points at that commit. Reads only public data; no permission is needed.
 fn actions_supply(c: &Collector, snap: &mut Snapshot, say: &dyn Fn(&str)) {
-    use crate::actions_supply::{names, repo_of, tag_for_commit};
+    use crate::actions_supply::{repo_of, tag_for_commit};
     use crate::checks::{AREA_ACTION_ADVISORIES, AREA_ACTION_REPOS, AREA_ACTION_TAGS};
     let mut uses: Vec<(String, String, bool)> = Vec::new();
     for f in snap.repos.iter().filter(|r| r.active()).flat_map(|r| r.workflows.iter().flatten()) {
@@ -979,15 +985,19 @@ fn actions_supply(c: &Collector, snap: &mut Snapshot, say: &dyn Fn(&str)) {
             note(AREA_ACTION_ADVISORIES, 200, "This server returned no advisories for actions. GitHub Enterprise Server only has the advisories synced from GitHub.com, so this does not mean there are none.".into());
             return None;
         }
-        let used = |pkg: &str| uses.iter().any(|(name, ..)| names(pkg, name));
-        Some(list.iter().flat_map(action_advisories).filter(|a| used(&a.package)).collect())
+        // An advisory names an action by its whole path or its repository (`names`).
+        let used: HashSet<String> = uses.iter().flat_map(|(name, ..)| [name.to_ascii_lowercase(), repo_of(name)]).collect();
+        Some(list.iter().flat_map(action_advisories).filter(|a| used.contains(&a.package.to_ascii_lowercase())).collect())
     });
 
-    let mut repos: Vec<String> = uses.iter().map(|(name, ..)| repo_of(name)).collect();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for (name, ..) in &uses {
+        *counts.entry(repo_of(name)).or_default() += 1;
+    }
+    let mut repos: Vec<&String> = counts.keys().collect();
     repos.sort();
-    repos.dedup();
-    let mut out: Vec<ActionRepo> = repos.iter().map(|name| ActionRepo { name: name.clone(), ..Default::default() }).collect();
-    let valid: Vec<usize> = (0..out.len())
+    let mut out: Vec<ActionRepo> = repos.iter().map(|name| ActionRepo { name: name.to_string(), ..Default::default() }).collect();
+    let mut valid: Vec<usize> = (0..out.len())
         .filter(|i| {
             let ok = out[*i].name.split_once('/').is_some_and(|(o, n)| repo_name_ok(o, n));
             if !ok {
@@ -997,6 +1007,15 @@ fn actions_supply(c: &Collector, snap: &mut Snapshot, say: &dyn Fn(&str)) {
             ok
         })
         .collect();
+    // The most used first; the sort is stable, so ties stay in name order.
+    valid.sort_by_key(|i| std::cmp::Reverse(counts[&out[*i].name]));
+    if valid.len() > ACTION_REPO_LIMIT {
+        let skipped = valid.split_off(ACTION_REPO_LIMIT);
+        for i in &skipped {
+            out[*i].note = format!("not looked up: Shipshape looks up at most {ACTION_REPO_LIMIT} action repositories in a scan");
+        }
+        note(AREA_ACTION_REPOS, 0, format!("{} of the {} action repositories in use were not looked up (at most {ACTION_REPO_LIMIT} in a scan, the most used first), so whether they are archived is unknown.", skipped.len(), out.len()));
+    }
     for batch in valid.chunks(50) {
         let (mut fields, mut params, mut vars) = (Vec::new(), Vec::new(), serde_json::Map::new());
         for (k, i) in batch.iter().enumerate() {
@@ -1032,16 +1051,20 @@ fn actions_supply(c: &Collector, snap: &mut Snapshot, say: &dyn Fn(&str)) {
     }
 
     // Commit pins of an action with an advisory: which release tag points at the commit.
-    for r in out.iter_mut() {
-        let pins: Vec<String> = uses
-            .iter()
-            .filter(|(name, _, pinned)| *pinned && repo_of(name) == r.name)
-            .filter(|(name, ..)| snap.action_advisories.iter().flatten().any(|a| names(&a.package, name)))
-            .map(|(_, reference, _)| reference.to_ascii_lowercase())
-            .collect();
-        if pins.is_empty() || !r.note.is_empty() {
+    let pins = advised_pins(&uses, snap.action_advisories.as_deref().unwrap_or_default());
+    let mut skipped = 0;
+    let mut looked_up = 0;
+    for &i in &valid {
+        let r = &mut out[i];
+        let Some(pins) = pins.get(&r.name) else { continue };
+        if !r.note.is_empty() {
             continue;
         }
+        if looked_up == ACTION_TAG_LIMIT {
+            skipped += 1;
+            continue;
+        }
+        looked_up += 1;
         let resp = c.gh.paginate(&format!("repos/{}/tags", r.name), None, ALERT_LIMIT);
         if !resp.ok() || resp.truncated {
             let why = if resp.ok() { format!("more than {ALERT_LIMIT} tags") } else { resp.message.clone() };
@@ -1052,8 +1075,26 @@ fn actions_supply(c: &Collector, snap: &mut Snapshot, say: &dyn Fn(&str)) {
         let tags: Vec<(&str, &str)> = list.iter().filter_map(|t| Some((t["name"].as_str()?, t["commit"]["sha"].as_str()?))).collect();
         r.pinned_tags = Some(pins.iter().map(|sha| (sha.clone(), tag_for_commit(&tags, sha).map(str::to_string))).collect());
     }
+    if skipped > 0 {
+        note(AREA_ACTION_TAGS, 0, format!("{skipped} actions with an advisory that a workflow pins to a commit were not looked up (release tags are read for at most {ACTION_TAG_LIMIT} in a scan, the most used first), so which release those commits are is unknown."));
+    }
     snap.action_repos = Some(out);
     c.gaps.lock().unwrap().extend(crate::checks::unmatched_versions(snap));
+}
+
+/// The commits that workflows pin an action with an advisory to, lowercased, by action
+/// repository (`repo_of`). One pass over the uses.
+fn advised_pins(uses: &[(String, String, bool)], advisories: &[ActionAdvisory]) -> HashMap<String, Vec<String>> {
+    use crate::actions_supply::repo_of;
+    let advised: HashSet<String> = advisories.iter().map(|a| a.package.to_ascii_lowercase()).collect();
+    let mut pins: HashMap<String, Vec<String>> = HashMap::new();
+    for (name, reference, pinned) in uses {
+        let repo = repo_of(name);
+        if *pinned && (advised.contains(&name.to_ascii_lowercase()) || advised.contains(&repo)) {
+            pins.entry(repo).or_default().push(reference.to_ascii_lowercase());
+        }
+    }
+    pins
 }
 
 /// Keep only the organization fields the checks and the report read. The full
@@ -1652,6 +1693,47 @@ mod tests {
         let pathless = json!({"data": data["data"].clone(), "errors": [{"type": "RATE_LIMITED"}]});
         assert!(archived_answers(422, &pathless, 4).is_none());
         assert!(archived_answers(502, &json!({}), 4).is_none());
+    }
+
+    #[test]
+    fn advised_pins_are_grouped_by_repository_in_one_pass() {
+        let adv = |package: &str| ActionAdvisory { package: package.into(), ..Default::default() };
+        let sha = |c: char| c.to_string().repeat(40);
+        let uses = vec![
+            ("Tj-Actions/Changed-Files".to_string(), sha('A'), true),
+            ("tj-actions/changed-files".to_string(), "v40".to_string(), false),
+            ("super-linter/super-linter/slim".to_string(), sha('b'), true),
+            ("super-linter/super-linter".to_string(), sha('c'), true),
+            ("other/action".to_string(), sha('d'), true),
+        ];
+        let pins = advised_pins(&uses, &[adv("tj-actions/changed-files"), adv("Super-Linter/super-linter/slim")]);
+        assert_eq!(pins.len(), 2, "{pins:?}");
+        assert_eq!(pins["tj-actions/changed-files"], [sha('a')]);
+        // An advisory on a sub-action names that path only, not the repository's other uses.
+        assert_eq!(pins["super-linter/super-linter"], [sha('b')]);
+    }
+
+    #[test]
+    fn action_lookups_stop_at_their_limit_and_say_so() {
+        let gh = GitHub::offline();
+        let c = Collector { gh: &gh, org: "acme_fictional", gaps: Mutex::new(Vec::new()) };
+        let mut snap = crate::demo::snapshot();
+        let mut text = "on: push\njobs:\n  a:\n    steps:\n".to_string();
+        for i in 0..ACTION_REPO_LIMIT + 5 {
+            text += &format!("      - uses: o{i}/a@v1\n");
+        }
+        // The most used action is looked up even though its name sorts last.
+        text += &"      - uses: zz/most-used@v1\n".repeat(3);
+        let repo = snap.repos.iter_mut().find(|r| r.active() && r.workflows.is_some()).unwrap();
+        repo.workflows = Some(vec![WorkflowFile { path: ".github/workflows/x.yml".into(), text }]);
+        actions_supply(&c, &mut snap, &|_| {});
+        let repos = snap.action_repos.as_ref().unwrap();
+        let skipped: Vec<&ActionRepo> = repos.iter().filter(|r| r.note.starts_with("not looked up")).collect();
+        assert!(skipped.len() >= 6, "{}", skipped.len());
+        assert!(skipped.iter().all(|r| r.archived.is_none()), "not looked up is unknown, not unarchived");
+        assert!(!repos.iter().find(|r| r.name == "zz/most-used").unwrap().note.starts_with("not looked up"));
+        let gaps = c.gaps.into_inner().unwrap();
+        assert!(gaps.iter().any(|g| g.area == "Action repositories" && g.message.contains("were not looked up")), "{gaps:?}");
     }
 
     #[test]

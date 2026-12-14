@@ -99,11 +99,26 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   README links the same template, and the report's Coverage section links one when something
   could not be read for lack of a read permission. Only read permissions from a fixed list
   reach a link. Shipshape never sees or stores the token.
+- Report layout on phones and in the PDF: on a narrow screen each Actions inventory row stacks
+  with its column names instead of scrolling sideways, and in `report.pdf` the "Seen in the
+  wild" panel breaks between incidents instead of moving whole to the next page.
 - BP-004 also fails when force pushes are blocked but someone is exempt: the people, teams
   and apps a classic branch protection rule lets force push (read over GraphQL, kind and name
   only), or teams, apps and deploy keys a blocking ruleset lets bypass it at any time. Role-wide
   bypass stays with BP-005. A list that could not be read leaves the repository unknown, with
   a Coverage row.
+
+### Fixed
+
+- ACT-019 also lists a `gh run download` into the workspace followed by a command in the same
+  step that can run a file (not `cd`, `echo` or another `gh run` command), and a
+  `dawidd6/action-download-artifact` whose `allow_forks` is an expression or a block scalar (not
+  worked out, so listed rather than passed). The action reads `allow_forks` only when it
+  searches for a run, so with an explicit `run_id` the fork reasons are wider than what it does.
+  The advisory and action-repository lookups behind ACT-017, ACT-018 and the Actions inventory
+  are indexed by name instead of scanned per use, and a scan looks up at most 1000 action
+  repositories and the release tags of at most 100 pinned actions, listing the rest under
+  Coverage.
 
 ### Security
 
