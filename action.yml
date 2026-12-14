@@ -200,7 +200,8 @@ runs:
           [[ "$private" == false ]] && why="This repository is public" || why="Could not tell whether this repository is private, so it is treated as public"
           echo "$why: Shipshape uploads no artifacts, writes no job summary and prints no terminal summary (set allow-public: true to change that)."
           if [[ "$INPUT_SARIF" == true ]]; then
-            echo "::warning title=Shipshape::sarif is true, but no SARIF file is written in a public repository unless allow-public is true; the sarif-file output stays empty."
+            [[ "$private" == false ]] && where="in a public repository" || where="when the repository's visibility cannot be read"
+            echo "::warning title=Shipshape::sarif is true, but without allow-public: true no SARIF file is written $where; the sarif-file output stays empty."
           fi
         fi
         if [[ "$INPUT_BASELINE" == last-passing && "$share" == true ]]; then

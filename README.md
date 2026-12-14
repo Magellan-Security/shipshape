@@ -424,9 +424,14 @@ jobs:
 ```
 
 In a public repository the action writes no SARIF file unless `allow-public` is true, so the
-output is empty and the upload is skipped. When the action finds a baseline, it passes it to
-Shipshape, which then keeps the results it could not confirm in the file. The same file is also
-in the report artifact. Read how the results appear, below, before the first upload: every
+output is empty and the upload is skipped. `allow-public` also uploads the report artifact and
+writes the job summary, which anyone can read there, so code scanning from a public repository
+makes those public too; a private repository avoids that. When the action finds a baseline, it
+passes it to Shipshape, which then keeps the results it could not confirm in the file. With
+`baseline: last-passing` that baseline is the last passing run, not the previous run, so a
+result that only a failed run had, or one from before a `baseline: none` run, is not kept and
+can close as fixed when the next run cannot read its data. The same file is also in the report
+artifact. Read how the results appear, below, before the first upload: every
 result points at the workflow file that runs the action, and GitHub ignores the suppressions on
 accepted risks, so dismiss those alerts in GitHub as well.
 
