@@ -207,7 +207,9 @@ time the data was collected (`--out DIR` picks another):
   button opens the print dialog instead, which prints the whole report the same way: filters
   set on screen are cleared for the printout and put back afterwards.
 - `findings.json`: the same results for scripts and trend tracking. Its `format` field (now
-  `1`) changes when the layout does. `gaps` lists what could not be read (the Coverage
+  `1`) changes when the layout does. `version` is Shipshape's version and `commit` the Git
+  commit it was built from (`-dirty` when the source had uncommitted changes), or null for a
+  build without a Git checkout, such as the Docker image or the GitHub Action. `gaps` lists what could not be read (the Coverage
   section), and `hidden_repositories` is set when the token could not see every private
   repository (`count` is null when GitHub did not say how many) or, with `"verified": false`,
   when Shipshape could not confirm that it saw them all. `attack_paths` has the

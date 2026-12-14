@@ -34,6 +34,27 @@ use model::Snapshot;
 /// Files from 0.1.0 have no `format` field and count as 0.
 const FINDINGS_FORMAT: u32 = 1;
 
+/// The Git commit this binary was built from, set by `build.rs`: twelve hex digits, with
+/// `-dirty` when the source had uncommitted changes. None when the build had no Git checkout
+/// (a Docker build, a crate tarball, the GitHub Action) or no `git`.
+const COMMIT: Option<&str> = match option_env!("SHIPSHAPE_BUILD_COMMIT") {
+    Some(c) if !c.is_empty() => Some(c),
+    _ => None,
+};
+
+/// `--version` without the name: `0.1.0 (abc123def456)`, or `0.1.0` when the commit is unknown.
+fn version_text(version: &str, commit: Option<&str>) -> String {
+    match commit {
+        Some(c) => format!("{version} ({c})"),
+        None => version.to_string(),
+    }
+}
+
+fn long_version() -> &'static str {
+    static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| version_text(env!("CARGO_PKG_VERSION"), COMMIT))
+}
+
 /// Whether a character from a file or from GitHub is safe to print on a terminal:
 /// no control characters, no bidirectional overrides or isolates that would make the
 /// line read differently from what it says, no invisible zero-width characters that
@@ -72,7 +93,7 @@ fn error_line(err: &anyhow::Error) -> String {
 }
 
 #[derive(Parser)]
-#[command(name = "shipshape", version, about = "A read-only security audit of a GitHub organization, with a self-contained HTML report.")]
+#[command(name = "shipshape", version = long_version(), about = "A read-only security audit of a GitHub organization, with a self-contained HTML report.")]
 #[command(
     after_help = "Authentication: set SHIPSHAPE_TOKEN, GH_TOKEN or GITHUB_TOKEN, or sign in with the GitHub CLI (`gh auth login`).\n\
 With --api-url for GitHub Enterprise Server: SHIPSHAPE_TOKEN, GH_ENTERPRISE_TOKEN or GITHUB_ENTERPRISE_TOKEN, or `gh auth login --hostname HOST`; GH_TOKEN and GITHUB_TOKEN are only sent to github.com.\n\
@@ -573,6 +594,7 @@ fn findings_value(
         "tool": "shipshape",
         "format": FINDINGS_FORMAT,
         "version": env!("CARGO_PKG_VERSION"),
+        "commit": COMMIT,
         "organization": org,
         "collected_at": snap.collected_at,
         "plan": snap.org.get("plan"),
@@ -1220,6 +1242,12 @@ mod tests {
         let plain = findings_json(&snap, &audit, None, None);
         assert_eq!(plain["format"], 1);
         assert_eq!(plain["tool"], "shipshape");
+        assert_eq!(plain["version"], env!("CARGO_PKG_VERSION"));
+        // The build's commit, or null: never an empty string.
+        match COMMIT {
+            Some(c) => assert_eq!(plain["commit"], c),
+            None => assert!(plain["commit"].is_null()),
+        }
         assert_eq!(plain["organization"], "acme_fictional");
         assert!(plain["baseline"].is_null());
         assert_eq!(plain["findings"].as_array().unwrap().len(), audit.findings.len());
@@ -1228,6 +1256,21 @@ mod tests {
         let compared = findings_json(&snap, &audit, Some(&delta), None);
         assert_eq!(compared["baseline"]["since"], "2026-10-01T00:00:00Z");
         assert_eq!(compared["baseline"]["new"][0]["severity"], "high");
+    }
+
+    #[test]
+    fn the_version_names_the_commit_when_there_is_one() {
+        assert_eq!(version_text("0.1.0", Some("abc123def456")), "0.1.0 (abc123def456)");
+        assert_eq!(version_text("0.1.0", Some("abc123def456-dirty")), "0.1.0 (abc123def456-dirty)");
+        assert_eq!(version_text("0.1.0", None), "0.1.0");
+        // build.rs sets the variable to twelve or more hex digits, maybe with -dirty, or leaves it empty.
+        if let Some(c) = COMMIT {
+            let hash = c.strip_suffix("-dirty").unwrap_or(c);
+            assert!(hash.len() >= 12 && hash.bytes().all(|b| b.is_ascii_hexdigit()), "{c}");
+        }
+        assert_eq!(long_version(), version_text(env!("CARGO_PKG_VERSION"), COMMIT));
+        let err = Cli::try_parse_from(["shipshape", "--version"]).err().expect("--version stops parsing");
+        assert_eq!(err.to_string(), format!("shipshape {}\n", long_version()));
     }
 
     #[test]

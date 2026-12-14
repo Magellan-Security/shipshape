@@ -142,6 +142,12 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   name (it may be a branch), or no full release shares the tag's commit, the use stays "could
   not be assessed" with a Coverage row that says which. Tags are read for at most 100 actions in
   a scan (pins and short tags together), and Coverage says when the limit was reached.
+- `shipshape --version` names the Git commit Shipshape was built from, as in
+  `shipshape 0.1.0 (abc123def456)`, with `-dirty` when the source had uncommitted changes, and
+  `findings.json` has it as `commit`. Only a build inside Shipshape's own Git checkout has one
+  (`cargo install --git`, the Homebrew formula, a clone); the Docker image, the GitHub Action and
+  a build without `git` print plain `shipshape 0.1.0` and write `"commit": null`. The bug report
+  form and `SECURITY.md` ask for the whole `--version` line.
 
 ### Fixed
 

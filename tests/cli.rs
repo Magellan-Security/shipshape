@@ -189,3 +189,68 @@ mod token {
         assert!(stdout.contains("https://github.com/settings/personal-access-tokens/new?") && !stdout.contains("target_name"), "{stdout}");
     }
 }
+
+/// `--version` and findings.json name the commit the binary was built from, when it has one.
+mod version {
+    use std::process::{Command, Stdio};
+
+    /// The commit in `shipshape --version`, or None for a plain `shipshape 0.1.0`.
+    fn commit_in_version() -> Option<String> {
+        let out = Command::new(env!("CARGO_BIN_EXE_shipshape")).arg("--version").stdin(Stdio::null()).output().expect("run shipshape");
+        assert_eq!(out.status.code(), Some(0));
+        let stdout = String::from_utf8(out.stdout).expect("UTF-8");
+        let rest = stdout
+            .strip_suffix('\n')
+            .and_then(|s| s.strip_prefix(concat!("shipshape ", env!("CARGO_PKG_VERSION"))))
+            .unwrap_or_else(|| panic!("{stdout:?}"));
+        if rest.is_empty() {
+            return None;
+        }
+        let commit = rest.strip_prefix(" (").and_then(|s| s.strip_suffix(')')).unwrap_or_else(|| panic!("{stdout:?}"));
+        let hash = commit.strip_suffix("-dirty").unwrap_or(commit);
+        assert!(hash.len() >= 12 && hash.bytes().all(|b| b.is_ascii_hexdigit()), "{stdout:?}");
+        Some(commit.to_string())
+    }
+
+    #[test]
+    fn version_and_findings_name_the_same_commit() {
+        let commit = commit_in_version();
+        let out = std::env::temp_dir().join(format!("shipshape-version-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        let result = Command::new(env!("CARGO_BIN_EXE_shipshape"))
+            .args(["demo", "--no-open", "--no-pdf", "-q", "--out", out.to_str().unwrap()])
+            .env_remove("SHIPSHAPE_BROWSER")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run shipshape");
+        let findings = std::fs::read_to_string(out.join("findings.json"));
+        let _ = std::fs::remove_dir_all(&out);
+        assert_eq!(result.status.code(), Some(0), "{}", String::from_utf8_lossy(&result.stderr));
+        let findings: serde_json::Value = serde_json::from_str(&findings.expect("findings.json")).expect("JSON");
+        assert_eq!(findings["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(findings["commit"], serde_json::json!(commit));
+    }
+
+    /// Built in this repository's Git checkout with `git` at hand, the binary carries HEAD.
+    #[test]
+    fn a_build_in_a_git_checkout_has_its_commit() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        if !std::path::Path::new(root).join(".git").exists() {
+            return; // a source tree without Git: nothing to compare with
+        }
+        let Ok(git) = Command::new("git")
+            .args(["-C", root, "rev-parse", "--short=12", "HEAD"])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+        else {
+            return; // no git
+        };
+        if !git.status.success() {
+            return;
+        }
+        let head = String::from_utf8(git.stdout).expect("UTF-8").trim().to_string();
+        let commit = commit_in_version().expect("a commit in --version");
+        assert_eq!(commit.strip_suffix("-dirty").unwrap_or(&commit), head);
+    }
+}

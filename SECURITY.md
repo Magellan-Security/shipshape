@@ -14,7 +14,9 @@ see the report, and we can discuss and fix it there before anything is public.
 
 Please include:
 
-- the Shipshape version (`shipshape --version`) or commit, and your operating system;
+- the whole line `shipshape --version` prints (it names the commit when Shipshape was built
+  from a Git checkout; otherwise add the commit or ref you built from), and your operating
+  system;
 - what you did, what happened and what you expected;
 - the smallest input that shows it: a snippet of a workflow file, a crafted repository name or
   description, or a `snapshot.json` built for the purpose.

@@ -33,6 +33,7 @@ product: it should be clean, modern and readable by someone who is not a securit
 
 ```
 src/main.rs        CLI: scan, report, demo, checks, token
+build.rs           the Git commit for --version and findings.json (none without .git or git)
 src/github.rs      read-only API client (ureq)
 src/collect.rs     organization -> Snapshot; records what it could not read as gaps
 src/model.rs       the Snapshot types
