@@ -2035,8 +2035,10 @@ mod tests {
         for label in ["Used in", "Pinned to a commit", "Archived", "Advisories"] {
             assert_eq!(inventory.matches(&format!(r#"data-label="{label}""#)).count(), rows, "{label}");
         }
-        let phone = &CSS[CSS.find("@media screen and (max-width: 720px)").unwrap()..];
-        assert!(phone.contains("#actions-inventory td[data-label]::before { content: attr(data-label);"));
+        let phone = &CSS[CSS.find("@media screen and (max-width: 860px)").unwrap()..];
+        assert!(phone.contains("#actions-inventory td[data-label]::before {") && phone.contains("content: attr(data-label)"));
+        // Above the breakpoint the name stays on one line; the two queries must meet.
+        assert!(CSS.contains("@media (min-width: 861px) { #actions-inventory td.name > code"));
         // In print the incident panel may break between incidents, never inside one.
         let print = &CSS[CSS.find("@media print").unwrap()..];
         assert!(print.contains("#incidents { break-inside: auto;") && print.contains(".incidents > li { break-inside: avoid"));

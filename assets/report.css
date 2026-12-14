@@ -273,7 +273,7 @@ thead th[aria-sort="ascending"] button::after { content: "↑"; }
 thead th[aria-sort="descending"] button::after { content: "↓"; }
 td.detail { color: var(--ink-2); overflow-wrap: anywhere; }
 td.name { font-weight: 550; min-width: 150px; max-width: 340px; overflow-wrap: anywhere; }
-@media (min-width: 721px) { #actions-inventory td.name > code { white-space: nowrap; } }
+@media (min-width: 861px) { #actions-inventory td.name > code { white-space: nowrap; } }
 tr.dim td { color: var(--muted); }
 .body table { border: 1px solid var(--border); border-radius: 8px; border-collapse: separate; border-spacing: 0; overflow: hidden; }
 /* A rule above a row only when a visible row precedes it, so a hidden first row leaves no double border. */
@@ -335,13 +335,14 @@ footer details summary { cursor: pointer; }
   .top .when, .top .btn { order: 2; }
 }
 
-/* Phones, on screen only: five columns do not fit, so the table scrolled sideways with the
-   advisories out of view. Each action becomes a stacked row instead: the name across the top,
-   the short values two to a line with their column names above them (data-label; three to a
-   line would wrap "Pinned to a commit"), and the advisories across the bottom. The header stays as a row of sort buttons. The PDF keeps the
-   table. */
-@media screen and (max-width: 720px) {
-  #actions-inventory table, #actions-inventory tbody { display: block; }
+/* Phones, tablets and narrow windows, on screen only: below about 840px the five columns do not
+   fit, so the table scrolled sideways with the advisories out of view (860px leaves some margin).
+   Each action becomes a stacked row instead: the name across the top, the short values two to a
+   line with their column names above them (data-label; three to a line would wrap "Pinned to a
+   commit"), and the advisories across the bottom. The header stays as a row of sort buttons.
+   The PDF keeps the table. */
+@media screen and (max-width: 860px) {
+  #actions-inventory table, #actions-inventory thead, #actions-inventory tbody { display: block; }
   #actions-inventory thead tr { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; padding: 10px 14px; }
   #actions-inventory thead tr::before { content: "Sort by"; font-size: 12px; color: var(--muted); }
   #actions-inventory thead th { padding: 0; border: 0; background: none; }
