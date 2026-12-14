@@ -32,4 +32,6 @@ jobs:
       - name: The check list in docs/ is current
         run: cargo run --quiet --locked -- checks --markdown | diff - docs/checks.md
       - name: The demo report renders
-        run: cargo run --quiet --locked -- demo --no-open --quiet --out /tmp/demo
+        run: |
+          cargo run --quiet --locked -- demo --no-open --quiet --out /tmp/demo
+          sh site/build.sh target/debug/shipshape /tmp/site
