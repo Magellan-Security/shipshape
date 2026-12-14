@@ -37,6 +37,33 @@ jobs:
         run: |
           cargo run --quiet --locked -- demo --no-open --quiet --out /tmp/demo
           sh site/build.sh target/debug/shipshape /tmp/site
+      # Dependabot updates the pins in .github/workflows/ and action.yml, not the copies in
+      # README.md and examples/: each action must be pinned to one commit and version everywhere.
+      - name: Action pins in README.md and examples/ match the workflows
+        run: |
+          set -euo pipefail
+          grep -ohE 'uses: [A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}( # v[^ ]+)?' \
+              README.md examples/workflows/*.yml .github/workflows/*.yml action.yml \
+            | sed -E 's/^uses: //; s/ # / /' | sort -u \
+            | awk '{ split($1, a, "@"); n[a[1]]++; seen[a[1]] = seen[a[1]] " [" $0 "]" }
+                   END { bad = 0; for (k in n) if (n[k] > 1) { print "::error::" k " is pinned differently in README.md, examples/, .github/workflows/ or action.yml:" seen[k]; bad = 1 }; exit bad }'
+
+  # The oldest Rust that Cargo.toml says builds Shipshape, with the locked dependencies, so a
+  # dependency update that needs a newer Rust fails here instead of for users.
+  msrv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build with the rust-version in Cargo.toml
+        run: |
+          set -euo pipefail
+          msrv=$(sed -n 's/^rust-version = "\([0-9.]*\)"$/\1/p' Cargo.toml)
+          test -n "$msrv"
+          rustup toolchain install "$msrv" --profile minimal
+          cargo +"$msrv" build --locked
 
   # The image people build from the Git URL (see Install in README.md). Built and run
   # here only: no registry login, no push.
@@ -174,3 +201,66 @@ jobs:
           check "fail-on critical" "$GATE" "failure"
           # Composite outputs are expected to survive a failing step; check them when present.
           [[ "$GATE_CODE" == / ]] || check "fail-on critical" "$GATE_CODE" "2/fail-on"
+      # The "Build Shipshape" step run from a workspace whose rust-toolchain.toml names a
+      # toolchain directory with its own `cargo`. The step must build with the runner's Rust.
+      - name: The build ignores a rust-toolchain file in the workspace
+        run: |
+          set -euo pipefail
+          t="$(mktemp -d)"
+          mkdir -p "$t/ws/planted/bin" "$t/temp"
+          printf '#!/bin/sh\ntouch "%s/planted-ran"\nexit 1\n' "$t" >"$t/ws/planted/bin/cargo"
+          cp "$t/ws/planted/bin/cargo" "$t/ws/planted/bin/rustc"
+          chmod +x "$t/ws/planted/bin/cargo" "$t/ws/planted/bin/rustc"
+          printf '[toolchain]\npath = "%s/ws/planted"\n' "$t" >"$t/ws/rust-toolchain.toml"
+          # First, that the rustup proxy does pick the planted cargo in that directory.
+          (cd "$t/ws" && ! cargo --version)
+          test -e "$t/planted-ran" && rm "$t/planted-ran"
+          awk '/^    - name: Build Shipshape$/{f=1} f && /^    - name: / && !/Build Shipshape/{f=0} f && /^      run: \|$/{r=1; next} f && r' action.yml \
+            | sed 's/^        //' >"$t/build.sh"
+          (cd "$t/ws" && GITHUB_ACTION_PATH="$GITHUB_WORKSPACE" RUNNER_TEMP="$t/temp" bash "$t/build.sh")
+          test ! -e "$t/planted-ran"
+          test -x "$t/temp/shipshape/bin/shipshape"
+      # The "Find the baseline" step against a stand-in `gh` that serves two passing runs: a
+      # tag push whose tag is named like the default branch (head_branch is the tag) and a
+      # run on a commit of the default branch. Only the second may be used.
+      - name: The baseline comes from a commit on the default branch, not a tag of that name
+        env:
+          DIR: ${{ steps.first.outputs.report-dir }}
+        run: |
+          set -euo pipefail
+          t="$(mktemp -d)"
+          mkdir "$t/bin"
+          cp "$DIR/findings.json" "$t/findings.json"
+          (cd "$t" && zip -q baseline.zip findings.json)
+          cat >"$t/bin/gh" <<'STUB'
+          #!/usr/bin/env bash
+          echo "$*" >>"$STUB_DIR/calls.txt"
+          case "$*" in
+            *"/actions/workflows/"*"/runs"*)
+              printf '%s' '{"workflow_runs":[
+                {"id":2,"head_sha":"2222222222222222222222222222222222222222","conclusion":"success","head_branch":"main","event":"push","head_repository":{"full_name":"acme/scan"}},
+                {"id":1,"head_sha":"1111111111111111111111111111111111111111","conclusion":"success","head_branch":"main","event":"schedule","head_repository":{"full_name":"acme/scan"}}]}' ;;
+            *"compare/2222222222222222222222222222222222222222...main"*) echo diverged ;;
+            *"compare/1111111111111111111111111111111111111111...main"*) echo ahead ;;
+            *"/actions/runs/1/artifacts"*) echo '{"artifacts":[{"id":11,"name":"shipshape-report-baseline","expired":false,"created_at":"2026-01-01T00:00:00Z"}]}' ;;
+            *"/actions/runs/2/artifacts"*) echo '{"artifacts":[{"id":22,"name":"shipshape-report-baseline","expired":false,"created_at":"2026-01-02T00:00:00Z"}]}' ;;
+            *"/actions/artifacts/"*"/zip"*) cat "$STUB_DIR/baseline.zip" ;;
+            *) exit 1 ;;
+          esac
+          STUB
+          chmod +x "$t/bin/gh"
+          # The step's script: the `run: |` block of "Find the baseline", unindented.
+          awk '/^    - name: Find the baseline$/{f=1} f && /^    - name: / && !/Find the baseline/{f=0} f && /^      run: \|$/{r=1; next} f && r' action.yml \
+            | sed 's/^        //' >"$t/baseline.sh"
+          : >"$t/out.txt"
+          PATH="$t/bin:$PATH" STUB_DIR="$t" GITHUB_OUTPUT="$t/out.txt" GITHUB_REPOSITORY=acme/scan \
+            GITHUB_WORKFLOW_REF="acme/scan/.github/workflows/scan.yml@refs/heads/main" GITHUB_RUN_ID=3 \
+            INPUT_BASELINE=last-passing INPUT_ARTIFACT_NAME=shipshape-report INPUT_ORG= INPUT_DEMO=true \
+            SHARE=true DEFAULT_BRANCH=main GH_TOKEN=unused bash "$t/baseline.sh"
+          cat "$t/calls.txt"
+          grep -qx 'status=used' "$t/out.txt"
+          grep -q '^file=.*findings.json$' "$t/out.txt"
+          if grep -q 'runs/2/artifacts' "$t/calls.txt"; then
+            echo "::error::the tag run's artifacts were looked up"
+            exit 1
+          fi
