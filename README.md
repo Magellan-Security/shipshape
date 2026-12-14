@@ -488,12 +488,14 @@ mean there is none. The rules are in [docs/attack-paths.md](docs/attack-paths.md
 Each check carries a weight by severity (critical 10, high 6, medium 3, low 1, info 0). A
 check earns its weight times the share of what it looks at that was read and passed: a passing
 check read in full earns all of it, and what could not be read earns nothing, so a failing
-repository that becomes unreadable does not raise the score. Open-alert checks (SEC-001 to
-SEC-003) earn nothing while any alert is open.
+repository that becomes unreadable does not raise the score, and repositories the token cannot
+see lower it. Open-alert checks (SEC-001 to SEC-003) earn nothing while any alert is open.
 The score is earned over possible, as a percentage. A score of 100 means no weighted check
 (critical to low) is failing or only partly assessed; any one that is caps the score at 99.
 Checks that could not be assessed (nothing read, or half or more of what they look at unread) are
-left out: the share of checks assessed (`assessed_percent`) drops instead of the score. If less
+left out: the share of checks assessed (`assessed_percent`) drops instead of the score. So when
+more data goes missing and a partly assessed check crosses that line, it leaves the score and the
+score can rise; the report lists the check under "Could not be assessed", never as fixed. If less
 than half of the checks (by weight) could be assessed there is no score at all. Use it to track
 one organization over time. It is not a certification.
 

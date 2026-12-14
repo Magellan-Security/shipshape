@@ -1206,7 +1206,9 @@ pub fn run(snap: &Snapshot) -> Audit {
 /// Weighted share of assessed checks that pass. Checks that could not be
 /// assessed, or do not apply, are left out of both sides of the fraction. A check
 /// assessed on only part of what it looks at earns nothing for the unread part
-/// (`Finding::pass_fraction`), so data going missing never raises the score.
+/// (`Finding::pass_fraction`), so a failing repository that becomes unreadable does
+/// not raise the score. A check that becomes Unknown (half or more unread) leaves
+/// both sides, so in that case the score can still rise; the report says why.
 ///
 /// 100 is kept for "nothing failing, and everything read"; any failing or partly
 /// assessed weighted check caps the score at 99. Without the cap, partial credit on
