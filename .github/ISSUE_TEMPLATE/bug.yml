@@ -26,8 +26,11 @@ body:
     id: version
     attributes:
       label: Shipshape version
-      description: The output of `shipshape --version`, or the commit you built from.
-      placeholder: shipshape 0.1.0
+      description: >-
+        The whole line `shipshape --version` prints. A build from a Git checkout adds the commit
+        in brackets; for the Docker image or the GitHub Action, which print no commit, add the
+        commit you built from or the ref you pinned.
+      placeholder: shipshape 0.1.0 (abc123def456)
     validations:
       required: true
   - type: input

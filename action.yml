@@ -228,13 +228,16 @@ runs:
         # Cache key: what the build depends on. hashFiles() only sees the workspace, and the
         # action is checked out elsewhere, so hash here. The runner image (ImageOS on hosted
         # runners) and the C library version keep a binary built on a newer image from being
-        # restored on an older one, where it would not start.
+        # restored on an older one, where it would not start. The Git commit is left out: the
+        # runner downloads a remote action without .git, so its build has no commit (build.rs),
+        # and with `uses: ./` a restored build names the commit it was built from, which had the
+        # same sources.
         if command -v sha256sum >/dev/null; then sha=(sha256sum); else sha=(shasum -a 256); fi # macOS
         image="${ImageOS:-self-hosted}"
         [[ "$image" =~ ^[A-Za-z0-9._-]+$ ]] || image=other
         libc=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
         cd "$GITHUB_ACTION_PATH"
-        hash=$({ echo "libc=$libc"; "${sha[@]}" Cargo.lock Cargo.toml; find src assets -type f -print0 | LC_ALL=C sort -z | xargs -0 "${sha[@]}"; } | "${sha[@]}" | cut -c1-32)
+        hash=$({ echo "libc=$libc"; "${sha[@]}" Cargo.lock Cargo.toml build.rs; find src assets -type f -print0 | LC_ALL=C sort -z | xargs -0 "${sha[@]}"; } | "${sha[@]}" | cut -c1-32)
 
         report_dir=$(mktemp -d "$RUNNER_TEMP/shipshape-report.XXXXXX")
         {
