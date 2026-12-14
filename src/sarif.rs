@@ -9,7 +9,13 @@
 //! into a link and shows the first sentence as the alert's title, so every message starts
 //! with the check's own title, GitHub-sourced text has its control characters dropped and its
 //! square brackets turned into parentheses, and `message.markdown` is never written.
+//!
+//! A workflow check's item gives one result per place it was found: repeats on one line are
+//! one result with a count, an item lists at most [`PER_ITEM`] places and counts the rest in
+//! one more result, and a run stops at GitHub's limit of 25,000 results, keeping the most
+//! severe. What is left out is counted in the run's properties; findings.json has it all.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Value};
@@ -35,6 +41,12 @@ const ANCHOR_REGION: bool = false;
 /// GitHub shows the 5,000 most severe results of a run (and takes up to 25,000).
 const GITHUB_SHOWN: usize = 5_000;
 const GITHUB_LIMIT: usize = 25_000;
+
+/// The places of one item listed as their own results; the rest are counted in one more.
+const PER_ITEM: usize = 50;
+
+/// The run property that counts results left out to stay within [`GITHUB_LIMIT`].
+const OMITTED: &str = "shipshape/omitted-results";
 
 /// GitHub rejects uploads over 10 MB gzip-compressed. SARIF compresses well, so only a
 /// file far above that is likely to be refused.
@@ -204,6 +216,11 @@ struct Results<'a> {
     index: HashMap<&'static str, usize>,
     seen: HashSet<String>,
     out: Vec<Value>,
+    /// How many more results of each severity (by `Severity as usize`) fit within GitHub's
+    /// limit, or None for no limit. Coverage notes are not counted against it.
+    room: Option<[usize; 5]>,
+    /// Results left out because there was no room.
+    omitted: usize,
 }
 
 /// One place a result points at: a repository item, or a hit inside it.
@@ -214,6 +231,10 @@ struct Target<'a> {
     url: &'a str,
     detail: &'a str,
     hit: Option<(&'a Hit, usize)>,
+    /// How many times the hit occurs on its line (or in its file, for line 0).
+    count: usize,
+    /// With no hit: how many more places of the item are not listed as their own results.
+    more: usize,
     /// Appended to the message.
     suffix: &'a str,
 }
@@ -285,7 +306,22 @@ impl Results<'_> {
                 }
                 let place = if hit.line > 0 { format!("{repo}/{path}:{}", hit.line) } else { format!("{repo}/{path}:") };
                 let key = vec![id.to_string(), lower.0, lower.1, hit.path.clone(), hit_key(hit).to_string(), occurrence.to_string()];
-                (format!("{title}: {place} {what}"), key)
+                let times = match (t.count, hit.line) {
+                    (0 | 1, _) => String::new(),
+                    (n, 0) => format!(" ({n} times in this file)"),
+                    (n, _) => format!(" ({n} times on this line)"),
+                };
+                if t.count > 1 {
+                    props["shipshape/count"] = json!(t.count);
+                }
+                (format!("{title}: {place} {what}{times}"), key)
+            }
+            None if t.more > 0 => {
+                props["shipshape/more"] = json!(t.more);
+                let places = if t.more == 1 { "1 more place" } else { &format!("{} more places", t.more) };
+                let text =
+                    format!("{title}: {who}. {places} in workflow files, not listed as separate results; findings.json lists every one.");
+                (text, vec![id.to_string(), lower.0, lower.1, "more".to_string()])
             }
             None => {
                 let detail = plain(&clean(t.detail));
@@ -297,20 +333,85 @@ impl Results<'_> {
         self.push(id, level(sev), format!("{text}{}", t.suffix), &key, logical, props)
     }
 
-    /// One result per hit for a workflow check's item, else one for the item.
+    /// Whether one more result of this severity fits, counting it if so.
+    fn take(&mut self, sev: Severity) -> bool {
+        match self.room.as_mut().map(|room| &mut room[sev as usize]) {
+            None => true,
+            Some(0) => {
+                self.omitted += 1;
+                false
+            }
+            Some(n) => {
+                *n -= 1;
+                true
+            }
+        }
+    }
+
+    /// One result per place for a workflow check's item (see [`grouped`]), at most
+    /// [`PER_ITEM`] and one that counts the rest; else one for the item.
     fn items(&mut self, id: &str, title: &str, sev: Severity, t: Target, hits: &[Hit], extra: &dyn Fn(&mut Value)) {
         if hits.is_empty() {
-            extra(self.item(id, title, sev, &t));
+            if self.take(sev) {
+                extra(self.item(id, title, sev, &t));
+            }
             return;
         }
-        let mut count: HashMap<(&str, &str), usize> = HashMap::new();
-        for hit in hits {
-            let n = count.entry((hit.path.as_str(), hit_key(hit))).or_default();
-            let target = Target { hit: Some((hit, *n)), ..t };
+        let places = grouped(hits);
+        // The fingerprint counts repeats of a hit in its file by place, not by occurrence, so
+        // another copy on a line already listed moves no other result's fingerprint.
+        let mut occurrence: HashMap<(&str, &str), usize> = HashMap::new();
+        for &(hit, count) in places.iter().take(PER_ITEM) {
+            let n = occurrence.entry((hit.path.as_str(), hit_key(hit))).or_default();
+            let target = Target { hit: Some((hit, *n)), count, ..t };
             *n += 1;
+            if self.take(sev) {
+                extra(self.item(id, title, sev, &target));
+            }
+        }
+        if places.len() > PER_ITEM && self.take(sev) {
+            let target = Target { more: places.len() - PER_ITEM, ..t };
             extra(self.item(id, title, sev, &target));
         }
     }
+}
+
+/// An item's hits with one entry per place (path, line and what the hit is), in order of
+/// first appearance, each with how many times it occurs there.
+fn grouped(hits: &[Hit]) -> Vec<(&Hit, usize)> {
+    let mut at: HashMap<(&str, usize, &str), usize> = HashMap::new();
+    let mut out: Vec<(&Hit, usize)> = Vec::new();
+    for hit in hits {
+        match at.entry((hit.path.as_str(), hit.line, hit_key(hit))) {
+            Entry::Occupied(e) => out[*e.get()].1 += 1,
+            Entry::Vacant(e) => {
+                e.insert(out.len());
+                out.push((hit, 1));
+            }
+        }
+    }
+    out
+}
+
+/// How many results [`Results::items`] gives for an item with these hits.
+fn planned(hits: &[Hit]) -> usize {
+    if hits.is_empty() {
+        return 1;
+    }
+    let places = grouped(hits).len();
+    places.min(PER_ITEM) + usize::from(places > PER_ITEM)
+}
+
+/// How many results of each severity fit within `limit`, the most severe first, given how
+/// many each would have.
+fn room(wanted: [usize; 5], mut limit: usize) -> [usize; 5] {
+    let mut room = [0; 5];
+    for sev in Severity::ALL {
+        let i = sev as usize;
+        room[i] = wanted[i].min(limit);
+        limit -= room[i];
+    }
+    room
 }
 
 /// What a hit is, for its fingerprint: never its line, and not the context `what` mentions.
@@ -336,17 +437,34 @@ pub fn render(input: &Input) -> Value {
     rules.push(coverage_rule());
     let mut index: HashMap<&'static str, usize> = all.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
     index.insert(COVERAGE_RULE, all.len());
-    let mut results = Results { org: org.clone(), anchor, index, seen: HashSet::new(), out: Vec::new() };
+    let unconfirmed: Vec<(&Check, &crate::baseline::Change)> = delta
+        .map(|d| d.unconfirmed.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|c| all.iter().find(|k| k.id == c.id).map(|check| (check, c)))
+        .collect();
+    let coverage = audit.findings.iter().filter(|f| not_fully_assessed(f)).count() + usize::from(checks::hidden_repos(snap).is_some());
+    // Room under GitHub's limit, worked out before any result is built: the most severe
+    // results first, after the coverage notes, which are few and say what was not seen.
+    let mut wanted = [0usize; 5];
+    for f in audit.failed() {
+        wanted[f.severity as usize] += if f.items.is_empty() { 1 } else { f.items.iter().map(|i| planned(&i.hits)).sum() };
+    }
+    for (_, c) in &unconfirmed {
+        wanted[c.severity as usize] += planned(&c.hits);
+    }
+    let room = room(wanted, GITHUB_LIMIT.saturating_sub(coverage));
+    let mut results = Results { org: org.clone(), anchor, index, seen: HashSet::new(), out: Vec::new(), room: Some(room), omitted: 0 };
 
     for f in audit.failed() {
-        let org_setting = Target { repo: "", name: "", url: "", detail: &f.note, hit: None, suffix: "" };
+        let org_setting = Target { repo: "", name: "", url: "", detail: &f.note, hit: None, count: 1, more: 0, suffix: "" };
         if f.items.is_empty() {
             let accepted = suppression(acceptance, f.id, "", "");
             results.items(f.id, f.title, f.severity, org_setting, &[], &|r| set(r, "suppressions", accepted.clone()));
             continue;
         }
         for i in &f.items {
-            let t = Target { repo: &i.repo, name: &i.name, url: &i.url, detail: &i.detail, hit: None, suffix: "" };
+            let t = Target { repo: &i.repo, name: &i.name, url: &i.url, detail: &i.detail, hit: None, count: 1, more: 0, suffix: "" };
             let accepted = suppression(acceptance, f.id, &i.repo, &i.name);
             results.items(f.id, f.title, f.severity, t, &i.hits, &|r| set(r, "suppressions", accepted.clone()));
         }
@@ -355,10 +473,9 @@ pub fn render(input: &Input) -> Value {
     // Failing in the baseline and not confirmed either way now: without a result, GitHub
     // would close the alert as fixed. The baseline carries these forward run after run
     // while the data stays unreadable (see `baseline::parse`).
-    for c in delta.map(|d| d.unconfirmed.as_slice()).unwrap_or_default() {
-        let Some(check) = all.iter().find(|k| k.id == c.id) else { continue };
+    for (check, c) in unconfirmed {
         let suffix = " (not confirmed this run: data could not be read)";
-        let t = Target { repo: &c.repo, name: &c.name, url: &c.url, detail: &c.detail, hit: None, suffix };
+        let t = Target { repo: &c.repo, name: &c.name, url: &c.url, detail: &c.detail, hit: None, count: 1, more: 0, suffix };
         let status = |r: &mut Value| r["properties"]["shipshape-status"] = json!("not confirmed this run");
         results.items(check.id, check.title, c.severity, t, &c.hits, &status);
     }
@@ -379,7 +496,7 @@ pub fn render(input: &Input) -> Value {
     }
 
     // GitHub ignores these, other SARIF readers show them.
-    let notifications: Vec<Value> = snap
+    let mut notifications: Vec<Value> = snap
         .gaps
         .iter()
         .map(|g| {
@@ -387,8 +504,13 @@ pub fn render(input: &Input) -> Value {
             json!({"level": "warning", "message": {"text": format!("Not read: {}{place}: {}", clean(&g.area), clean(&g.message))}})
         })
         .collect();
+    let omitted = results.omitted;
+    if omitted > 0 {
+        let text = format!("{} less severe results were left out to stay within GitHub's limit of {GITHUB_LIMIT} results per run; findings.json lists every finding.", results.omitted);
+        notifications.push(json!({"level": "warning", "message": {"text": text}}));
+    }
 
-    json!({
+    let mut log = json!({
         "version": "2.1.0",
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "runs": [{
@@ -402,7 +524,11 @@ pub fn render(input: &Input) -> Value {
             "invocations": [{"executionSuccessful": true, "toolExecutionNotifications": notifications}],
             "results": results.out,
         }],
-    })
+    });
+    if omitted > 0 {
+        log["runs"][0]["properties"] = json!({ OMITTED: omitted });
+    }
+    log
 }
 
 fn set(result: &mut Value, key: &str, value: Option<Value>) {
@@ -420,6 +546,11 @@ fn not_fully_assessed(f: &Finding) -> bool {
 pub fn warnings(input: &Input, log: &Value, bytes: usize) -> Vec<String> {
     let mut out = Vec::new();
     let n = log["runs"][0]["results"].as_array().map_or(0, Vec::len);
+    if let Some(omitted) = log["runs"][0]["properties"][OMITTED].as_u64() {
+        out.push(format!(
+            "the SARIF file leaves out {omitted} less severe results to stay within GitHub code scanning's limit of {GITHUB_LIMIT} per run; findings.json lists them all"
+        ));
+    }
     if n > GITHUB_LIMIT {
         out.push(format!("the SARIF file has {n} results; GitHub code scanning rejects a run with more than {GITHUB_LIMIT}"));
     } else if n > GITHUB_SHOWN {
@@ -516,8 +647,16 @@ mod tests {
     fn a_line_moving_does_not_change_a_hit_fingerprint() {
         let hit = |line| Hit { path: ".github/workflows/ci.yml".into(), line, what: "`x`".into(), key: String::new() };
         let fp = |h: &Hit| {
-            let mut r = Results { org: "o".into(), anchor: DEFAULT_ANCHOR, index: HashMap::new(), seen: HashSet::new(), out: vec![] };
-            let t = Target { repo: "r", name: "r", url: "", detail: "", hit: None, suffix: "" };
+            let mut r = Results {
+                org: "o".into(),
+                anchor: DEFAULT_ANCHOR,
+                index: HashMap::new(),
+                seen: HashSet::new(),
+                out: vec![],
+                room: None,
+                omitted: 0,
+            };
+            let t = Target { repo: "r", name: "r", url: "", detail: "", hit: None, count: 1, more: 0, suffix: "" };
             r.items("ACT-002", "t", Severity::High, t, std::slice::from_ref(h), &|_| {});
             r.out[0]["partialFingerprints"]["primaryLocationLineHash"].clone()
         };
@@ -677,5 +816,96 @@ mod tests {
         assert_eq!(default_anchor(Some("acme/sec/.github/workflows/audit.yml@refs/heads/main")), ".github/workflows/audit.yml");
         assert_eq!(default_anchor(Some("garbage")), DEFAULT_ANCHOR);
         assert_eq!(default_anchor(None), DEFAULT_ANCHOR);
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+    use crate::checks::Item;
+
+    fn hit(line: usize, what: &str) -> Hit {
+        Hit { path: ".github/workflows/ci.yml".into(), line, what: what.into(), key: String::new() }
+    }
+
+    /// The demo audit with one failing workflow item per entry of `items`, each with those hits.
+    fn render_with(check: &str, items: Vec<Vec<Hit>>) -> (Value, usize) {
+        let snap = crate::demo::snapshot();
+        let mut audit = checks::run(&snap);
+        let f = audit.findings.iter_mut().find(|f| f.id == check).unwrap();
+        f.status = Status::Fail;
+        f.items = items
+            .into_iter()
+            .enumerate()
+            .map(|(n, hits)| Item { name: format!("repo{n}"), repo: format!("repo{n}"), hits, ..Default::default() })
+            .collect();
+        let log = render(&Input { snap: &snap, audit: &audit, anchor: DEFAULT_ANCHOR, delta: None, acceptance: None });
+        let coverage = audit.findings.iter().filter(|f| not_fully_assessed(f)).count() + usize::from(checks::hidden_repos(&snap).is_some());
+        (log, coverage)
+    }
+
+    fn of<'a>(log: &'a Value, check: &str) -> Vec<&'a Value> {
+        log["runs"][0]["results"].as_array().unwrap().iter().filter(|r| r["ruleId"] == check).collect()
+    }
+
+    #[test]
+    fn repeats_on_one_line_are_one_result_with_a_count() {
+        let expr = "`${{ github.event.issue.title }}`";
+        let (log, _) = render_with("ACT-002", vec![vec![hit(7, expr); 30_000]]);
+        let found = of(&log, "ACT-002");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["properties"]["shipshape/count"], json!(30_000));
+        assert!(found[0]["message"]["text"].as_str().unwrap().ends_with("(30000 times on this line)"), "{}", found[0]["message"]["text"]);
+    }
+
+    #[test]
+    fn an_item_lists_at_most_50_places_and_counts_the_rest() {
+        let (log, _) = render_with("ACT-002", vec![(1..=120).map(|l| hit(l, "`x`")).collect()]);
+        let found = of(&log, "ACT-002");
+        assert_eq!(found.len(), PER_ITEM + 1);
+        let more = found.last().unwrap();
+        assert_eq!(more["properties"]["shipshape/more"], json!(70));
+        assert!(more["message"]["text"].as_str().unwrap().contains("70 more places in workflow files"), "{}", more["message"]["text"]);
+        assert_eq!(found[PER_ITEM - 1]["properties"]["shipshape/line"], json!(50));
+    }
+
+    #[test]
+    fn another_copy_on_a_listed_line_moves_no_fingerprint() {
+        let fps = |hits: Vec<Hit>| -> Vec<Value> {
+            let (log, _) = render_with("ACT-002", vec![hits]);
+            of(&log, "ACT-002").iter().map(|r| r["partialFingerprints"]["primaryLocationLineHash"].clone()).collect()
+        };
+        let once = fps(vec![hit(10, "`x`"), hit(20, "`x`")]);
+        let thrice = fps(vec![hit(10, "`x`"), hit(10, "`x`"), hit(10, "`x`"), hit(20, "`x`")]);
+        assert_eq!(once.len(), 2);
+        assert_eq!(once, thrice);
+    }
+
+    #[test]
+    fn a_run_stops_at_githubs_limit_keeping_the_most_severe() {
+        // 600 items of 50 places: 30,000 High results wanted, and the demo's own besides.
+        let items: Vec<Vec<Hit>> = (0..600).map(|_| (1..=50).map(|l| hit(l, "`x`")).collect()).collect();
+        let (log, coverage) = render_with("ACT-002", items);
+        let results = log["runs"][0]["results"].as_array().unwrap();
+        assert_eq!(results.len(), GITHUB_LIMIT);
+        let omitted = log["runs"][0]["properties"][OMITTED].as_u64().unwrap() as usize;
+        assert!(omitted > 5_000, "{omitted}");
+        // Every Critical result and every coverage note stays; nothing less severe than High does.
+        let snap = crate::demo::snapshot();
+        let critical: HashSet<&str> = checks::all().iter().filter(|c| c.severity == Severity::Critical).map(|c| c.id).collect();
+        let (plain, _) = render_with("ACT-002", vec![]);
+        let count = |log: &Value| {
+            log["runs"][0]["results"].as_array().unwrap().iter().filter(|r| critical.contains(r["ruleId"].as_str().unwrap())).count()
+        };
+        assert!(count(&plain) > 0);
+        assert_eq!(count(&log), count(&plain));
+        assert_eq!(results.iter().filter(|r| r["ruleId"] == COVERAGE_RULE).count(), coverage);
+        let levels: HashSet<&str> = results.iter().filter(|r| r["ruleId"] != COVERAGE_RULE).map(|r| r["level"].as_str().unwrap()).collect();
+        assert_eq!(levels, HashSet::from(["error"]), "only Critical and High results fit");
+        let input_audit = checks::run(&snap);
+        let input = Input { snap: &snap, audit: &input_audit, anchor: DEFAULT_ANCHOR, delta: None, acceptance: None };
+        assert!(warnings(&input, &log, 0).iter().any(|w| w.contains(&format!("leaves out {omitted} less severe results"))));
+        assert_eq!(room([3, 10, 4, 0, 1], 12), [3, 9, 0, 0, 0]);
+        assert_eq!(room([3, 10, 4, 0, 1], 100), [3, 10, 4, 0, 1]);
     }
 }

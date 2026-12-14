@@ -3,7 +3,11 @@
 //! This is deliberately not a YAML parser. It follows indentation to know
 //! which job it is in and which lines are script, text or structure, and
 //! recognises what the checks need (`uses:` references, triggers, scripts,
-//! `permissions:`, job- and step-level `if:` fork guards). That keeps the
+//! `permissions:`, job- and step-level `if:` fork guards). A `uses:` reference
+//! is an action (`owner/repo@ref`), a Docker image, a local path (`./x`) or
+//! GitHub's self-repository form (`$/x`), which names no publisher or version.
+//! A document whose top-level keys are indented is read as if they were not
+//! (see [`dedent_root`]). That keeps the
 //! tool free of a YAML dependency. One-line flow collections (`steps: [ { uses: ... } ]`,
 //! `with: { ref: ... }`) are read, nested a few levels deep. A `*alias` of an
 //! anchored step, list of steps, `with:` mapping or one-line value counts as
@@ -23,6 +27,9 @@ use std::collections::{HashMap, HashSet};
 pub enum Uses {
     /// `./path` in the same repository.
     Local,
+    /// `$/path`: GitHub's self-repository reference to an action in this
+    /// repository. It names no publisher or version, so no check lists it.
+    SelfRepo,
     Docker {
         image: String,
         pinned: bool,
@@ -116,6 +123,7 @@ const UNTRUSTED: &[&str] = &[
     "github.event.pull_request.head.ref",
     "github.event.pull_request.head.label",
     "github.event.pull_request.head.repo.default_branch",
+    "github.event.pull_request.head.repo.description",
     "github.event.comment.body",
     "github.event.review.body",
     "github.event.review_comment.body",
@@ -133,6 +141,11 @@ const UNTRUSTED: &[&str] = &[
     "github.event.workflow_run.head_branch",
     "github.event.workflow_run.display_title",
     "github.event.workflow_run.head_commit.message",
+    "github.event.workflow_run.head_commit.author.email",
+    "github.event.workflow_run.head_commit.author.name",
+    "github.event.workflow_run.head_commit.committer.email",
+    "github.event.workflow_run.head_commit.committer.name",
+    "github.event.workflow_run.head_repository.description",
     "github.event.workflow_run.pull_requests",
     "github.head_ref",
 ];
@@ -273,6 +286,9 @@ enum Block {
     Repository,
     /// A folded or literal `path:` input of a step.
     Path,
+    /// A folded or literal `uses:` (`uses: >-` with the reference on the next
+    /// line), read at the line of its key.
+    Uses(usize),
     /// Any other multi-line value: text, not workflow structure.
     Opaque,
 }
@@ -648,6 +664,27 @@ pub fn json_style(text: &str) -> bool {
     text.trim_start_matches('\u{feff}').trim_start().starts_with('{')
 }
 
+/// The text with its top-level keys moved to the first column. A document may indent its root
+/// mapping (`---` then `  on:` and `  jobs:`), which is valid YAML that GitHub runs, while the
+/// readers here take a top-level key to start at column 0. The indentation of the first line
+/// with content (not blank, a comment, `---`, `...` or a `%` directive) is taken off every line
+/// indented at least that much, so line numbers stay the same. Unchanged when it is 0.
+pub fn dedent_root(text: &str) -> String {
+    let body = text.trim_start_matches('\u{feff}');
+    let spaces = |l: &str| l.len() - l.trim_start_matches(' ').len();
+    let content = |l: &&str| {
+        let t = l.trim();
+        !t.is_empty() && !t.starts_with('#') && !t.starts_with("---") && !t.starts_with("...") && !t.starts_with('%')
+    };
+    let base = body.lines().find(content).map_or(0, spaces);
+    if base == 0 {
+        return text.to_string();
+    }
+    let mut out = body.lines().map(|l| if spaces(l) >= base { &l[base..] } else { l }).collect::<Vec<_>>().join("\n");
+    out.push('\n');
+    out
+}
+
 pub fn analyze(text: &str) -> Analysis {
     let mut a = Analysis::default();
     let mut st = State::default();
@@ -670,6 +707,7 @@ pub fn analyze(text: &str) -> Analysis {
 
     // YAML breaks lines at CR, LF or CRLF.
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let text = dedent_root(&text);
     let text = text.as_str();
     let scalars = scalar_anchors(text);
     let lines: Vec<&str> = text.trim_start_matches('\u{feff}').lines().collect();
@@ -697,6 +735,12 @@ pub fn analyze(text: &str) -> Analysis {
                     Block::Repository => apply("repository", trimmed, line_no, &mut a, &mut st),
                     Block::Path if !trimmed.is_empty() => st.input("path", trimmed),
                     Block::Path => {}
+                    // A reference is one word, so its first line is all of it.
+                    Block::Uses(key_line) if !trimmed.is_empty() => {
+                        apply("uses", trimmed, key_line, &mut a, &mut st);
+                        block = Some((key_indent, Block::Opaque));
+                    }
+                    Block::Uses(_) => {}
                     Block::Opaque => {}
                 }
                 continue;
@@ -894,6 +938,8 @@ pub fn analyze(text: &str) -> Analysis {
                 Block::Repository
             } else if key == "path" && in_step && !in_env {
                 Block::Path
+            } else if key == "uses" && section == Section::Jobs && !in_env && !in_defaults {
+                Block::Uses(line_no)
             } else {
                 Block::Opaque
             };
@@ -1502,6 +1548,9 @@ fn parse_uses(value: &str) -> Option<Uses> {
     if v.starts_with("./") || v.starts_with("../") {
         return Some(Uses::Local);
     }
+    if v.starts_with("$/") {
+        return Some(Uses::SelfRepo);
+    }
     if let Some(image) = v.strip_prefix("docker://") {
         return Some(Uses::Docker { image: image.to_string(), pinned: image.contains("@sha256:") });
     }
@@ -1992,15 +2041,22 @@ fn gh_run_download(script: &str) -> Option<(usize, String)> {
     Some((at, dir))
 }
 
-/// False for a command that runs no file: `cd`, `echo`, `mkdir` and the like,
-/// and `gh run` (another `gh run download`, `gh run view`), with no `$( )` or
-/// backticks in it.
+/// False for a command that runs no file: `cd`, `echo`, `mkdir`, `sleep`, `test`
+/// and the like, a shell keyword alone (`done`, `fi`), and `gh run` (another
+/// `gh run download`, `gh run view`), with no `$( )` or backticks in it. A
+/// keyword that a command follows (`then ./run.sh`, `do make`) is looked past.
+/// `$(( ))` is arithmetic, not a command.
 fn runs_something(command: &str) -> bool {
-    const INERT: &[&str] = &["cd", "pushd", "popd", "echo", "printf", "mkdir", "ls", "true", "set", "exit"];
-    let mut words = command.split_whitespace();
+    const INERT: &[&str] = &[
+        "cd", "pushd", "popd", "echo", "printf", "mkdir", "ls", "true", "false", "set", "exit", "break", "continue", "sleep", "rm", ":",
+        "test", "[", "[[", "wait", "done", "fi", "esac", "}", "for",
+    ];
+    const LEADING: &[&str] = &["then", "do", "else", "elif", "if", "while", "until", "!", "{"];
+    let mut words = command.split_whitespace().skip_while(|w| LEADING.contains(w));
     let first = words.next().unwrap_or("");
-    let inert = INERT.contains(&first) || (first == "gh" && words.next() == Some("run"));
-    !inert || command.contains("$(") || command.contains('`')
+    let inert = first.is_empty() || INERT.contains(&first) || (first == "gh" && words.next() == Some("run"));
+    let substitutes = command.match_indices("$(").any(|(i, _)| !command[i + 2..].starts_with('('));
+    !inert || substitutes || command.contains('`')
 }
 
 /// True for `cd`/`pushd` into the runner's temporary directory.
@@ -4050,5 +4106,122 @@ mod artifact_tests {
         let start = std::time::Instant::now();
         assert_eq!(analyze(&text).artifact_downloads.len(), 20_000);
         assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    }
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+    use crate::checks::{self, Status};
+    use crate::model::WorkflowFile;
+
+    const FLAT: &str = "on:\n  pull_request_target:\njobs:\n  a:\n    permissions:\n      contents: read\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n      - run: make\n";
+
+    /// FLAT as one YAML document whose root mapping is indented by two spaces.
+    fn indented() -> String {
+        std::iter::once("---\n".to_string()).chain(FLAT.lines().map(|l| format!("  {l}\n"))).collect()
+    }
+
+    #[test]
+    fn an_indented_root_mapping_reads_like_a_flush_one() {
+        let text = indented();
+        let a = analyze(&text);
+        assert_eq!(a.privileged_triggers, ["pull_request_target"]);
+        assert_eq!(a.pr_head_checkouts, [12]);
+        assert!(a.has_permissions);
+        // `paths::jobs::read` reads the same text: its own test.
+        // A BOM, CRLF, comments and a directive before the first key change nothing.
+        let noisy = format!("\u{feff}%YAML 1.2\r\n# header\r\n{}", text.replace('\n', "\r\n"));
+        let a = analyze(&noisy);
+        assert_eq!(
+            (a.privileged_triggers.clone(), a.pr_head_checkouts.clone(), a.has_permissions),
+            (vec!["pull_request_target"], vec![14], true)
+        );
+        // Lines keep their numbers, and a flush file is returned as it is.
+        assert_eq!(dedent_root("---\n  on: push\n  jobs:\n").lines().collect::<Vec<_>>(), ["---", "on: push", "jobs:"]);
+        assert_eq!(dedent_root(FLAT), FLAT);
+    }
+
+    #[test]
+    fn an_indented_workflow_fails_act001_and_declares_permissions() {
+        let mut snap = crate::demo::snapshot();
+        let web = snap.repos.iter_mut().find(|r| r.name == "web-app").unwrap();
+        web.workflows = Some(vec![WorkflowFile { path: ".github/workflows/x.yml".into(), text: indented() }]);
+        let audit = checks::run(&snap);
+        let find = |id: &str| audit.findings.iter().find(|f| f.id == id).unwrap();
+        let act001 = find("ACT-001");
+        assert_eq!(act001.status, Status::Fail);
+        let item = act001.items.iter().find(|i| i.repo == "web-app").expect("web-app is listed");
+        assert!(item.detail.starts_with("x.yml:12 "), "{}", item.detail);
+        assert!(!find("ACT-009").items.iter().any(|i| i.repo == "web-app"), "x.yml declares permissions");
+    }
+
+    #[test]
+    fn shell_keywords_and_builtins_run_nothing() {
+        let same = |text: &str| analyze(text).artifact_downloads.iter().map(|d| (d.line, d.runs_at, d.same_step)).collect::<Vec<_>>();
+        let retry = "on: workflow_run\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n      - run: |\n          for attempt in 1 2 3; do\n            gh run download 1 --dir out && break\n            sleep $((attempt * 5))\n          done\n";
+        assert!(same(retry).is_empty(), "{:?}", same(retry));
+        let check = "on: workflow_run\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n      - run: if gh run download 1 --dir out; then echo ok; fi\n";
+        assert!(same(check).is_empty(), "{:?}", same(check));
+        // What follows a keyword still runs, and so does a command substitution.
+        for run in [
+            "if gh run download 1 --dir out; then ./out/run.sh; fi",
+            "gh run download 1 && rm -rf $(./out/x)",
+            "gh run download 1; while true; do make; done",
+        ] {
+            let text = format!("on: workflow_run\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n      - run: {run}\n");
+            assert_eq!(same(&text), [(6, 6, true)], "{run}");
+        }
+        assert!(!runs_something("sleep $((n * 2))") && runs_something("sleep $( (./x) )"));
+        assert!(!runs_something("[[ -f out/x ]]") && !runs_something("then :") && runs_something("do ./build"));
+    }
+
+    #[test]
+    fn workflow_run_and_head_repository_text_is_untrusted() {
+        for (on, expr) in [
+            ("workflow_run", "github.event.workflow_run.head_commit.author.name"),
+            ("workflow_run", "github.event.workflow_run.head_commit.author.email"),
+            ("workflow_run", "github.event.workflow_run.head_commit.committer.name"),
+            ("workflow_run", "github.event.workflow_run.head_commit.committer.email"),
+            ("workflow_run", "github.event.workflow_run.head_repository.description"),
+            ("pull_request_target", "github.event.pull_request.head.repo.description"),
+        ] {
+            let a = analyze(&format!("on:\n  {on}:\njobs:\n  a:\n    steps:\n      - run: echo \"${{{{ {expr} }}}}\"\n"));
+            assert_eq!(a.injections, [(6, expr.to_string())], "{expr}");
+        }
+    }
+
+    #[test]
+    fn a_self_repository_action_is_read_and_runs_after_a_download() {
+        let text = |uses: &str| {
+            format!("on: workflow_run\njobs:\n  a:\n    steps:\n      - run: echo\n      - uses: actions/download-artifact@v4\n        with:\n          run-id: ${{{{ github.event.workflow_run.id }}}}\n          github-token: ${{{{ github.token }}}}\n      - uses: {uses}\n")
+        };
+        let found = |t: &str| analyze(t).artifact_downloads.iter().map(|d| (d.line, d.runs_at)).collect::<Vec<_>>();
+        assert_eq!(found(&text("./x")), [(6, 10)]);
+        assert_eq!(found(&text("$/x")), [(6, 10)]);
+        assert_eq!(analyze(&text("$/.github/actions/x")).uses.last(), Some(&(10, Uses::SelfRepo)));
+        // ACT-004, ACT-017 and ACT-018 look at published actions only.
+        assert!(!matches!(parse_uses("$/x"), Some(Uses::Action { .. } | Uses::Docker { .. })));
+    }
+
+    #[test]
+    fn a_folded_uses_is_read_at_its_key() {
+        let a = analyze(
+            "on: push\njobs:\n  a:\n    steps:\n      - uses: >-\n          some-org_fictional/tool@v1\n        with:\n          x: y\n",
+        );
+        assert_eq!(
+            a.uses,
+            [(
+                5,
+                Uses::Action {
+                    owner: "some-org_fictional".into(),
+                    name: "some-org_fictional/tool".into(),
+                    reference: "v1".into(),
+                    pinned: false
+                }
+            )]
+        );
+        let checkout = analyze("on: pull_request_target\njobs:\n  a:\n    steps:\n      - uses: |\n          actions/checkout@v4\n        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n");
+        assert_eq!(checkout.pr_head_checkouts, [8]);
     }
 }

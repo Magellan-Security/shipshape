@@ -129,10 +129,34 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   are indexed by name instead of scanned per use, and a scan looks up at most 1000 action
   repositories and the release tags of at most 100 pinned actions, listing the rest under
   Coverage.
+- Workflow files whose top-level keys are indented (`---`, then `  on:` and `  jobs:`), which
+  GitHub runs, are read like any other. Before, ACT-001 passed a `pull_request_target`
+  workflow of that shape that checks out the pull request, ACT-009 said it had no
+  `permissions:`, and attack paths could not place its jobs.
+- Workflow reading: `uses: >-` with the reference on the next line is read; GitHub's `$/path`
+  self-repository actions count as a step that runs an action for ACT-019 (ACT-004, ACT-017 and
+  ACT-018 do not list them); the literal labels beside an expression in `runs-on:` count, so
+  `[self-hosted, "job-${{ github.run_id }}"]` is a self-hosted runner for attack paths; and a
+  `- cron:` written level with `schedule:` is no longer taken for an event.
+- ACT-002 also treats a workflow run's head commit author and committer names and emails, and
+  the head repository's description (of a workflow run or a pull request), as text an outside
+  contributor controls. ACT-019 no longer counts shell keywords and builtins (`done`, `fi`,
+  `break`, `sleep`, `test`, `[`) or `$(( ))` arithmetic as running something after a
+  `gh run download`; a command after `then` or `do` still counts.
+- SARIF size: repeats of one hit on one line are one result with a count, an item lists at most
+  50 places plus one result that counts the rest, and a run stops at GitHub's limit of 25,000
+  results, keeping the most severe. What was left out is counted in the run's properties, in a
+  notification and in a terminal warning; `findings.json` still lists everything.
+- `--accept` looks each entry up in an index of the finding's items instead of comparing it
+  with every item, so thousands of entries on a large organization no longer slow a run.
 
 ### Security
 
 - Report files are written owner-only (`0700` directory, `0600` files).
+- `findings.csv` replaces control and bidirectional characters from GitHub data (a workflow
+  file name, an alert title, a branch name) with U+FFFD, keeping line breaks, so showing the
+  file in a terminal cannot run escape sequences such as a clipboard write or hidden text. A
+  formula behind leading spaces is neutralised too.
 - Everything from GitHub is escaped in the report, and the page carries a strict
   Content-Security-Policy. Spreadsheet formulas in `findings.csv` are neutralised.
 - Tokens are never taken on the command line, and `GH_TOKEN`/`GITHUB_TOKEN` are only sent to
