@@ -87,6 +87,10 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   suppression, and with `--baseline` items that could not be confirmed keep their results. In
   `findings.json`, an item of a workflow check lists every place it was found as `hits`, and
   what a run could not confirm counts as failing when its file is the next `--baseline`.
+- A composite GitHub Action (`action.yml`): builds Shipshape at the pinned commit, scans with a
+  token only the scan step sees, and with `baseline: last-passing` fails only on what is new or
+  worse than in the last passing run. Uploads nothing in a public repository unless
+  `allow-public` is set. Example in `examples/workflows/shipshape-weekly.yml`.
 
 ### Security
 

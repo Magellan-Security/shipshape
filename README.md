@@ -275,39 +275,103 @@ or the repository name as `item`) match nothing after upgrading; use the new nam
 
 ### In GitHub Actions
 
-`--summary-md FILE` appends a short Markdown summary to `FILE`: the score, what changed since
-`--baseline`, how many risks are accepted, failing checks by severity and the first 15 failing
-checks with how many items each affects, each linked to its section in `docs/checks.md`. It is
-only written when you ask for it. Job summaries can be read by anyone who can see the workflow
-run. Shipshape leaves out the names of repositories and people, but the score and failing checks
-are there, so use it in private repositories.
-
-The steps below build Shipshape on the runner (GitHub's Ubuntu runners come with Rust). Replace
-`FULL_COMMIT_SHA` with the 40-character SHA of the Shipshape commit you want to run: a pinned
-commit does not change under you, and the token is only given to the step that scans. The
-steps also assume that `baseline/findings.json` is the `findings.json` of an earlier run, for example
-downloaded from that run's `shipshape-report` artifact.
+Shipshape is also a GitHub Action. It builds Shipshape at the commit you pin, scans with a
+token that only the scan step sees, writes the job summary and uploads the report. With the
+default `baseline: last-passing` it compares each run with the last run of the same workflow
+that passed, so `fail-on-new` fails only on what is new or worse. There is no state to manage
+and Code Scanning is not required. A full weekly workflow is in
+[`examples/workflows/shipshape-weekly.yml`](examples/workflows/shipshape-weekly.yml).
 
 ```yaml
+permissions:
+  contents: read
+  actions: read # to find the last passing run and download its baseline
+
 steps:
-  - name: Install Shipshape
-    run: >
-      cargo install --locked
-      --git https://github.com/Magellan-Security/shipshape --rev FULL_COMMIT_SHA
-  - name: Shipshape
-    env:
-      SHIPSHAPE_TOKEN: ${{ secrets.SHIPSHAPE_TOKEN }}
-    run: >
-      shipshape scan your-org --out shipshape-reports/latest
-      --baseline baseline/findings.json --fail-on-new high
-      --summary-md "$GITHUB_STEP_SUMMARY"
-  - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-    if: always()
+  - uses: Magellan-Security/shipshape@FULL_COMMIT_SHA
     with:
-      name: shipshape-report
-      path: shipshape-reports/
-      retention-days: 14
+      organization: your-org
+      token: ${{ secrets.SHIPSHAPE_TOKEN }}
+      fail-on-new: high
 ```
+
+- **Pin a commit.** Shipshape has no tags or releases yet, so replace `FULL_COMMIT_SHA` with a
+  40-character commit SHA, for example the current one on `main`:
+  `gh api repos/Magellan-Security/shipshape/commits/main --jq .sha`. A pinned commit does not
+  change under you. Dependabot cannot suggest a newer one until there are tags, so update the
+  SHA by hand for now.
+- **The token** is a separate secret (see [Authentication](#authentication)). The workflow's own
+  `GITHUB_TOKEN` cannot read an organization, so the action never uses it for the scan; it uses
+  `github-token` (by default the workflow's token) only to check whether the repository is
+  public and to find and download the baseline.
+- **Use a private repository.** Anyone who can read a workflow run can read its job summary and
+  artifacts, and `findings.json` names repositories and what fails in them. In a public
+  repository the action uploads nothing, writes no job summary, prints no terminal summary
+  and keeps no baseline, unless you set `allow-public: true`. A `baseline` you give as a path
+  is still used.
+- **The baseline.** A finding at or above `fail-on-new` that is new or worse fails the run, and
+  a failed run is never a baseline, so the same finding fails the next run too:
+  - A **new** item keeps failing until it is fixed or listed in an `accept` file. An item
+    accepted while it was new is in the next baseline, so it does not fail as new when the
+    acceptance expires.
+  - A **worse** item (more open alerts, a higher severity) keeps failing until it is back at
+    its level in the baseline. An `accept` entry does not stop it: the entry covers what was
+    reviewed, and the change since then was not.
+  - To start again from where things are now, run the workflow once with `baseline: none`. That
+    run is not compared, so it passes unless `fail-on` trips, and it becomes the next baseline.
+    The example workflow has a `reset-baseline` option for this when you run it by hand.
+
+  If no baseline can be used (the first run, an expired artifact, a file for another
+  organization, from a newer Shipshape or one Shipshape cannot read), the log says
+  `no baseline: <reason>`, the run is not compared and `fail-on-new` is not applied; if that
+  run passes, it becomes the next baseline. `fail-on` applies to everything, with or without a
+  baseline.
+- **One artifact name per organization.** An artifact name can be uploaded only once in a
+  workflow run, and the baseline is found by name. If a matrix or several steps scan more than
+  one organization, give each its own `artifact-name`.
+- **Keep artifacts longer than the schedule.** The baseline is an artifact of the last passing
+  run, kept `retention-days` (30 by default). Keep it longer than the time between runs.
+- **Scheduled workflows stop.** In a public repository, GitHub disables scheduled workflows after
+  60 days without activity in the repository.
+- **Build time.** The first run builds Shipshape, which takes a few minutes on GitHub's hosted
+  runners. Later runs restore the build from the Actions cache, which GitHub clears after 7 days
+  without use. Hosted Linux and macOS runners have Rust; a self-hosted runner needs Rust, `jq`,
+  `unzip` and the GitHub CLI.
+- **github.com only.** The action does not take an API URL, so it cannot scan GitHub
+  Enterprise Server. Run the `shipshape` command with `--api-url` there instead.
+
+| Input | Default | What it does |
+| --- | --- | --- |
+| `organization` | | Organization login to scan. Required unless `demo` is true. |
+| `token` | | Token that can read the organization, e.g. `secrets.SHIPSHAPE_TOKEN`. Required unless `demo` is true. |
+| `fail-on` | | Fail if any check at this severity or above fails. |
+| `fail-on-new` | | Fail if something at this severity or above is new or worse than in the baseline. |
+| `fail-on-unknown` | `false` | Fail if anything could not be assessed. |
+| `accept` | | Path to an accept file. |
+| `repo` | | Only these repositories, separated by spaces or commas. |
+| `baseline` | `last-passing` | `last-passing`, a path to a `findings.json`, or `none`. |
+| `artifact-name` | `shipshape-report` | Report artifact name; the baseline is uploaded as `<name>-baseline`. |
+| `retention-days` | `30` | How long to keep both artifacts. |
+| `allow-public` | `false` | In a public repository, upload and summarise anyway. |
+| `summary` | `true` | Write the job summary. |
+| `demo` | `false` | Use the fictional demo organization; needs no token. |
+| `github-token` | `github.token` | Used only to check visibility and to find and download the baseline. |
+
+| Output | What it holds |
+| --- | --- |
+| `score`, `grade`, `assessed-percent` | The score out of 100, the grade (A to F) and the share of checks assessed. |
+| `new`, `worse`, `fixed` | Counts since the baseline; empty when there was no baseline. |
+| `exit-code`, `exit-reason` | Shipshape's exit status and `ok`, `error`, `fail-on`, `fail-on-unknown` or `usage`. |
+| `baseline-status` | `none`, `used` or `skipped:<reason>`. |
+| `report-dir` | The directory with `report.html`, `findings.json` and `findings.csv`. |
+
+The action fails the step with Shipshape's exit status after the summary and uploads.
+
+Outside the action, `--summary-md FILE` appends a short Markdown summary to `FILE`: the score,
+what changed since `--baseline`, how many risks are accepted, failing checks by severity and the
+first 15 failing checks with how many items each affects, each linked to its section in
+`docs/checks.md`. It is only written when you ask for it. Shipshape leaves out the names of
+repositories and people, but the score and failing checks are there.
 
 ### GitHub code scanning
 
@@ -334,7 +398,10 @@ permissions:
   security-events: write  # upload code scanning results
   actions: read           # only needed in a private repository
 steps:
-  # Install Shipshape as in the steps above, then:
+  - name: Install Shipshape
+    run: >
+      cargo install --locked
+      --git https://github.com/Magellan-Security/shipshape --rev FULL_COMMIT_SHA
   - name: Shipshape
     env:
       SHIPSHAPE_TOKEN: ${{ secrets.SHIPSHAPE_TOKEN }}
@@ -347,6 +414,10 @@ steps:
     with:
       sarif_file: shipshape.sarif
 ```
+
+The action above does not write SARIF yet, so these steps run the `shipshape` command
+directly: `FULL_COMMIT_SHA` is the commit to build, and `baseline/findings.json` is the
+`findings.json` of an earlier run, for example downloaded from that run's artifact.
 
 How the results appear:
 

@@ -887,6 +887,13 @@ mod tests {
     }
 
     #[test]
+    fn the_action_expects_the_demo_organization_in_a_demo_baseline() {
+        let login = snapshot().org["login"].as_str().unwrap().to_ascii_lowercase();
+        let action = include_str!("../action.yml");
+        assert!(action.contains(&format!("then expect={login}; else")), "action.yml must expect {login} as a demo baseline's organization");
+    }
+
+    #[test]
     fn shipshape_s_own_workflows_pass_its_workflow_checks() {
         let ours = [("ci.yml", include_str!("../.github/workflows/ci.yml")), ("pages.yml", include_str!("../.github/workflows/pages.yml"))];
         for (path, text) in ours {
@@ -895,7 +902,9 @@ mod tests {
             assert!(a.injections.is_empty() && a.privileged_triggers.is_empty(), "{path}: {:?}", a.injections);
             assert!(!a.uses.is_empty(), "{path}");
             for (line, uses) in &a.uses {
-                assert!(matches!(uses, crate::workflows::Uses::Action { pinned: true, .. }), "{path}:{line} {uses:?}");
+                // `uses: ./` is the action in this repository (action.yml), tested at the same commit.
+                let ok = matches!(uses, crate::workflows::Uses::Action { pinned: true, .. } | crate::workflows::Uses::Local);
+                assert!(ok, "{path}:{line} {uses:?}");
             }
         }
     }

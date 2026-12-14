@@ -59,3 +59,101 @@ jobs:
           docker run --rm --user "$(id -u):$(id -g)" -v "$out:/out" shipshape demo --no-pdf --quiet
           test -s "$out"/shipshape-reports/acme_fictional-*/report.html
           test -s "$out"/shipshape-reports/acme_fictional-*/findings.json
+
+  # The composite action in action.yml, on the fictional demo organization only: never a
+  # real scan, so no token is needed.
+  action:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: action.yml keeps expressions out of run blocks and the token in one step
+        run: |
+          set -euo pipefail
+          expr='$''{{'
+          # The body of every `run:` block (also `- run:`): the lines indented deeper than its key.
+          bodies=$(awk '/^ *(- )?run:( |$)/{ind=index($0,"run:"); inrun=1; print; next} inrun { if ($0 ~ /^ *$/) {print; next}; if (match($0,/[^ ]/) > ind) {print; next}; inrun=0 }' action.yml)
+          if grep -nF "$expr" <<<"$bodies"; then
+            echo "::error file=action.yml::an expression inside a run block; pass it through env: instead"
+            exit 1
+          fi
+          test "$(grep -c '^ *SHIPSHAPE_TOKEN: [$]{{ inputs.token }}$' action.yml)" = 1
+          test "$(grep -c 'inputs\.token' action.yml)" = 2 # the scan step's env, and whether it is empty
+          format=$(sed -n 's/^const FINDINGS_FORMAT: u32 = \([0-9]*\);$/\1/p' src/main.rs)
+          grep -q "^ *SUPPORTED_FORMAT=$format\$" action.yml
+      - name: Demo run
+        id: first
+        uses: ./
+        with:
+          demo: true
+          baseline: none
+          # This repository is public. The demo organization is fictional, so its summary and
+          # report may be public too, and this exercises the upload and summary steps.
+          allow-public: true
+          artifact-name: shipshape-action-demo
+      # allow-public stays false from here on: nothing more is uploaded or summarised.
+      - name: Demo run with the first run as the baseline
+        id: second
+        uses: ./
+        with:
+          demo: true
+          baseline: ${{ steps.first.outputs.report-dir }}/findings.json
+          fail-on-new: low
+          artifact-name: shipshape-action-second
+      - name: Make a baseline for another organization, and one Shipshape cannot read
+        env:
+          DIR: ${{ steps.first.outputs.report-dir }}
+        run: |
+          jq '.organization = "another-org"' "$DIR/findings.json" >"$RUNNER_TEMP/other-org.json"
+          jq '.findings[0] |= del(.id)' "$DIR/findings.json" >"$RUNNER_TEMP/unreadable.json"
+      - name: Demo run with that baseline
+        id: third
+        uses: ./
+        with:
+          demo: true
+          baseline: ${{ runner.temp }}/other-org.json
+          fail-on-new: low
+          artifact-name: shipshape-action-third
+      - name: Demo run with the unreadable baseline
+        id: fourth
+        uses: ./
+        with:
+          demo: true
+          baseline: ${{ runner.temp }}/unreadable.json
+          fail-on-new: low
+          artifact-name: shipshape-action-fourth
+      - name: Demo run that trips fail-on
+        id: gate
+        continue-on-error: true
+        uses: ./
+        with:
+          demo: true
+          baseline: none
+          fail-on: critical
+          artifact-name: shipshape-action-gate
+      - name: Check the outputs
+        env:
+          SCORE: ${{ steps.first.outputs.score }}
+          GRADE: ${{ steps.first.outputs.grade }}
+          ASSESSED: ${{ steps.first.outputs.assessed-percent }}
+          FIRST: ${{ steps.first.outputs.exit-code }}/${{ steps.first.outputs.exit-reason }}/${{ steps.first.outputs.baseline-status }}/${{ steps.first.outputs.new }}
+          DIR: ${{ steps.first.outputs.report-dir }}
+          SECOND: ${{ steps.second.outputs.exit-code }}/${{ steps.second.outputs.baseline-status }}/${{ steps.second.outputs.new }}/${{ steps.second.outputs.worse }}
+          THIRD: ${{ steps.third.outputs.exit-code }}/${{ steps.third.outputs.baseline-status }}/${{ steps.third.outputs.new }}
+          FOURTH: ${{ steps.fourth.outputs.exit-code }}/${{ steps.fourth.outputs.baseline-status }}/${{ steps.fourth.outputs.new }}
+          GATE: ${{ steps.gate.outcome }}
+          GATE_CODE: ${{ steps.gate.outputs.exit-code }}/${{ steps.gate.outputs.exit-reason }}
+        run: |
+          set -euo pipefail
+          check() { if [[ "$2" != "$3" ]]; then echo "::error::$1: got '$2', want '$3'"; exit 1; fi; }
+          [[ "$SCORE" =~ ^[0-9]+$ && "$ASSESSED" =~ ^[0-9]+$ && "$GRADE" =~ ^[A-F]$ ]] || { echo "::error::score '$SCORE', grade '$GRADE', assessed '$ASSESSED'"; exit 1; }
+          test -s "$DIR/report.html" && test -s "$DIR/findings.json"
+          check "first run" "$FIRST" "0/ok/none/"
+          check "second run" "$SECOND" "0/used/0/0"
+          check "another organization's baseline" "$THIRD" "0/skipped:wrong-organization/"
+          check "unreadable baseline" "$FOURTH" "0/skipped:unreadable/"
+          check "fail-on critical" "$GATE" "failure"
+          # Composite outputs are expected to survive a failing step; check them when present.
+          [[ "$GATE_CODE" == / ]] || check "fail-on critical" "$GATE_CODE" "2/fail-on"

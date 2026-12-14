@@ -1,0 +1,462 @@
+# Shipshape as a composite action: build Shipshape at this commit, scan an organization
+# (read-only), compare with the last passing run, write the job summary and upload the report.
+#
+# Rules for this file (CI checks the first two):
+# - No `${{ }}` expressions inside `run:` blocks. Inputs reach the shell through `env:`.
+# - The scan token is mapped into the scan step's `env:` only.
+# - Third-party actions are pinned to a full commit SHA with the version as a comment.
+name: Shipshape
+description: Read-only security audit of a GitHub organization, with a self-contained HTML report.
+author: Magellan Security
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  organization:
+    description: Organization login to scan, e.g. `acme`. Required unless `demo` is true.
+    required: false
+    default: ""
+  token:
+    description: >-
+      Token Shipshape reads the organization with, e.g. `secrets.SHIPSHAPE_TOKEN` (see
+      Authentication in the README). Required unless `demo` is true. It is never defaulted to
+      the workflow's own token, which cannot read an organization.
+    required: false
+    default: ""
+  fail-on:
+    description: Fail if any check at this severity or above fails (critical, high, medium, low, info).
+    required: false
+    default: ""
+  fail-on-new:
+    description: >-
+      Fail if something at this severity or above is new or worse than in the baseline. Ignored,
+      with a warning, when no baseline is available.
+    required: false
+    default: ""
+  fail-on-unknown:
+    description: Fail (exit status 3) if anything could not be assessed. `true` or `false`.
+    required: false
+    default: "false"
+  accept:
+    description: Path to an accept file listing accepted risks (see `--accept` in the README).
+    required: false
+    default: ""
+  repo:
+    description: Only inspect these repositories (names separated by spaces, commas or new lines).
+    required: false
+    default: ""
+  baseline:
+    description: >-
+      `last-passing` (findings.json from the most recent successful run of this workflow on the
+      default branch), a path to a findings.json, or `none`.
+    required: false
+    default: last-passing
+  artifact-name:
+    description: >-
+      Name of the report artifact. The baseline is uploaded beside it as `<artifact-name>-baseline`.
+      Use a different name for each organization or each use of the action in one workflow: an
+      artifact name can only be uploaded once per run, and the baseline is looked up by name.
+    required: false
+    default: shipshape-report
+  retention-days:
+    description: >-
+      Days to keep the artifacts. With `baseline: last-passing`, keep this longer than the time
+      between scheduled runs, or the baseline expires before the next run looks for it.
+    required: false
+    default: "30"
+  allow-public:
+    description: >-
+      In a public repository, also upload the artifacts, write the job summary and print the
+      terminal summary. Off by default: anyone can read them there.
+    required: false
+    default: "false"
+  summary:
+    description: Write the job summary. `true` or `false`.
+    required: false
+    default: "true"
+  demo:
+    description: Render the built-in fictional organization instead of scanning. Needs no token.
+    required: false
+    default: "false"
+  github-token:
+    description: >-
+      Token for this repository's own API, used only to check its visibility and to find and
+      download the last passing run's baseline artifact. Needs `actions: read`.
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  score:
+    description: Score out of 100. Empty when the organization was not scored.
+    value: ${{ steps.scan.outputs.score }}
+  grade:
+    description: Grade, A to F. Empty when the organization was not scored.
+    value: ${{ steps.scan.outputs.grade }}
+  assessed-percent:
+    description: Share of the checks that could be assessed.
+    value: ${{ steps.scan.outputs.assessed-percent }}
+  new:
+    description: Items new since the baseline. Empty when there was no baseline.
+    value: ${{ steps.scan.outputs.new }}
+  worse:
+    description: Items worse than in the baseline. Empty when there was no baseline.
+    value: ${{ steps.scan.outputs.worse }}
+  fixed:
+    description: Items fixed since the baseline. Empty when there was no baseline.
+    value: ${{ steps.scan.outputs.fixed }}
+  exit-code:
+    description: Shipshape's exit status.
+    value: ${{ steps.scan.outputs.exit-code }}
+  exit-reason:
+    description: ok, error, fail-on (a --fail-on or --fail-on-new threshold), fail-on-unknown or usage.
+    value: ${{ steps.scan.outputs.exit-reason }}
+  baseline-status:
+    description: none, used, or skipped:<reason> (e.g. skipped:public-repo, skipped:expired, skipped:unreadable).
+    value: ${{ steps.baseline.outputs.status }}
+  report-dir:
+    description: Directory holding report.html, findings.json and findings.csv (in the runner's temporary directory).
+    value: ${{ steps.setup.outputs.report-dir }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check the inputs
+      id: setup
+      shell: bash
+      env:
+        INPUT_ORG: ${{ inputs.organization }}
+        INPUT_DEMO: ${{ inputs.demo }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_FAIL_ON_NEW: ${{ inputs.fail-on-new }}
+        INPUT_FAIL_ON_UNKNOWN: ${{ inputs.fail-on-unknown }}
+        INPUT_REPO: ${{ inputs.repo }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_ARTIFACT_NAME: ${{ inputs.artifact-name }}
+        INPUT_RETENTION_DAYS: ${{ inputs.retention-days }}
+        INPUT_ALLOW_PUBLIC: ${{ inputs.allow-public }}
+        INPUT_SUMMARY: ${{ inputs.summary }}
+        # Only whether a token was given, never its value.
+        TOKEN_GIVEN: ${{ inputs.token != '' }}
+        EVENT_PRIVATE: ${{ github.event.repository.private }}
+        EVENT_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+        set -f # no filename expansion of the repo list
+        fail() { echo "::error title=Shipshape::$1"; exit 1; }
+        is_bool() { [[ "$1" == true || "$1" == false ]]; }
+        is_severity() { [[ -z "$1" || "$1" =~ ^(critical|high|medium|low|info)$ ]]; }
+
+        for pair in "demo=$INPUT_DEMO" "fail-on-unknown=$INPUT_FAIL_ON_UNKNOWN" "allow-public=$INPUT_ALLOW_PUBLIC" "summary=$INPUT_SUMMARY"; do
+          is_bool "${pair#*=}" || fail "${pair%%=*} must be true or false"
+        done
+        is_severity "$INPUT_FAIL_ON" || fail "fail-on must be one of critical, high, medium, low, info"
+        is_severity "$INPUT_FAIL_ON_NEW" || fail "fail-on-new must be one of critical, high, medium, low, info"
+        [[ "$INPUT_RETENTION_DAYS" =~ ^[1-9][0-9]{0,2}$ ]] || fail "retention-days must be a whole number of days, 1 or more"
+        [[ "$INPUT_ARTIFACT_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || fail "artifact-name may use letters, digits, '.', '_' and '-' only"
+        [[ -n "$INPUT_BASELINE" ]] || fail "baseline must be last-passing, none or a path to a findings.json"
+        for name in ${INPUT_REPO//,/ }; do
+          [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || fail "repo: '$name' is not a repository name"
+        done
+        if [[ "$INPUT_DEMO" == false ]]; then
+          # Like a GitHub login: no leading or trailing '-', so it can never read as an option.
+          [[ "$INPUT_ORG" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]] \
+            || fail "organization must be an organization login (letters, digits and '-', not first or last)"
+          [[ "$TOKEN_GIVEN" == true ]] || fail "token is empty. Pass a token that can read the organization, e.g. from a SHIPSHAPE_TOKEN secret (see Authentication in the README)"
+        fi
+
+        # Visibility: anyone can read the job summary and artifacts of a public repository's
+        # runs. Unknown counts as public.
+        private="$EVENT_PRIVATE"
+        branch="$EVENT_DEFAULT_BRANCH"
+        if [[ "$private" != true && "$private" != false ]] || [[ -z "$branch" ]]; then
+          if repo_json=$(gh api "repos/$GITHUB_REPOSITORY" 2>/dev/null); then
+            private=$(jq -r 'if .private == true then "true" elif .private == false then "false" else "" end' <<<"$repo_json")
+            branch=$(jq -r '.default_branch // empty' <<<"$repo_json")
+          fi
+        fi
+        if [[ "$private" == true ]]; then
+          share=true
+        elif [[ "$INPUT_ALLOW_PUBLIC" == true ]]; then
+          share=true
+          echo "Public repository and allow-public is true: the job summary and artifacts are readable by anyone."
+        else
+          share=false
+          [[ "$private" == false ]] && why="This repository is public" || why="Could not tell whether this repository is private, so it is treated as public"
+          echo "$why: Shipshape uploads no artifacts, writes no job summary and prints no terminal summary (set allow-public: true to change that)."
+        fi
+        if [[ "$INPUT_BASELINE" == last-passing && "$share" == true ]]; then
+          echo "The baseline comes from the last passing run's artifact, kept $INPUT_RETENTION_DAYS days: keep retention-days longer than the time between scheduled runs."
+        fi
+
+        # Cache key: what the build depends on. hashFiles() only sees the workspace, and the
+        # action is checked out elsewhere, so hash here. The runner image (ImageOS on hosted
+        # runners) and the C library version keep a binary built on a newer image from being
+        # restored on an older one, where it would not start.
+        if command -v sha256sum >/dev/null; then sha=(sha256sum); else sha=(shasum -a 256); fi # macOS
+        image="${ImageOS:-self-hosted}"
+        [[ "$image" =~ ^[A-Za-z0-9._-]+$ ]] || image=other
+        libc=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
+        cd "$GITHUB_ACTION_PATH"
+        hash=$({ echo "libc=$libc"; "${sha[@]}" Cargo.lock Cargo.toml; find src assets -type f -print0 | LC_ALL=C sort -z | xargs -0 "${sha[@]}"; } | "${sha[@]}" | cut -c1-32)
+
+        report_dir=$(mktemp -d "$RUNNER_TEMP/shipshape-report.XXXXXX")
+        {
+          echo "share=$share"
+          echo "default-branch=$branch"
+          echo "cache-key=shipshape-$RUNNER_OS-$RUNNER_ARCH-$image-$hash"
+          echo "report-dir=$report_dir"
+        } >>"$GITHUB_OUTPUT"
+
+    - name: Restore the Shipshape build
+      id: cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/shipshape
+        key: ${{ steps.setup.outputs.cache-key }}
+
+    - name: Build Shipshape
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        command -v cargo >/dev/null || { echo "::error title=Shipshape::cargo was not found. GitHub's hosted runners include Rust; on a self-hosted runner, install it first."; exit 1; }
+        cargo install --locked --path "$GITHUB_ACTION_PATH" --root "$RUNNER_TEMP/shipshape"
+
+    # Saved straight away: a cache saved at the end of the job would be lost whenever the
+    # gate fails the job.
+    - name: Save the Shipshape build
+      if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/shipshape
+        key: ${{ steps.setup.outputs.cache-key }}
+
+    - name: Find the baseline
+      id: baseline
+      shell: bash
+      env:
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_ARTIFACT_NAME: ${{ inputs.artifact-name }}
+        INPUT_ORG: ${{ inputs.organization }}
+        INPUT_DEMO: ${{ inputs.demo }}
+        SHARE: ${{ steps.setup.outputs.share }}
+        DEFAULT_BRANCH: ${{ steps.setup.outputs.default-branch }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        # Every failure below means "no baseline", never a failed step.
+        set +e -uo pipefail
+        # The newest findings.json format this commit's Shipshape reads (FINDINGS_FORMAT in
+        # src/main.rs; CI checks that they match).
+        SUPPORTED_FORMAT=1
+        # The demo always renders the fictional organization in src/demo.rs.
+        if [[ "$INPUT_DEMO" == true ]]; then expect=acme_fictional; else expect="$INPUT_ORG"; fi
+        expect=$(tr '[:upper:]' '[:lower:]' <<<"$expect")
+        dir=$(mktemp -d "$RUNNER_TEMP/shipshape-baseline.XXXXXX")
+        bin="$RUNNER_TEMP/shipshape/bin/shipshape"
+
+        finish() { # status, file, message
+          echo "status=$1" >>"$GITHUB_OUTPUT"
+          echo "file=$2" >>"$GITHUB_OUTPUT"
+          echo "$3"
+          exit 0
+        }
+        skip() { finish "skipped:$1" "" "no baseline: $2"; }
+
+        # Checked here because Shipshape stops on a bad baseline (exit 1 or 64), and a missing
+        # baseline should only mean that this run is not compared with an earlier one.
+        check() { # path, description
+          local file="$1" what="$2" format org
+          [[ -f "$file" ]] || skip missing-file "$what does not exist"
+          jq -e 'type == "object" and .tool == "shipshape" and (.findings | type) == "array"' "$file" >/dev/null 2>&1 \
+            || skip not-shipshape "$what is not a Shipshape findings.json"
+          format=$(jq -r '.format // 0 | if type == "number" then floor else -1 end' "$file")
+          if (( format < 0 || format > SUPPORTED_FORMAT )); then
+            skip newer-format "$what uses findings format $format; this Shipshape reads format $SUPPORTED_FORMAT or older"
+          fi
+          org=$(jq -r '.organization // "" | ascii_downcase' "$file")
+          [[ "$org" == "$expect" ]] || skip wrong-organization "$what is for another organization"
+          # Last, let Shipshape itself read it, so this check cannot drift from its parser:
+          # --baseline is read while the arguments are parsed, before anything else runs, and a
+          # file it cannot read is a usage error (64). The demo makes no API calls.
+          local probe
+          probe=$(mktemp -d "$RUNNER_TEMP/shipshape-probe.XXXXXX")
+          env -u GH_TOKEN "$bin" demo --baseline="$file" --out "$probe" --no-open --no-pdf --quiet >/dev/null 2>"$dir/probe.txt"
+          local code=$?
+          rm -rf "$probe"
+          if (( code == 64 )); then
+            # Shipshape's message leaves out values from the file; keep the part after the path.
+            local why
+            why=$(grep -m1 -o '(.*)$' "$dir/probe.txt" | head -c 200)
+            skip unreadable "Shipshape could not read $what${why:+ $why}"
+          fi
+          finish used "$file" "Baseline: $what."
+        }
+
+        case "$INPUT_BASELINE" in
+          none) finish none "" "no baseline: baseline is none" ;;
+          last-passing) ;;
+          *) check "$INPUT_BASELINE" "$INPUT_BASELINE" ;;
+        esac
+
+        [[ "$SHARE" == true ]] \
+          || skip public-repo "this repository is public, so earlier runs uploaded no baseline (set allow-public: true to keep one)"
+        [[ -n "$DEFAULT_BRANCH" ]] || skip lookup-failed "could not read this repository's default branch"
+        workflow="${GITHUB_WORKFLOW_REF%%@*}"
+        workflow="${workflow##*/}"
+        want="$INPUT_ARTIFACT_NAME-baseline"
+
+        # Successful runs of this workflow on the default branch, newest first. Pull request
+        # runs and runs from forks are left out: they could carry a baseline that hides findings.
+        if ! gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs" \
+          -f branch="$DEFAULT_BRANCH" -f status=success -f per_page=30 >"$dir/runs.json" 2>"$dir/error.txt"; then
+          skip lookup-failed "could not list earlier runs ($(head -c 200 "$dir/error.txt" | tr -d '\r\n'); the workflow needs permissions: actions: read)"
+        fi
+        runs=$(jq -r --arg branch "$DEFAULT_BRANCH" --arg repo "$GITHUB_REPOSITORY" --arg self "$GITHUB_RUN_ID" '
+          .workflow_runs[]
+          | select(.conclusion == "success" and .head_branch == $branch
+                   and .head_repository.full_name == $repo
+                   and (.event == "schedule" or .event == "workflow_dispatch" or .event == "push")
+                   and (.id | tostring) != $self)
+          | .id' "$dir/runs.json")
+        [[ -n "$runs" ]] || skip no-passing-run "no earlier successful run of $workflow on $DEFAULT_BRANCH"
+
+        expired=0
+        for run in $runs; do
+          gh api -X GET "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" -f name="$want" -f per_page=10 >"$dir/artifacts.json" 2>/dev/null || continue
+          n=$(jq --arg want "$want" '[(.artifacts // [])[] | select(.name == $want and .expired == true)] | length' "$dir/artifacts.json" 2>/dev/null)
+          [[ "$n" =~ ^[0-9]+$ ]] && expired=$((expired + n))
+          id=$(jq -r --arg want "$want" '[(.artifacts // [])[] | select(.name == $want and .expired == false)] | sort_by(.created_at) | last | .id // empty' "$dir/artifacts.json" 2>/dev/null)
+          [[ "$id" =~ ^[0-9]+$ ]] || continue
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" >"$dir/baseline.zip" 2>/dev/null \
+            || skip lookup-failed "could not download the $want artifact of run $run"
+          # Extract findings.json only, by name, so nothing else in the archive is written.
+          unzip -p "$dir/baseline.zip" findings.json >"$dir/findings.json" 2>/dev/null \
+            || skip not-shipshape "the $want artifact of run $run has no findings.json"
+          check "$dir/findings.json" "findings.json from run $run"
+        done
+        if (( expired > 0 )); then
+          skip expired "the $want artifact of the last passing run has expired; keep retention-days longer than the time between runs"
+        fi
+        skip not-found "no $want artifact in the last $(wc -w <<<"$runs" | tr -d ' ') successful runs of $workflow"
+
+    - name: Shipshape
+      id: scan
+      shell: bash
+      env:
+        SHIPSHAPE_TOKEN: ${{ inputs.token }}
+        INPUT_ORG: ${{ inputs.organization }}
+        INPUT_DEMO: ${{ inputs.demo }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_FAIL_ON_NEW: ${{ inputs.fail-on-new }}
+        INPUT_FAIL_ON_UNKNOWN: ${{ inputs.fail-on-unknown }}
+        INPUT_ACCEPT: ${{ inputs.accept }}
+        INPUT_REPO: ${{ inputs.repo }}
+        INPUT_SUMMARY: ${{ inputs.summary }}
+        SHARE: ${{ steps.setup.outputs.share }}
+        REPORT_DIR: ${{ steps.setup.outputs.report-dir }}
+        BASELINE_FILE: ${{ steps.baseline.outputs.file }}
+        BASELINE_STATUS: ${{ steps.baseline.outputs.status }}
+      run: |
+        # Record Shipshape's exit status instead of stopping, so the summary and uploads still run.
+        set +e -uo pipefail
+        set -f # no filename expansion of the repo list
+        # Shipshape would fall back to these; the scan uses the token input only.
+        unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+        bin="$RUNNER_TEMP/shipshape/bin/shipshape"
+        args=(--out "$REPORT_DIR" --no-open --no-pdf)
+        [[ -n "$INPUT_FAIL_ON" ]] && args+=(--fail-on "$INPUT_FAIL_ON")
+        [[ "$INPUT_FAIL_ON_UNKNOWN" == true ]] && args+=(--fail-on-unknown)
+        # `--flag=value`, so a value that starts with '-' is never read as an option.
+        [[ -n "$INPUT_ACCEPT" ]] && args+=("--accept=$INPUT_ACCEPT")
+        if [[ -n "$BASELINE_FILE" ]]; then
+          args+=("--baseline=$BASELINE_FILE")
+          [[ -n "$INPUT_FAIL_ON_NEW" ]] && args+=(--fail-on-new "$INPUT_FAIL_ON_NEW")
+        elif [[ -n "$INPUT_FAIL_ON_NEW" ]]; then
+          echo "::warning title=Shipshape::No baseline ($BASELINE_STATUS), so fail-on-new is not applied this run. If this run passes, it becomes the baseline for the next one."
+        fi
+        if [[ "$SHARE" == true ]]; then
+          [[ "$INPUT_SUMMARY" == true ]] && args+=(--summary-md "$GITHUB_STEP_SUMMARY")
+        else
+          # Workflow logs of a public repository are public too.
+          args+=(--quiet)
+        fi
+
+        if [[ "$INPUT_DEMO" == true ]]; then
+          unset SHIPSHAPE_TOKEN
+          "$bin" demo "${args[@]}"
+          code=$?
+        else
+          if [[ -z "$SHIPSHAPE_TOKEN" ]]; then
+            echo "::error title=Shipshape::token is empty"
+            exit 1
+          fi
+          for name in ${INPUT_REPO//,/ }; do args+=("--repo=$name"); done
+          "$bin" scan "$INPUT_ORG" "${args[@]}"
+          code=$?
+        fi
+        unset SHIPSHAPE_TOKEN
+
+        findings="$REPORT_DIR/findings.json"
+        # Unknown is not a pass: a run that wrote no findings.json assessed nothing.
+        if [[ "$code" == 0 && ! -f "$findings" ]]; then
+          echo "::error title=Shipshape::Shipshape exited 0 but wrote no findings.json"
+          code=1
+        fi
+        case "$code" in
+          0) reason=ok ;;
+          2) reason=fail-on ;;
+          3) reason=fail-on-unknown ;;
+          64) reason=usage ;;
+          *) reason=error ;;
+        esac
+        {
+          echo "exit-code=$code"
+          echo "exit-reason=$reason"
+          if [[ -f "$findings" ]]; then
+            echo "has-findings=true"
+            jq -r '"score=\(.score // "")", "grade=\(.grade // "")", "assessed-percent=\(.assessed_percent // "")"' "$findings"
+            # Empty without a baseline, so "no baseline" never reads as "nothing changed".
+            jq -r 'if .baseline then "new=\(.baseline.new | length)", "worse=\(.baseline.worse | length)", "fixed=\(.baseline.fixed | length)"
+                   else "new=", "worse=", "fixed=" end' "$findings"
+          fi
+        } >>"$GITHUB_OUTPUT"
+
+        if [[ "$SHARE" == true && "$INPUT_SUMMARY" == true && "$BASELINE_STATUS" != used && -f "$findings" ]]; then
+          {
+            echo
+            echo "No baseline (\`$BASELINE_STATUS\`): this run was not compared with an earlier one."
+          } >>"$GITHUB_STEP_SUMMARY"
+        fi
+        exit 0
+
+    - name: Upload the baseline
+      if: always() && steps.setup.outputs.share == 'true' && steps.scan.outputs.has-findings == 'true'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.artifact-name }}-baseline
+        path: ${{ steps.setup.outputs.report-dir }}/findings.json
+        retention-days: ${{ inputs.retention-days }}
+        if-no-files-found: ignore
+
+    - name: Upload the report
+      if: always() && steps.setup.outputs.share == 'true' && steps.scan.outputs.has-findings == 'true'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ steps.setup.outputs.report-dir }}
+        retention-days: ${{ inputs.retention-days }}
+        if-no-files-found: ignore
+
+    - name: Shipshape's exit status
+      if: always() && steps.scan.outputs.exit-code != ''
+      shell: bash
+      env:
+        CODE: ${{ steps.scan.outputs.exit-code }}
+        REASON: ${{ steps.scan.outputs.exit-reason }}
+      run: |
+        if [[ "$CODE" != 0 ]]; then
+          echo "::error title=Shipshape::exit status $CODE ($REASON); see the Shipshape step's log"
+        fi
+        exit "$CODE"
