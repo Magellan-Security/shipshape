@@ -981,6 +981,80 @@ mod tests {
         }
     }
 
+    /// Where GitHub Pages serves the site that `.github/workflows/pages.yml` publishes.
+    const PAGES: &str = "https://magellan-security.github.io/shipshape/";
+
+    /// The value of `attr="..."` in the text of one tag.
+    fn attribute<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+        tag.split(&format!(" {attr}=\"")).nth(1)?.split('"').next()
+    }
+
+    /// Each `<meta property=...>` or `<meta name=...>` tag as (that name, its content).
+    fn meta_tags(html: &str) -> Vec<(&str, &str)> {
+        html.split("<meta")
+            .skip(1)
+            .filter_map(|tag| {
+                let tag = tag.split('>').next()?;
+                Some((attribute(tag, "property").or_else(|| attribute(tag, "name"))?, attribute(tag, "content")?))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_published_pages_have_link_previews_with_absolute_urls() {
+        // The image is a PNG of the size the tags state, well under the 5 MB X allows.
+        let image = include_bytes!("../site/preview.png");
+        assert_eq!(&image[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&image[12..16], b"IHDR");
+        let dimension = |at: usize| u32::from_be_bytes(image[at..at + 4].try_into().unwrap());
+        assert_eq!((dimension(16), dimension(20)), (1200, 630));
+        assert!(image.len() < 1024 * 1024, "site/preview.png is {} bytes", image.len());
+
+        let demo_head = include_str!("../site/demo-head.html");
+        let pages = [
+            ("site/index.html", include_str!("../site/index.html"), PAGES.to_string()),
+            ("site/demo-head.html", demo_head, format!("{PAGES}demo/")),
+        ];
+        for (path, html, url) in pages {
+            let tags = meta_tags(html);
+            let one = |key: &str| {
+                let found: Vec<&str> = tags.iter().filter(|(k, _)| *k == key).map(|(_, v)| *v).collect();
+                assert_eq!(found.len(), 1, "{path} should have one {key} meta tag, it has {found:?}");
+                found[0]
+            };
+            // Crawlers fetch these without the page's location, so every URL is absolute and on Pages.
+            assert_eq!(one("og:url"), url, "{path}");
+            assert_eq!(one("og:image"), format!("{PAGES}preview.png"), "{path}");
+            for (key, value) in &tags {
+                if value.contains("://") || value.starts_with('/') {
+                    assert!(value.starts_with(PAGES), "{path}: {key} is {value}");
+                }
+            }
+            assert_eq!(one("og:type"), "website", "{path}");
+            assert_eq!(one("og:image:type"), "image/png", "{path}");
+            assert_eq!((one("og:image:width"), one("og:image:height")), ("1200", "630"), "{path}");
+            assert_eq!(one("twitter:card"), "summary_large_image", "{path}");
+            // X uses the og: tags when the twitter: ones are absent, and cuts text past these lengths.
+            let title = html.split("<title>").nth(1).and_then(|t| t.split("</title>").next()).unwrap();
+            assert_eq!(one("og:title"), title, "{path}");
+            for (key, max) in [("og:title", 70), ("og:description", 200), ("og:image:alt", 420)] {
+                let n = one(key).chars().count();
+                assert!(n > 0 && n <= max, "{path}: {key} is {n} characters, X shows up to {max}");
+            }
+            assert!(one("og:description").contains("fictional") || one("og:description").contains("made-up"), "{path}");
+        }
+
+        // site/build.sh puts demo-head.html in place of the demo report's one <title> line.
+        assert!(demo_head.starts_with("<title>") && demo_head.matches("<title>").count() == 1);
+        let build = include_str!("../site/build.sh");
+        assert!(build.contains("demo-head.html") && build.contains("preview.png"));
+        let snap = snapshot();
+        let audit = checks::run(&snap);
+        let report = report::render(&snap, &audit, &report::Meta { csv: Some("findings.csv".into()), ..Default::default() });
+        assert_eq!(report.lines().filter(|l| l.starts_with("<title>")).count(), 1);
+        assert!(meta_tags(&report).iter().all(|(k, _)| !k.starts_with("og:") && !k.starts_with("twitter:")));
+    }
+
     #[test]
     fn the_action_expects_the_demo_organization_in_a_demo_baseline() {
         let login = snapshot().org["login"].as_str().unwrap().to_ascii_lowercase();

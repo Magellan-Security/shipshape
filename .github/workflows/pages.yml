@@ -1,7 +1,7 @@
 name: Pages
 
 # Publishes the sample report for the fictional organization in src/demo.rs, and
-# the landing page in site/, to GitHub Pages. Nothing rendered is committed: the
+# the landing page in site/, to GitHub Pages. The rendered report is not committed: the
 # site is built from main on every change that can alter it.
 
 on:
