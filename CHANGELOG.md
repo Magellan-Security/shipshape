@@ -132,6 +132,16 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   onboarded workflow calls). A lockfile that cannot be read, or that a snapshot from
   an older Shipshape does not hold, counts as unknown, not as a pin, and is listed under
   Coverage. The demo's `api` repository has one.
+- ACT-017 resolves a moving short tag such as `@v1` or `@v1.2` when an advisory covers only
+  later releases in its series. Only for such uses, Shipshape reads the action's tags
+  (`GET /repos/{owner}/{repo}/tags`, the read it already makes for commit pins) and judges the
+  highest full release in the series (`v1.4.2`) that points at the same commit as the short
+  tag. The item names that release and the day the tags were read, and the snapshot records
+  both; Dependabot reads `@v1` as 1.0.0, so these items are not marked as raised by it. If the
+  tags could not be read, the action has no tag of that name (it may be a branch), or no full
+  release shares the tag's commit, the use stays "could not be assessed" with a Coverage row
+  that says which. Tags are read for at most 100 actions in a
+  scan (pins and short tags together), and Coverage says when the limit was reached.
 
 ### Fixed
 

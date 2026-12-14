@@ -6,10 +6,14 @@
 //! `v` is dropped and missing components are zero, so `@v45` is 45.0.0 and is affected by
 //! `<= 45.0.7`. A ref that is not a release version (a branch, a pre-release tag) and a commit
 //! no release tag points at cannot be matched; they are unknown, never clear.
+//!
+//! A short tag such as `@v1` moves. When an advisory covers only later releases of its series,
+//! the release the tag points at decides: the collector reads the action's tags and records
+//! the full release that shares the short tag's commit (`release_for_short_tag`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::model::{ActionAdvisory, ActionRepo, Snapshot};
+use crate::model::{ActionAdvisory, ActionRepo, ShortTagRelease, Snapshot};
 use crate::workflows::{Analysis, Uses};
 
 pub type Version = (u64, u64, u64);
@@ -108,6 +112,25 @@ pub fn tag_for_commit<'a>(tags: &[(&'a str, &str)], sha: &str) -> Option<&'a str
         .map(|(_, _, name)| name)
 }
 
+/// The full release a moving short tag points at now: of the release tags in its series
+/// (`v1.4.2` for `v1`, `v1.2.3` for `v1.2`) that point at the same commit as the short tag, the
+/// highest. Releases on one commit are the same code; the highest is taken as `tag_for_commit`
+/// does for a pinned commit, so a pin and a short tag on that commit get the same verdict. Tag
+/// names are matched exactly, as Git compares them, so `V1` is not `v1`. A name that is not a
+/// short tag (`v1.3.2`) has no release to move to.
+pub fn release_for_short_tag(tags: &[(&str, &str)], short: &str) -> ShortTagRelease {
+    let Some((_, commit)) = tags.iter().find(|(name, _)| *name == short) else {
+        return ShortTagRelease::NoTag;
+    };
+    let Some((start, end)) = span(short) else { return ShortTagRelease::NoRelease };
+    tags.iter()
+        .filter(|(name, sha)| sha.eq_ignore_ascii_case(commit) && name.split('.').count() == 3)
+        .filter_map(|(name, _)| parse_version(name).map(|v| (v, *name)))
+        .filter(|(v, _)| *v >= start && *v < end)
+        .max()
+        .map_or(ShortTagRelease::NoRelease, |(_, name)| ShortTagRelease::Release(name.to_string()))
+}
+
 /// `owner/repo` of a `uses:` path, lowercased: `super-linter/super-linter/slim` is
 /// `super-linter/super-linter`.
 pub fn repo_of(uses: &str) -> String {
@@ -200,28 +223,45 @@ impl<'a> Supply<'a> {
 
     /// What the advisories say about one `uses:` reference.
     pub fn judge(&self, uses: &str, reference: &str, pinned: bool) -> Verdict<'a> {
+        match self.by_version(uses, reference, pinned) {
+            Step::Done(v) => v,
+            Step::Moves(a) => self.resolved(uses, reference, a),
+        }
+    }
+
+    /// Whether the verdict on an unpinned short tag turns on the release it points at now: an
+    /// advisory covers a later release of its series and none covers the version GitHub reads
+    /// it as. The collector reads the action's tags for these uses only.
+    pub fn moves(&self, uses: &str, reference: &str) -> bool {
+        matches!(self.by_version(uses, reference, false), Step::Moves(_))
+    }
+
+    /// The verdict from the version alone: the release a pinned commit is, or a tag read as
+    /// GitHub reads it.
+    fn by_version(&self, uses: &str, reference: &str, pinned: bool) -> Step<'a> {
+        let done = Step::Done;
         if self.advisories.is_none() {
-            return Verdict::Unknown("the advisory database was not read".into());
+            return done(Verdict::Unknown("the advisory database was not read".into()));
         }
         let named = self.named(uses);
         if named.is_empty() {
-            return Verdict::Clear;
+            return done(Verdict::Clear);
         }
         let (version, tag) = if pinned {
             let short = reference.get(..7).unwrap_or(reference);
             match self.action_repo(uses).and_then(|r| r.pinned_tags.as_ref()) {
-                None => return Verdict::Unknown(format!("the release tags of `{}` were not read", repo_of(uses))),
+                None => return done(Verdict::Unknown(format!("the release tags of `{}` were not read", repo_of(uses)))),
                 Some(tags) => {
                     match tags.get(&reference.to_ascii_lowercase()).cloned().flatten().and_then(|t| Some((parse_version(&t)?, t))) {
                         Some((v, t)) => (v, Some(t)),
-                        None => return Verdict::Unknown(format!("no release tag points at commit `{short}`")),
+                        None => return done(Verdict::Unknown(format!("no release tag points at commit `{short}`"))),
                     }
                 }
             }
         } else {
             match parse_version(reference) {
                 Some(v) => (v, None),
-                None => return Verdict::Unknown("not a release version (a branch or a pre-release tag)".into()),
+                None => return done(Verdict::Unknown("not a release version (a branch or a pre-release tag)".into())),
             }
         };
         // A short tag such as `@v1` is read as 1.0.0, as GitHub does, but it moves: it can point
@@ -242,28 +282,65 @@ impl<'a> Supply<'a> {
             }
         }
         match (advisories.is_empty(), unreadable, later) {
-            (false, ..) => Verdict::Affected { advisories, tag },
-            (true, Some(a), _) => Verdict::Unknown(format!("the range of {} could not be read", plain(&a.ghsa_id))),
-            (true, None, Some(a)) => {
-                let shown = plain(reference);
-                let series = match version {
-                    (major, _, _) if !shown.contains('.') => format!("{major}.x"),
-                    (major, minor, _) => format!("{major}.{minor}.x"),
-                };
-                Verdict::Unknown(format!(
-                    "`@{shown}` moves to later {series} releases, some of which {} lists as affected",
-                    plain(&a.ghsa_id)
-                ))
-            }
-            (true, None, None) => Verdict::Clear,
+            (false, ..) => done(Verdict::Affected { advisories, tag }),
+            (true, Some(a), _) => done(Verdict::Unknown(format!("the range of {} could not be read", plain(&a.ghsa_id)))),
+            (true, None, Some(a)) => Step::Moves(a),
+            (true, None, None) => done(Verdict::Clear),
         }
     }
+
+    /// A moving short tag judged by the full release it pointed at when the collector read the
+    /// action's tags; unknown when that is not recorded. `later` is an advisory that covers a
+    /// later release of the series.
+    fn resolved(&self, uses: &str, reference: &str, later: &ActionAdvisory) -> Verdict<'a> {
+        let shown = plain(reference);
+        let series = match parse_version(reference) {
+            Some((major, _, _)) if !shown.contains('.') => format!("{major}.x"),
+            Some((major, minor, _)) => format!("{major}.{minor}.x"),
+            None => String::new(),
+        };
+        let moves = format!("`@{shown}` moves to later {series} releases, some of which {} lists as affected", plain(&later.ghsa_id));
+        let release = match self.action_repo(uses).and_then(|r| r.short_tags.as_ref()).and_then(|t| t.get(reference)) {
+            None => return Verdict::Unknown(format!("{moves}, and the release tags of `{}` were not read", repo_of(uses))),
+            Some(ShortTagRelease::NoTag) => {
+                return Verdict::Unknown(format!("{moves}, and the action has no tag named `{shown}` (it may be a branch)"));
+            }
+            Some(ShortTagRelease::NoRelease) => None,
+            Some(ShortTagRelease::Release(t)) => parse_version(t).map(|v| (v, t.as_str())),
+        };
+        // Recorded only when it is a full release in the series; anything else is not trusted.
+        let Some((version, tag)) =
+            release.filter(|(v, t)| t.split('.').count() == 3 && span(reference).is_some_and(|(s, e)| *v >= s && *v < e))
+        else {
+            return Verdict::Unknown(format!("{moves}, and no {series} release tag points at the commit that `{shown}` points at"));
+        };
+        let mut advisories = Vec::new();
+        for a in self.named(uses) {
+            match in_range(&a.range, version) {
+                Some(true) => advisories.push(a),
+                Some(false) => {}
+                None => return Verdict::Unknown(format!("the range of {} could not be read", plain(&a.ghsa_id))),
+            }
+        }
+        if advisories.is_empty() {
+            Verdict::Clear
+        } else {
+            Verdict::Affected { advisories, tag: Some(tag.to_string()) }
+        }
+    }
+}
+
+/// `by_version`'s answer: a verdict, or a short tag whose verdict turns on where it points now.
+enum Step<'a> {
+    Done(Verdict<'a>),
+    Moves(&'a ActionAdvisory),
 }
 
 pub enum Verdict<'a> {
     /// No advisory names this action, or the version used is outside every range.
     Clear,
-    /// The version used is in these advisories' ranges. `tag` is the release a pinned commit is.
+    /// The version used is in these advisories' ranges. `tag` is the release a pinned commit is,
+    /// or the release a moving short tag pointed at when its tags were read.
     Affected { advisories: Vec<&'a ActionAdvisory>, tag: Option<String> },
     /// Why the version could not be matched.
     Unknown(String),
@@ -518,5 +595,106 @@ mod span_tests {
         assert_eq!(span_meets(">= 2.0.0", v1), Some(false));
         assert_eq!(span_meets("= 1.4.0", span("v1.3").unwrap()), Some(false));
         assert_eq!(span_meets("~ 1", v1), None);
+    }
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::*;
+
+    /// Tags as `repos/{repo}/tags` lists them for a fictional action: each with its commit, also
+    /// for an annotated tag. `v1` and `v1.5` were moved to `v1.5.0`; `v1.3` to `v1.3.2`.
+    const TAGS: &[(&str, &str)] = &[
+        ("v2.0.0", "2222222222222222222222222222222222222222"),
+        ("v1.5.0", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        ("v1.5", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        ("v1.4.9", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        ("v1.3.2", "3333333333333333333333333333333333333333"),
+        ("v1.3", "3333333333333333333333333333333333333333"),
+        ("v1", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        ("v3", "4444444444444444444444444444444444444444"),
+        ("v3.1", "4444444444444444444444444444444444444444"),
+        ("v4", "5555555555555555555555555555555555555555"),
+        ("v5.0.0", "5555555555555555555555555555555555555555"),
+        ("v4.0.0-rc.1", "5555555555555555555555555555555555555555"),
+    ];
+
+    #[test]
+    fn a_short_tag_is_the_highest_full_release_on_its_commit() {
+        let release = |name: &str| ShortTagRelease::Release(name.into());
+        assert_eq!(release_for_short_tag(TAGS, "v1"), release("v1.5.0"), "a retagged commit counts its highest release");
+        assert_eq!(release_for_short_tag(TAGS, "v1.3"), release("v1.3.2"));
+        assert_eq!(release_for_short_tag(TAGS, "v1.5"), release("v1.5.0"));
+        // Only a full release in the series counts: not another short tag, another major or a pre-release.
+        assert_eq!(release_for_short_tag(TAGS, "v3"), ShortTagRelease::NoRelease);
+        assert_eq!(release_for_short_tag(TAGS, "v4"), ShortTagRelease::NoRelease);
+        assert_eq!(release_for_short_tag(TAGS, "v1.3.2"), ShortTagRelease::NoRelease, "a full version does not move");
+        // No tag of that name (it may be a branch), and names compare exactly.
+        assert_eq!(release_for_short_tag(TAGS, "v6"), ShortTagRelease::NoTag);
+        assert_eq!(release_for_short_tag(TAGS, "V1"), ShortTagRelease::NoTag);
+    }
+
+    /// `short_tags` as `(tag, release)`: no release is `NoRelease`, and `"-"` is `NoTag`.
+    fn snap(short_tags: Option<&[(&str, Option<&str>)]>) -> Snapshot {
+        let found = |v: Option<&str>| match v {
+            Some("-") => ShortTagRelease::NoTag,
+            Some(t) => ShortTagRelease::Release(t.into()),
+            None => ShortTagRelease::NoRelease,
+        };
+        let adv = |id: &str, range: &str| ActionAdvisory {
+            ghsa_id: id.into(),
+            package: "vendor_fictional/tool".into(),
+            range: range.into(),
+            ..Default::default()
+        };
+        Snapshot {
+            action_advisories: Some(vec![adv("GHSA-2222-2222-2222", ">= 1.2.0, < 1.4.1"), adv("GHSA-3333-3333-3333", ">= 1.9.2")]),
+            action_repos: Some(vec![ActionRepo {
+                name: "vendor_fictional/tool".into(),
+                short_tags: short_tags.map(|t| t.iter().map(|(k, v)| (k.to_string(), found(*v))).collect()),
+                tags_read_at: Some("2026-12-01T09:30:00Z".into()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }
+    }
+
+    fn verdict(snap: &Snapshot, reference: &str) -> String {
+        match Supply::new(snap).judge("vendor_fictional/tool", reference, false) {
+            Verdict::Clear => "clear".into(),
+            Verdict::Affected { advisories, tag } => {
+                format!("{} {}", tag.unwrap_or_default(), advisories.iter().map(|a| a.ghsa_id.as_str()).collect::<Vec<_>>().join(","))
+            }
+            Verdict::Unknown(why) => format!("unknown: {why}"),
+        }
+    }
+
+    #[test]
+    fn a_moving_short_tag_is_judged_by_the_release_it_points_at() {
+        let supply_snap = snap(None);
+        let supply = Supply::new(&supply_snap);
+        assert!(supply.moves("vendor_fictional/tool", "v1") && supply.moves("vendor_fictional/tool", "v1.9"));
+        assert!(!supply.moves("vendor_fictional/tool", "v1.3"), "1.3.0 is in a range: listed as GitHub reads it");
+        assert!(!supply.moves("vendor_fictional/tool", "v1.6"), "no 1.6.x release is in a range");
+        assert!(!supply.moves("vendor_fictional/tool", "v1.9.0"), "a full version does not move");
+        assert!(!supply.moves("other_fictional/tool", "v1"), "no advisory names it");
+
+        let at = |v1: &str| snap(Some(&[("v1", Some(v1)), ("v1.9", None)]));
+        assert_eq!(verdict(&at("v1.3.2"), "v1"), "v1.3.2 GHSA-2222-2222-2222");
+        assert_eq!(verdict(&at("v1.9.5"), "v1"), "v1.9.5 GHSA-3333-3333-3333");
+        assert_eq!(verdict(&at("v1.4.1"), "v1"), "clear", "a release outside every range");
+        let none = verdict(&at("v1.4.1"), "v1.9");
+        assert!(none.contains("and no 1.9.x release tag points at the commit that `v1.9` points at"), "{none}");
+        let branch = verdict(&snap(Some(&[("v1", Some("-"))])), "v1");
+        assert!(branch.ends_with(", and the action has no tag named `v1` (it may be a branch)"), "{branch}");
+        let unasked = verdict(&snap(Some(&[("v1", Some("v1.4.1"))])), "v1.9");
+        assert!(unasked.starts_with("unknown: `@v1.9` moves to later 1.9.x releases"), "{unasked}");
+        assert!(unasked.ends_with("and the release tags of `vendor_fictional/tool` were not read"), "{unasked}");
+        // Not read at all, as in an older snapshot: unknown, never clear.
+        assert!(verdict(&snap(None), "v1").ends_with("were not read"));
+        // A recorded value that is not a full release of the series is not trusted.
+        for odd in ["v2.0.0", "v1.4", "main", "v1.4.1`x"] {
+            assert!(verdict(&at(odd), "v1").starts_with("unknown: "), "{odd}");
+        }
     }
 }

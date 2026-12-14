@@ -1106,7 +1106,7 @@ pub fn checks() -> Vec<Check> {
             title: "Workflows use an action version that a published advisory lists as affected",
             severity: Severity::High,
             category: Category::Actions,
-            why: "GitHub's Advisory Database lists action versions with known problems, from leaking secrets into logs to tags that were briefly pointed at malicious code. Many of those incidents were short and the tags are clean again today, but the advisory still lists the version as affected and names the release that fixes it. An action runs with the job's token and secrets, so this check is High whatever the advisory's own rating; each item shows that rating. Dependabot alerts already cover actions referenced by a version tag in repositories that have them on, and those items are marked; this check also covers actions pinned to a commit (matched through the release tag that points at it), repositories with Dependabot alerts off, and every severity. Like GitHub, Shipshape reads a short tag with zeros added: `@v4` is matched as 4.0.0, so it is listed when an advisory covers 4.0.0 even though `v4` usually points at a later, fixed release today. The tag also moves the other way: when an advisory covers only later releases in its series (such as `>= 4.1.0`), `@v4` may point at one of them now, so that use is listed under Coverage as not matched rather than passed. A version that cannot be matched is listed under Coverage, not passed. Only the `uses:` lines of your own workflows are read, not the actions those actions use.",
+            why: "GitHub's Advisory Database lists action versions with known problems, from leaking secrets into logs to tags that were briefly pointed at malicious code. Many of those incidents were short and the tags are clean again today, but the advisory still lists the version as affected and names the release that fixes it. An action runs with the job's token and secrets, so this check is High whatever the advisory's own rating; each item shows that rating. Dependabot alerts already cover actions referenced by a version tag in repositories that have them on, and those items are marked; this check also covers actions pinned to a commit (matched through the release tag that points at it), repositories with Dependabot alerts off, and every severity. Like GitHub, Shipshape reads a short tag with zeros added: `@v4` is matched as 4.0.0, so it is listed when an advisory covers 4.0.0 even though `v4` usually points at a later, fixed release today. The tag also moves the other way: when an advisory covers only later releases in its series (such as `>= 4.1.0`), `@v4` may point at one of them now. For those uses Shipshape reads the action's tags and judges the full release that points at the same commit as `v4` at scan time (the item says which release and when, and is not marked as raised by Dependabot, which reads `@v4` as 4.0.0); if the tags could not be read, the action has no tag of that name, or no full release shares that commit, the use is listed under Coverage as not matched rather than passed. A version that cannot be matched is listed under Coverage, not passed. Only the `uses:` lines of your own workflows are read, not the actions those actions use.",
             fix: "Move each listed action to the first patched version its advisory names, or later, and pin that release by its full commit SHA with the version in a comment. For an item read from a short tag such as `@v4`, or a short tag listed under Coverage, pin the full release (the first patched version or later, for example `v4.1.3`) or its commit SHA. Where the advisory names no patched version (a range such as `= 1` for a tag that was briefly replaced), move to a specific later release tag or to a commit SHA you have reviewed, not the moving tag. Read the advisory: some ask you to rotate secrets that a job could read during the affected window. The Actions inventory section links every advisory.",
             refs: &[DOC_ADVISORIES, DOC_HARDEN],
             run: advisory_hits,
@@ -1191,13 +1191,23 @@ fn advisory_hits(c: &Ctx) -> Outcome {
                     // A short tag is read as X.0.0, as GitHub does; say so, since `@v4` usually runs a later 4.x.
                     let version = tag.as_deref().unwrap_or(reference);
                     let read_as = padded(version).map(|p| format!(", read as {p} as GitHub does")).unwrap_or_default();
+                    // Dependabot raises version tags as written, not commit pins and not the release a
+                    // short tag was resolved to, where its alerts are on.
+                    let dependabot =
+                        if !pinned && tag.is_none() && r.vulnerability_alerts == Some(true) { ", also raised by Dependabot" } else { "" };
                     let tag = match &tag {
+                        // A moving short tag judged by the release it pointed at when its tags were read.
+                        Some(t) if !pinned => {
+                            let read_at = c.supply.action_repo(name).and_then(|r| r.tags_read_at.as_deref());
+                            // Only a real `YYYY-MM-DD` day is shown; the snapshot may have been edited.
+                            let when = read_at.filter(|at| crate::dates::parse_days(at).is_some()).and_then(|at| at.get(..10));
+                            let when = when.map(|d| format!(" on {d}")).unwrap_or_default();
+                            format!(" (pointed at release `{}` when its tags were read{when})", plain(t))
+                        }
                         Some(t) => format!(" (release `{}`{read_as})", plain(t)),
                         None if !read_as.is_empty() => format!(" ({})", &read_as[2..]),
                         None => String::new(),
                     };
-                    // Dependabot raises version tags, not commit pins, where its alerts are on.
-                    let dependabot = if !pinned && r.vulnerability_alerts == Some(true) { ", also raised by Dependabot" } else { "" };
                     for a in advisories {
                         let patched = a
                             .first_patched
@@ -1226,7 +1236,7 @@ fn advisory_hits(c: &Ctx) -> Outcome {
     if c.snap.action_advisories.is_none() && out.unknown > 0 {
         out.note = supply_unread(c, super::AREA_ACTION_ADVISORIES, "GitHub's advisory database for actions");
     } else if out.unknown > 0 {
-        let text = "Some uses of an action with an advisory could not be matched against its affected versions: a branch, a pre-release tag, a short tag such as `@v1` that can point at a later release the advisory lists, a commit no release tag points at, a commit whose release tags were not read (past the lookup limit, or the lookup failed), an advisory range that could not be read, or workflows that could not be read. See Coverage.";
+        let text = "Some uses of an action with an advisory could not be matched against its affected versions: a branch, a pre-release tag, a short tag such as `@v1` that can point at a later release the advisory lists and whose current release could not be told, a commit no release tag points at, a commit or short tag whose release tags were not read (past the lookup limit, or the lookup failed), an advisory range that could not be read, or workflows that could not be read. See Coverage.";
         out.note = if out.status == super::Status::Unknown { text.into() } else { format!("{} {text}", out.note).trim().to_string() };
     }
     out
@@ -2579,7 +2589,7 @@ mod artifact_poisoning_tests {
 mod short_tag_tests {
     use crate::checks::{self, Finding, Status, AREA_ACTION_VERSIONS};
     use crate::demo::snapshot;
-    use crate::model::{Snapshot, WorkflowFile};
+    use crate::model::{ShortTagRelease, Snapshot, WorkflowFile};
     use serde_json::json;
 
     /// The demo with one workflow left, in `infra`, that uses `vendor_fictional/tool@{reference}`,
@@ -2649,6 +2659,65 @@ mod short_tag_tests {
         }
         // A full version does not move.
         assert_eq!(act017(&one_use("v1.0.0", ">= 1.1.0")).status, Status::Pass);
+    }
+
+    /// The short tag resolved by the collector: judged by the release it pointed at, and said so.
+    /// `release` None is no full release on the tag's commit, and `"-"` no tag of that name.
+    fn resolved(reference: &str, range: &str, release: Option<&str>) -> Snapshot {
+        let mut snap = one_use(reference, range);
+        let repo = &mut snap.action_repos.as_mut().unwrap()[0];
+        let found = match release {
+            Some("-") => ShortTagRelease::NoTag,
+            Some(t) => ShortTagRelease::Release(t.into()),
+            None => ShortTagRelease::NoRelease,
+        };
+        repo.short_tags = Some([(reference.to_string(), found)].into());
+        repo.tags_read_at = Some("2026-12-01T09:30:00Z".into());
+        snap.gaps.retain(|g| g.area != AREA_ACTION_VERSIONS);
+        checks::add_derived_gaps(&mut snap);
+        snap
+    }
+
+    #[test]
+    fn a_resolved_short_tag_is_listed_or_passed_by_its_release() {
+        let mut snap = resolved("v1", ">= 1.1.0, < 1.4.1", Some("v1.3.2"));
+        // Dependabot reads `@v1` as 1.0.0, outside the range, so it does not raise this use.
+        snap.repos.iter_mut().find(|r| r.name == "infra").unwrap().vulnerability_alerts = Some(true);
+        let f = act017(&snap);
+        assert_eq!(f.status, Status::Fail, "{}", f.note);
+        let detail = &f.items[0].detail;
+        assert!(
+            detail.starts_with("ci.yml:6 `vendor_fictional/tool@v1` (pointed at release `v1.3.2` when its tags were read on 2026-12-01): GHSA-demo-0000-0009 (high severity) lists `>= 1.1.0, < 1.4.1` as affected"),
+            "{detail}"
+        );
+        assert!(!detail.contains("Dependabot"), "{detail}");
+        // Read as written, `@v1` is 1.0.0 in `< 1.4.1`: Dependabot raises it too, and the item says so.
+        let mut as_written = one_use("v1", "< 1.4.1");
+        as_written.repos.iter_mut().find(|r| r.name == "infra").unwrap().vulnerability_alerts = Some(true);
+        assert!(act017(&as_written).items[0].detail.ends_with(", also raised by Dependabot"));
+        assert!(checks::unmatched_versions(&snap).is_empty());
+
+        let fixed = resolved("v1", ">= 1.1.0, < 1.4.1", Some("v1.4.1"));
+        assert_eq!(act017(&fixed).status, Status::Pass);
+        assert!(checks::unmatched_versions(&fixed).is_empty());
+
+        // No full release shares the tag's commit: still not matched, with the reason.
+        let unresolved = resolved("v1", ">= 1.1.0", None);
+        assert_eq!(act017(&unresolved).status, Status::Unknown);
+        let rows = checks::unmatched_versions(&unresolved);
+        assert!(rows[0].message.contains("and no 1.x release tag points at the commit that `v1` points at"), "{}", rows[0].message);
+
+        // No tag of that name (a branch, or another case): not matched, and the row says so.
+        let branch = resolved("v1", ">= 1.1.0", Some("-"));
+        assert_eq!(act017(&branch).status, Status::Unknown);
+        let rows = checks::unmatched_versions(&branch);
+        assert!(rows[0].message.contains(", and the action has no tag named `v1` (it may be a branch)"), "{}", rows[0].message);
+
+        // A read time that is not a real day is left out, not shown.
+        let mut odd = resolved("v1", ">= 1.1.0, < 1.4.1", Some("v1.3.2"));
+        odd.action_repos.as_mut().unwrap()[0].tags_read_at = Some("2026-13-45T00:00:00Z".into());
+        let detail = act017(&odd).items[0].detail.clone();
+        assert!(detail.contains("(pointed at release `v1.3.2` when its tags were read): "), "{detail}");
     }
 }
 
