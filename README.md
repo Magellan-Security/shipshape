@@ -139,7 +139,7 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/out" shipshape demo --no-pd
 To scan an organization, pass the token in from your shell:
 
 ```
-export SHIPSHAPE_TOKEN="$(gh auth token)"   # or a token you made, see Authentication
+export SHIPSHAPE_TOKEN="$(gh auth token --hostname github.com)"   # or a token you made, see Authentication
 docker run --rm --user "$(id -u):$(id -g)" -e SHIPSHAPE_TOKEN -v "$PWD:/out" shipshape scan your-org --no-pdf
 ```
 
@@ -347,7 +347,9 @@ uploads, and GitHub ignores the suppressions on accepted risks, so read
 ### Authentication
 
 Shipshape looks for a token in `SHIPSHAPE_TOKEN`, `GH_TOKEN`, then `GITHUB_TOKEN`, and
-otherwise asks the GitHub CLI (`gh auth token`). Tokens are never accepted on the command line.
+otherwise asks the GitHub CLI for its token for the host being scanned
+(`gh auth token --hostname github.com`). Without one, it says which of these it tried and what
+to do next. Tokens are never accepted on the command line.
 
 | Token | What you get |
 |---|---|
