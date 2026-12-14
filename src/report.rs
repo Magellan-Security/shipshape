@@ -282,7 +282,7 @@ pub fn render(snap: &Snapshot, audit: &Audit, meta: &Meta) -> String {
 
     let ctx = crate::checks::Ctx::new(snap);
     let inventory = crate::actions_supply::inventory(
-        snap,
+        &ctx.supply,
         snap.repos.iter().filter(|r| r.active()).flat_map(|r| ctx.workflows(r).into_iter().flatten().map(|(_, a)| (r.name.as_str(), a))),
     );
 

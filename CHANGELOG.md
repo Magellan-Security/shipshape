@@ -103,6 +103,18 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   with its column names instead of scrolling sideways, and in `report.pdf` the "Seen in the
   wild" panel breaks between incidents instead of moving whole to the next page.
 
+### Fixed
+
+- ACT-019 also lists a `gh run download` into the workspace followed by a command in the same
+  step that can run a file (not `cd`, `echo` or another `gh run` command), and a
+  `dawidd6/action-download-artifact` whose `allow_forks` is an expression or a block scalar (not
+  worked out, so listed rather than passed). The action reads `allow_forks` only when it
+  searches for a run, so with an explicit `run_id` the fork reasons are wider than what it does.
+  The advisory and action-repository lookups behind ACT-017, ACT-018 and the Actions inventory
+  are indexed by name instead of scanned per use, and a scan looks up at most 1000 action
+  repositories and the release tags of at most 100 pinned actions, listing the rest under
+  Coverage.
+
 ### Security
 
 - Report files are written owner-only (`0700` directory, `0600` files).
