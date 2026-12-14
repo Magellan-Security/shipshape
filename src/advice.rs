@@ -91,6 +91,7 @@ const AREA_PERMISSIONS: &[(&str, &str)] = &[
     ("Repository settings", "metadata"),
     ("Repository files (workflows, CODEOWNERS, SECURITY.md, Dependabot, Renovate)", "contents"),
     ("Branch protection", "administration"),
+    (crate::checks::AREA_FORCE_PUSH_EXEMPT, "administration"),
     ("Repository rulesets", "metadata"),
     ("Deploy keys", "administration"),
     ("Repository webhooks", "repository_hooks"),

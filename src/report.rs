@@ -195,6 +195,11 @@ fn gap_hint(gap: &Gap, snap: &Snapshot) -> String {
     if gap.status == 200 && gap.area == "Ruleset bypass lists" {
         return "Nothing to change on the token; check the bypass lists of the rulesets on these default branches by hand (repository Settings, Rules, Rulesets).".into();
     }
+    // GraphQL answers that came back incomplete (200) or with errors (422).
+    if gap.area == crate::checks::AREA_FORCE_PUSH_EXEMPT && matches!(gap.status, 200 | 422) {
+        return "Check who may force push on these default branches by hand: repository Settings, Branches, the rule's Allow force pushes."
+            .into();
+    }
     let org_roles = [crate::checks::AREA_ORG_ROLES, crate::checks::AREA_ORG_ROLE_ASSIGNMENTS].contains(&gap.area.as_str());
     if org_roles && matches!(gap.status, 200 | 422) {
         return "Nothing to change on the token; check who holds each role under Organization settings, Organization roles, Role assignments by hand.".into();
@@ -282,7 +287,7 @@ pub fn render(snap: &Snapshot, audit: &Audit, meta: &Meta) -> String {
 
     let ctx = crate::checks::Ctx::new(snap);
     let inventory = crate::actions_supply::inventory(
-        snap,
+        &ctx.supply,
         snap.repos.iter().filter(|r| r.active()).flat_map(|r| ctx.workflows(r).into_iter().flatten().map(|(_, a)| (r.name.as_str(), a))),
     );
 
@@ -1098,7 +1103,8 @@ fn actions_inventory(h: &mut String, snap: &Snapshot, rows: &[crate::actions_sup
         let hits: usize = r.advisories.iter().map(|(_, n)| n).sum();
         let _ = write!(
             h,
-            r###"<tr><td class="name"><code>{name}</code><span class="under">{refs}</span></td><td class="num" data-sort="{nrepos}">{repos}<span class="under">{workflows}</span></td><td class="num" data-sort="{pinned}">{pinned} of {uses}</td><td>{archived}</td><td class="detail" data-sort="{hits}">{advisories}</td></tr>"###,
+            // data-label: the column name, shown above each value when a phone stacks the row.
+            r###"<tr><td class="name"><code>{name}</code><span class="under">{refs}</span></td><td class="num" data-label="Used in" data-sort="{nrepos}">{repos}<span class="under">{workflows}</span></td><td class="num" data-label="Pinned to a commit" data-sort="{pinned}">{pinned} of {uses}</td><td data-label="Archived">{archived}</td><td class="detail" data-label="Advisories" data-sort="{hits}">{advisories}</td></tr>"###,
             name = esc(&r.name),
             refs = refs.join(" "),
             nrepos = r.repos.len(),
@@ -1559,6 +1565,10 @@ mod tests {
         // A ruleset bypass list read without its ruleset ids has no files to review.
         let bypass = Gap { status: 200, area: "Ruleset bypass lists".into(), ..Default::default() };
         assert!(gap_hint(&bypass, &with(Some("repo"))).contains("bypass lists"));
+        for status in [200, 422] {
+            let force = Gap { status, area: crate::checks::AREA_FORCE_PUSH_EXEMPT.into(), ..Default::default() };
+            assert!(gap_hint(&force, &with(Some("repo"))).contains("Allow force pushes"), "{status}");
+        }
         // Organization roles GitHub says are not enabled: no scope would help.
         let roles = |status: u16| Gap {
             status,
@@ -2019,6 +2029,28 @@ mod tests {
         }
         let html = render(&snap, &clear, &Meta::default());
         assert!(incident_panel(&html).is_none() && !html.contains(chip) && !html.contains(r#"id="incidents""#));
+    }
+
+    #[test]
+    fn phone_and_print_layout_hooks_are_in_place() {
+        let snap = crate::demo::snapshot();
+        let audit = crate::checks::run(&snap);
+        let html = render(&snap, &audit, &Meta::default());
+        // A phone stacks each inventory row and labels every value but the name with its column.
+        let start = html.find(r#"<section id="actions-inventory""#).unwrap();
+        let inventory = &html[start..start + html[start..].find("</section>").unwrap()];
+        let rows = inventory.matches("<tr><td class=\"name\">").count();
+        assert!(rows > 0);
+        for label in ["Used in", "Pinned to a commit", "Archived", "Advisories"] {
+            assert_eq!(inventory.matches(&format!(r#"data-label="{label}""#)).count(), rows, "{label}");
+        }
+        let phone = &CSS[CSS.find("@media screen and (max-width: 860px)").unwrap()..];
+        assert!(phone.contains("#actions-inventory td[data-label]::before {") && phone.contains("content: attr(data-label)"));
+        // Above the breakpoint the name stays on one line; the two queries must meet.
+        assert!(CSS.contains("@media (min-width: 861px) { #actions-inventory td.name > code"));
+        // In print the incident panel may break between incidents, never inside one.
+        let print = &CSS[CSS.find("@media print").unwrap()..];
+        assert!(print.contains("#incidents { break-inside: auto;") && print.contains(".incidents > li { break-inside: avoid"));
     }
 
     #[test]
