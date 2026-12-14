@@ -1505,7 +1505,7 @@ mod tests {
     #[test]
     fn failed_supply_lookups_are_unknown_not_clear() {
         let gh = GitHub::offline();
-        let c = Collector { gh: &gh, org: "acme-demo", gaps: Mutex::new(Vec::new()) };
+        let c = Collector { gh: &gh, org: "acme_fictional", gaps: Mutex::new(Vec::new()) };
         let mut snap = crate::demo::snapshot();
         snap.action_advisories = None;
         snap.action_repos = None;

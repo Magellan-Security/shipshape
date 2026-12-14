@@ -12,7 +12,7 @@ pub(crate) use access::{role_kind, RoleKind};
 
 use std::collections::HashMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::dates;
 use crate::model::{Gap, Repo, Snapshot};
@@ -137,13 +137,33 @@ impl Status {
 }
 
 /// One affected thing: a repository, a person, an app.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Item {
     pub name: String,
     pub url: String,
     pub detail: String,
     /// Repository this item belongs to, when there is one (drives the per-repository view).
     pub repo: String,
+    /// For a workflow check: each place in the repository's workflow files that failed it.
+    /// `detail` shows the first few of them as text; this is the full list, for SARIF.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hits: Vec<Hit>,
+}
+
+/// One place in a workflow file that fails a check.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hit {
+    /// The file's path in the repository, e.g. `.github/workflows/ci.yml`.
+    pub path: String,
+    /// 1-based line number; 0 when the finding is about the whole file.
+    pub line: usize,
+    /// What was found there, as the detail text words it.
+    pub what: String,
+    /// What the finding is, when `what` also describes its surroundings (which can change
+    /// while the finding stays). Empty means `what`. SARIF fingerprints use it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub key: String,
 }
 
 #[derive(Debug, Clone)]
@@ -302,7 +322,7 @@ impl<'a> Ctx<'a> {
 }
 
 pub fn repo_item(r: &Repo, detail: impl Into<String>) -> Item {
-    Item { name: r.name.clone(), url: r.html_url.clone(), detail: detail.into(), repo: r.name.clone() }
+    Item { name: r.name.clone(), url: r.html_url.clone(), detail: detail.into(), repo: r.name.clone(), ..Default::default() }
 }
 
 pub fn plural(n: usize, one: &str, many: &str) -> String {
@@ -1178,9 +1198,7 @@ mod tests {
             fix: "",
             refs: &[],
             status,
-            items: (0..failing)
-                .map(|i| Item { name: format!("r{i}"), url: String::new(), detail: String::new(), repo: format!("r{i}") })
-                .collect(),
+            items: (0..failing).map(|i| Item { name: format!("r{i}"), repo: format!("r{i}"), ..Default::default() }).collect(),
             assessed,
             unknown: 0,
             note: String::new(),
@@ -1288,7 +1306,7 @@ mod tests {
         act.status = Status::Fail;
         act.assessed = 20;
         act.all_or_nothing = false;
-        act.items = vec![Item { name: "r0".into(), url: String::new(), detail: String::new(), repo: "r0".into() }];
+        act.items = vec![Item { name: "r0".into(), repo: "r0".into(), ..Default::default() }];
         assert_eq!(score(&a.findings).0, Some(99));
     }
 

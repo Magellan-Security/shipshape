@@ -16,6 +16,7 @@ mod incidents;
 mod model;
 mod pdf;
 mod report;
+mod sarif;
 mod workflows;
 
 use std::path::{Path, PathBuf};
@@ -147,6 +148,12 @@ struct OutputArgs {
     /// Append a Markdown summary (score, changes since --baseline, failing checks) to this file, e.g. "$GITHUB_STEP_SUMMARY". Names of repositories and people are left out
     #[arg(long, value_name = "FILE")]
     summary_md: Option<PathBuf>,
+    /// Write the results as SARIF 2.1.0 to this file, for GitHub code scanning (github/codeql-action/upload-sarif) or another SARIF reader
+    #[arg(long, value_name = "FILE")]
+    sarif: Option<PathBuf>,
+    /// With --sarif: the file in the uploading repository that every result points at [default: the running workflow, from $GITHUB_WORKFLOW_REF, else .github/workflows/shipshape.yml]
+    #[arg(long, value_name = "PATH", value_parser = sarif::parse_anchor, requires = "sarif")]
+    sarif_anchor: Option<String>,
     /// Print less
     #[arg(long, short)]
     quiet: bool,
@@ -298,6 +305,18 @@ fn finish(snap: &Snapshot, out: &OutputArgs, api_calls: Option<usize>, save_snap
     write_private(&dir.join("findings.json"), serde_json::to_string_pretty(&findings)?.as_bytes())?;
     // Always: it is small, and the same data as findings.json, laid out for spreadsheets.
     write_private(&dir.join("findings.csv"), export::findings_csv(&audit, delta.as_ref(), acceptance.as_ref()).as_bytes())?;
+    if let Some(path) = &out.sarif {
+        let workflow_ref = std::env::var("GITHUB_WORKFLOW_REF").ok();
+        let anchor = out.sarif_anchor.clone().unwrap_or_else(|| sarif::default_anchor(workflow_ref.as_deref()));
+        let input = sarif::Input { snap, audit: &audit, anchor: &anchor, delta: delta.as_ref(), acceptance: acceptance.as_ref() };
+        let log = sarif::render(&input);
+        let text = serde_json::to_string(&log)?;
+        write_private(path, text.as_bytes())?;
+        // Also with --quiet: each one changes what code scanning shows.
+        for warning in sarif::warnings(&input, &log, text.len()) {
+            eprintln!("shipshape: --sarif: {warning}");
+        }
+    }
     if save_snapshot {
         write_private(&dir.join("snapshot.json"), serde_json::to_string_pretty(snap)?.as_bytes())?;
     }
@@ -892,6 +911,7 @@ mod tests {
             url: String::new(),
             detail: String::new(),
             reason: String::new(),
+            hits: Vec::new(),
         }
     }
 

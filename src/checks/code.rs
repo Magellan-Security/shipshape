@@ -343,7 +343,7 @@ fn alerts(
                     item.url = format!("{}/security", r.html_url);
                     item
                 }
-                None => Item { name: name.to_string(), url: String::new(), detail, repo: name.to_string() },
+                None => Item { name: name.to_string(), url: String::new(), detail, repo: name.to_string(), ..Default::default() },
             };
             (rank, item)
         })
@@ -466,7 +466,7 @@ fn bypassed_closed(c: &Ctx, list: Option<&[BypassedClosed]>) -> Outcome {
                     item.url = format!("{}/security/secret-scanning", r.html_url);
                     item
                 }
-                None => Item { name: name.to_string(), url: String::new(), detail, repo: name.to_string() },
+                None => Item { name: name.to_string(), url: String::new(), detail, repo: name.to_string(), ..Default::default() },
             }
         })
         .collect();

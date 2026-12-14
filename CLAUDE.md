@@ -45,6 +45,7 @@ src/baseline.rs    --baseline / --fail-on-new: compare with an earlier findings.
 src/accept.rs      --accept: accepted risks with a reason and an expiry
 src/advice.rs      which scope or fine-grained permission to add for a Coverage gap
 src/export.rs      CI outputs: --summary-md job summary and findings.csv
+src/sarif.rs       --sarif: SARIF 2.1.0 for GitHub code scanning
 src/dates.rs       day-precision date handling ("how old is this")
 src/incidents.rs   "Seen in the wild": public incidents mapped to the checks they relate to
 tests/cli.rs       end-to-end tests of the built binary

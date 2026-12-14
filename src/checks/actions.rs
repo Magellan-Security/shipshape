@@ -1,10 +1,11 @@
 //! GitHub Actions: policy, workflow content, secrets, runners and environments.
 
-use super::{plural, Category, Check, Ctx, Item, Outcome, Severity, V};
+use super::{plural, Category, Check, Ctx, Hit, Item, Outcome, Severity, V};
 use crate::dates::human_age;
 use crate::model::{b, Repo, Runner, RunnerGroup, Secret, SelectedActions};
 use crate::workflows::{Analysis, ArtifactSource, ForkArtifacts, Uses};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 const DOC_HARDEN: &str =
     "https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions";
@@ -32,9 +33,19 @@ const GHSA_DAWIDD6: &str = "https://github.com/advisories/GHSA-5xr6-xhww-33m4";
 const FIRST_PARTY: &[&str] = &["actions", "github"];
 
 /// A per-repository check over workflow files. `find` returns one line of
-/// evidence per problem, as `(path, line, what)`.
+/// evidence per problem, as `(line, what)`; line 0 is the whole file. Each failing
+/// repository's item gets the first few as `detail` and all of them as `hits`.
 fn workflow_check(c: &Ctx, find: impl Fn(&Repo, &str, &Analysis) -> Vec<(usize, String)>) -> Outcome {
-    c.each_repo("No repositories with Actions enabled have workflow files.", |r| {
+    workflow_check_keyed(c, |r, path, a| find(r, path, a).into_iter().map(|(line, what)| (line, what, String::new())).collect())
+}
+
+/// [`workflow_check`] for a check whose `what` depends on more than the finding itself
+/// (the repository's visibility, the workflow's other triggers): `find` also returns a
+/// fixed `key` for each problem, so its code scanning alert is still matched when that
+/// context changes.
+fn workflow_check_keyed(c: &Ctx, find: impl Fn(&Repo, &str, &Analysis) -> Vec<(usize, String, String)>) -> Outcome {
+    let found: RefCell<HashMap<String, Vec<Hit>>> = RefCell::default();
+    let mut out = c.each_repo("No repositories with Actions enabled have workflow files.", |r| {
         // Workflows cannot run where Actions is switched off.
         if !actions_enabled(r) {
             return V::Skip;
@@ -46,20 +57,28 @@ fn workflow_check(c: &Ctx, find: impl Fn(&Repo, &str, &Analysis) -> Vec<(usize, 
             return V::Skip;
         }
         let mut hits: Vec<String> = Vec::new();
+        let mut structured = Vec::new();
         for (path, analysis) in files {
             let short = path.rsplit('/').next().unwrap_or(path);
-            for (line, what) in find(r, path, analysis) {
+            for (line, what, key) in find(r, path, analysis) {
                 hits.push(if line == 0 { format!("{short}: {what}") } else { format!("{short}:{line} {what}") });
+                structured.push(Hit { path: path.clone(), line, what, key });
             }
         }
         if hits.is_empty() {
             V::Pass
         } else {
+            found.borrow_mut().insert(r.name.clone(), structured);
             let shown = hits.iter().take(6).cloned().collect::<Vec<_>>().join(" · ");
             let more = if hits.len() > 6 { format!(" · and {} more", hits.len() - 6) } else { String::new() };
             V::Fail(format!("{shown}{more}"))
         }
-    })
+    });
+    let mut found = found.into_inner();
+    for item in &mut out.items {
+        item.hits = found.remove(&item.repo).unwrap_or_default();
+    }
+    out
 }
 
 fn setting(r: &Repo, which: fn(&Repo) -> &Option<serde_json::Value>, key: &str) -> Option<serde_json::Value> {
@@ -482,7 +501,7 @@ fn runner_groups(c: &Ctx) -> Outcome {
             if g.restricted_to_workflows {
                 detail.push_str("; limited to selected workflows");
             }
-            items.push(Item { name, url: String::new(), detail, repo: String::new() });
+            items.push(Item { name, url: String::new(), detail, repo: String::new(), ..Default::default() });
         }
     }
     let unplaced = runners.iter().filter(|r| r.runner_group_id.is_none_or(|id| !groups.iter().any(|g| g.id == id))).count();
@@ -569,6 +588,7 @@ fn fork_pr_approval(c: &Ctx) -> Outcome {
                     url: String::new(),
                     detail: "new public repositories start with approval only for accounts new to GitHub".into(),
                     repo: String::new(),
+                    ..Default::default()
                 });
                 assessed += 1;
             }
@@ -606,7 +626,7 @@ fn fork_pr_approval(c: &Ctx) -> Outcome {
 fn untrusted_checkouts(c: &Ctx) -> Outcome {
     let dotcom = crate::github::is_dotcom(&c.snap.api_url);
     let (refused, blocked) = (Cell::new(0), Cell::new(0));
-    let mut out = workflow_check(c, |r, _, a| {
+    let mut out = workflow_check_keyed(c, |r, _, a| {
         // With a lockfile, or where there may be one, an older actions/checkout than `uses:` names can run.
         let unlocked = r.files.as_ref().is_some_and(|f| f.actions_lock == Some(false));
         let counts = |l: &&usize| !(dotcom && unlocked && a.refused_checkouts.binary_search(l).is_ok());
@@ -626,7 +646,8 @@ fn untrusted_checkouts(c: &Ctx) -> Outcome {
                 ""
             }
         };
-        lines.into_iter().map(|l| (*l, format!("{what}{}", note(l)))).collect()
+        // The text names the triggers and whether GitHub blocks them; the finding is the checkout.
+        lines.into_iter().map(|l| (*l, format!("{what}{}", note(l)), "checkout of pull request code".to_string())).collect()
     });
     if blocked.get() > 0 {
         let these = plural(blocked.get(), "workflow listed here has", "workflows listed here have");
@@ -849,7 +870,7 @@ pub fn checks() -> Vec<Check> {
                     let items = list
                         .iter()
                         .filter(|s| s.visibility == "all")
-                        .map(|s| Item { name: s.name.clone(), url: String::new(), detail: "visible to all repositories".into(), repo: String::new() })
+                        .map(|s| Item { name: s.name.clone(), url: String::new(), detail: "visible to all repositories".into(), repo: String::new(), ..Default::default() })
                         .collect();
                     Outcome::from_items(items, list.len(), 0, "The organization has no Actions secrets.")
                 }
@@ -893,6 +914,7 @@ pub fn checks() -> Vec<Check> {
                                 url: String::new(),
                                 detail: stale_detail(&mut stale, list.len(), unreadable),
                                 repo: String::new(),
+                                ..Default::default()
                             });
                         }
                         if unread {

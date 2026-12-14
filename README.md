@@ -170,6 +170,7 @@ shipshape scan your-org --fail-on-unknown  # exit 3 if anything could not be ass
 shipshape scan your-org --baseline last/findings.json --fail-on-new high  # exit 2 only for what is new or worse
 shipshape scan your-org --accept shipshape-accept.json --fail-on high  # risks you accepted do not trip the gate
 shipshape scan your-org --summary-md "$GITHUB_STEP_SUMMARY"  # job summary in GitHub Actions
+shipshape scan your-org --sarif shipshape.sarif  # SARIF for GitHub code scanning
 shipshape demo                          # see the report for a fictional organization
 ```
 
@@ -191,7 +192,10 @@ time the data was collected (`--out DIR` picks another):
   when Shipshape could not confirm that it saw them all. With `--baseline` it also has
   a `baseline` section listing what is new, worse, fixed and could not be confirmed, and with
   `--accept` an `acceptance` section listing what the accept file covers, what expired and any
-  warnings.
+  warnings. An item of a workflow check also lists every place it was found, as `hits`
+  (`path`, `line`, `what`, and a fixed `key` where `what` also describes the surroundings), and
+  so does an item the comparison could not confirm. A later `--baseline` counts those
+  unconfirmed items as still failing until a run can see them.
 - `findings.csv`: one row per failing item for spreadsheets and trackers; cells that a
   spreadsheet would run as a formula are prefixed with `'`. With `--accept`, the `accepted`
   column is `yes` or `expired`, and the reason and date come from the matching entry, expired
@@ -304,6 +308,75 @@ steps:
       path: shipshape-reports/
       retention-days: 14
 ```
+
+### GitHub code scanning
+
+`--sarif FILE` also writes the results as [SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html),
+the format GitHub code scanning and other code analysis tools read. It works with `scan`, `report`
+and `demo` (`shipshape demo --sarif demo.sarif` shows the file for the fictional organization).
+Each check is a rule. Each failing item is a result, and a workflow check has one result for each
+place it found in a workflow file. Critical and high checks are errors, medium ones warnings, and
+low and info ones notes; each check's `security-severity` puts it in the matching code scanning
+band (9.5, 8.0, 5.5 and 2.0; none for info).
+
+Upload the file to a **private repository that only the people who handle these findings can
+access**:
+
+- Anyone with write access to the repository can see its code scanning alerts, and these alerts
+  describe the whole organization's weak points.
+- Code scanning on a private repository needs GitHub Code Security, a paid product. It is free on
+  public repositories, but there the workflow logs, artifacts and alerts shown on pull requests
+  are public (the list of alerts still needs write access).
+
+```yaml
+permissions:
+  contents: read
+  security-events: write  # upload code scanning results
+  actions: read           # only needed in a private repository
+steps:
+  # Install Shipshape as in the steps above, then:
+  - name: Shipshape
+    env:
+      SHIPSHAPE_TOKEN: ${{ secrets.SHIPSHAPE_TOKEN }}
+    run: >
+      shipshape scan your-org --out shipshape-reports/latest
+      --baseline baseline/findings.json --fail-on high
+      --sarif shipshape.sarif
+  - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+    if: always()  # --fail-on exits non-zero, which would skip the upload
+    with:
+      sarif_file: shipshape.sarif
+```
+
+How the results appear:
+
+- **Every result points at one file.** One upload goes to one repository, and GitHub places each
+  result in a file of that repository, so every result points at the same anchor file in the
+  repository that uploads: the workflow that runs Shipshape (read from `GITHUB_WORKFLOW_REF`),
+  the path given with `--sarif-anchor PATH`, or `.github/workflows/shipshape.yml`. Shipshape
+  cannot check that the file exists there. Where a finding really is, such as
+  `web-app/.github/workflows/ci.yml:12`, is in the alert's message, and in the result's
+  `shipshape/repo`, `shipshape/path` and `shipshape/line` properties for other tools.
+- **Each organization needs its own category**, or uploads to the same repository replace each
+  other's alerts. Shipshape sets it to `shipshape/<org>/` (`automationDetails.id`, which takes
+  precedence over the upload action's `category` input), so keep one organization per file.
+- **Accepted risks stay in the file.** An item covered by `--accept` carries a SARIF suppression
+  (status `accepted`, with your reason). GitHub code scanning ignores suppressions, so dismiss
+  these alerts in GitHub as well. They are never left out: a result missing from an upload closes
+  its alert as fixed.
+- **Unknown is not fixed.** A check that could not be fully assessed is a note under the rule
+  `SHIP-COVERAGE`, which closes once the data can be read; the Coverage gaps are also listed in
+  the run's `toolExecutionNotifications`, which GitHub ignores. When data cannot be read, findings
+  in it are missing and their alerts would close as fixed. With `--baseline`, Shipshape keeps
+  those results in the file, marked "not confirmed this run". This holds run after run when each
+  run's `findings.json` is the next run's baseline: what a run could not confirm counts as failing
+  in the next comparison. Without `--baseline`, Shipshape prints a warning.
+- **Alerts are matched across runs** by a fingerprint of the check, repository and item (for a
+  workflow, the file and what was found there, not the line number), so editing a file does not
+  reopen them.
+- **Limits:** GitHub shows the 5,000 most severe results of a run, and rejects a run with more
+  than 25,000 results or a file over 10 MB gzip-compressed. Shipshape warns when a file may run
+  into these.
 
 ### Authentication
 
@@ -418,7 +491,9 @@ no score at all. Use it to track one organization over time. It is not a certifi
   tokens.
 - **The report treats GitHub data as hostile.** Repository names, descriptions and alert
   titles are escaped; links are only made for `https://` URLs; the page ships a
-  Content-Security-Policy that allows only its own inline style and script, by hash.
+  Content-Security-Policy that allows only its own inline style and script, by hash. In the
+  SARIF file, GitHub text has its control characters removed and its square brackets replaced,
+  so it cannot add links to an alert, and every alert title starts with the check's own title.
 - **Few dependencies.** `ureq`, `serde`, `serde_json`, `clap`, `sha2`, `base64`, `anyhow`.
 
 ## What it does not do

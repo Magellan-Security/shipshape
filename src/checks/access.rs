@@ -51,7 +51,7 @@ pub fn checks() -> Vec<Check> {
                     return Outcome::unknown("Only organization owners can list this.");
                 };
                 let web = web_base(c);
-                let person = |login: &String, detail: &str| Item { name: login.clone(), url: format!("{web}/{login}"), detail: detail.into(), repo: String::new() };
+                let person = |login: &String, detail: &str| Item { name: login.clone(), url: format!("{web}/{login}"), detail: detail.into(), repo: String::new(), ..Default::default() };
                 let mut items: Vec<Item> = members.iter().map(|l| person(l, "member, no second factor")).collect();
                 let outside = c.snap.outside_two_factor_disabled.as_deref();
                 items.extend(outside.unwrap_or(&[]).iter().map(|l| person(l, "outside collaborator, no second factor")));
@@ -174,7 +174,7 @@ pub fn checks() -> Vec<Check> {
                                 (false, None) => "pending; the date it was sent could not be read".to_string(),
                                 _ => return None,
                             };
-                            Some(Item { name: i.invitee.clone(), url: String::new(), detail, repo: String::new() })
+                            Some(Item { name: i.invitee.clone(), url: String::new(), detail, repo: String::new(), ..Default::default() })
                         })
                         .collect();
                     let unread = usize::from(c.snap.failed_invitations_unread);
@@ -479,9 +479,16 @@ fn org_role_admins(c: &Ctx) -> Outcome {
                     url: format!("{web}/orgs/{}/teams/{}", c.org_login, h.name),
                     detail,
                     repo: String::new(),
+                    ..Default::default()
                 }
             } else {
-                Item { name: h.name.to_string(), url: format!("{web}/{}", h.name), detail: roles, repo: String::new() }
+                Item {
+                    name: h.name.to_string(),
+                    url: format!("{web}/{}", h.name),
+                    detail: roles,
+                    repo: String::new(),
+                    ..Default::default()
+                }
             }
         })
         .collect();
@@ -542,7 +549,7 @@ fn people_list(c: &Ctx, logins: Option<&[String]>, detail: &str) -> Outcome {
     let web = web_base(c);
     let items = logins
         .iter()
-        .map(|l| Item { name: l.clone(), url: format!("{web}/{l}"), detail: detail.to_string(), repo: String::new() })
+        .map(|l| Item { name: l.clone(), url: format!("{web}/{l}"), detail: detail.to_string(), repo: String::new(), ..Default::default() })
         .collect();
     Outcome::from_items(items, total, 0, "")
 }

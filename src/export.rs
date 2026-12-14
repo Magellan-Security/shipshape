@@ -302,6 +302,7 @@ mod tests {
             url: String::new(),
             detail: String::new(),
             reason: String::new(),
+            hits: Vec::new(),
         }
     }
 
