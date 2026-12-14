@@ -12,7 +12,7 @@ Shipshape has not had a release yet. This section describes what is on `main` to
 ### Added
 
 - `shipshape scan <org>`: a read-only audit of a GitHub organization through the GitHub API
-  (`GET` requests and GraphQL queries only), with 62 checks in seven areas:
+  (`GET` requests and GraphQL queries only), with 64 checks in seven areas:
   - Identity & access: two-factor requirement and members without it, base permission, owner
     count, outside collaborators with admin, stale invitations, people and teams who are admins
     of every repository or CI/CD admins through organization roles.
@@ -67,6 +67,11 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   download another run's artifacts into the workspace and then run something there, including
   `actions/download-artifact` 4.0.0 to 4.1.2 and `dawidd6/action-download-artifact` versions
   that search forks' runs.
+- Actions supply chain: ACT-017 lists workflows that use an action version a published GitHub
+  advisory names as affected (matched as GitHub does, including actions pinned to a commit
+  through the release tag on that commit), and ACT-018 lists actions whose repository is
+  archived. The report gains an Actions inventory: each action, where it is used, how it is
+  pinned, whether it is archived and the advisories that name it.
 
 ### Security
 

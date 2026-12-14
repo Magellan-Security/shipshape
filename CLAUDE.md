@@ -36,6 +36,7 @@ src/github.rs      read-only API client (ureq)
 src/collect.rs     organization -> Snapshot; records what it could not read as gaps
 src/model.rs       the Snapshot types
 src/workflows.rs   line-based workflow file analysis
+src/actions_supply.rs  advisory version matching and the Actions inventory (ACT-017, ACT-018)
 src/checks/        the checks (pure functions of a Snapshot) and the score
 src/report.rs      HTML rendering; assets/report.css and assets/report.js are inlined
 src/pdf.rs         report.pdf via an installed Chromium-family browser (headless, offline)

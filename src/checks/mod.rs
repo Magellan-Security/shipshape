@@ -465,6 +465,64 @@ pub(crate) const AREA_ORG_ROLES: &str = "Organization roles";
 pub(crate) const AREA_ORG_ROLE_ASSIGNMENTS: &str = "Organization role assignments";
 pub(crate) const AREA_SELECTED_ACTIONS: &str = "Allowed actions list";
 pub(crate) const AREA_ORG_SELECTED_ACTIONS: &str = "Organization allowed actions list";
+/// GitHub's advisory database for actions (ACT-017). No token permission reads it.
+pub(crate) const AREA_ACTION_ADVISORIES: &str = "Actions advisory database";
+/// Whether each action's repository is archived (ACT-018). One gap per action, named in the message.
+pub(crate) const AREA_ACTION_REPOS: &str = "Action repositories";
+/// Release tags of an action pinned to a commit, to tell which version the commit is.
+pub(crate) const AREA_ACTION_TAGS: &str = "Action release tags";
+/// Uses whose version could not be matched against the advisories naming the action.
+pub(crate) const AREA_ACTION_VERSIONS: &str = "Action versions";
+
+/// Whether any inspected workflow uses an action from another repository.
+fn uses_actions(snap: &Snapshot) -> bool {
+    let ctx = Ctx::new(snap);
+    snap.repos
+        .iter()
+        .filter(|r| r.active())
+        .filter_map(|r| ctx.workflows(r))
+        .flatten()
+        .any(|(_, a)| a.uses.iter().any(|(_, u)| matches!(u, crate::workflows::Uses::Action { .. })))
+}
+
+/// Per repository, the uses of an action with an advisory whose version could not be matched,
+/// and why, as Coverage rows; the collector records them. Nothing when the advisories
+/// themselves were not read.
+pub(crate) fn unmatched_versions(snap: &Snapshot) -> Vec<Gap> {
+    if snap.action_advisories.is_none() {
+        return Vec::new();
+    }
+    let ctx = Ctx::new(snap);
+    let mut out = Vec::new();
+    for r in snap.repos.iter().filter(|r| r.active() && actions::actions_enabled(r)) {
+        let mut why: Vec<String> = Vec::new();
+        for (_, a) in ctx.workflows(r).into_iter().flatten() {
+            for (_, u) in &a.uses {
+                let crate::workflows::Uses::Action { name, reference, pinned, .. } = u else { continue };
+                if let crate::actions_supply::Verdict::Unknown(reason) = crate::actions_supply::judge(snap, name, reference, *pinned) {
+                    let text = format!("{name}@{}: {reason}", reference.get(..12).unwrap_or(reference));
+                    if !why.contains(&text) {
+                        why.push(text);
+                    }
+                }
+            }
+        }
+        if !why.is_empty() {
+            let more = if why.len() > 3 { format!("; and {} more", why.len() - 3) } else { String::new() };
+            out.push(Gap {
+                area: AREA_ACTION_VERSIONS.into(),
+                repo: r.name.clone(),
+                status: 200,
+                message: format!(
+                    "These uses of an action with a published advisory could not be matched against its affected versions: {}{more}.",
+                    why.iter().take(3).cloned().collect::<Vec<_>>().join("; ")
+                ),
+                ..Default::default()
+            });
+        }
+    }
+    out
+}
 
 /// The gap the collector recorded for an area and repository (empty for the
 /// organization), leaving out the "not in this snapshot" rows added here.
@@ -503,6 +561,7 @@ pub(crate) fn org_not_in_snapshot(snap: &Snapshot) -> Vec<&'static str> {
     let actions = !actions::org_actions_off(snap);
     // ACT-016 needs the runner groups only when there are organization runners to place in them.
     let groups = actions && snap.runner_groups.is_none() && snap.org_runners.as_ref().is_some_and(|r| !r.is_empty());
+    let supply = actions && (snap.action_advisories.is_none() || snap.action_repos.is_none()) && uses_actions(snap);
     [
         (AREA_ORG_FORK_PRIVATE, actions && snap.org_fork_pr_private.is_none()),
         (AREA_ORG_FORK_APPROVAL, actions && snap.org_fork_pr_approval.is_none()),
@@ -512,6 +571,8 @@ pub(crate) fn org_not_in_snapshot(snap: &Snapshot) -> Vec<&'static str> {
         ),
         (AREA_RUNNER_GROUPS, groups),
         (AREA_ORG_ROLES, snap.org_roles.is_none()),
+        (AREA_ACTION_ADVISORIES, supply && snap.action_advisories.is_none()),
+        (AREA_ACTION_REPOS, supply && snap.action_repos.is_none()),
     ]
     .into_iter()
     .filter(|(area, missing)| *missing && recorded_gap(snap, area, "").is_none())

@@ -252,7 +252,7 @@ pub fn snapshot() -> Snapshot {
                 "deploy_keys": [], "hooks": [], "outside_collaborators": [],
                 "vulnerability_alerts": true, "code_scanning_default_setup": "unavailable",
                 "actions_permissions": strict_actions, "actions_workflow": read_token,
-                "selected_actions": {"github_owned_allowed": true, "verified_allowed": false, "patterns_allowed": ["example-vendor/*"]},
+                "selected_actions": {"github_owned_allowed": true, "verified_allowed": false, "patterns_allowed": ["example-vendor_fictional/*"]},
                 "secrets": [], "runners": [],
                 "environments": [{"name": "production", "required_reviewers": true, "wait_timer": false, "branch_policy": true, "admins_can_bypass": false}],
                 "workflows": [{"path": ".github/workflows/ci.yml", "text": wf_pinned()}, {"path": ".github/workflows/preview-report.yml", "text": WF_PREVIEW_REPORT}],
@@ -299,7 +299,68 @@ pub fn snapshot() -> Snapshot {
             }
         ]
     });
-    serde_json::from_value(value).expect("the demo snapshot matches the model")
+    let mut snap: Snapshot = serde_json::from_value(value).expect("the demo snapshot matches the model");
+    actions_supply(&mut snap);
+    snap
+}
+
+/// A commit that a fictional action's release tag points at.
+const VENDOR_SHA: &str = "5f3c9a1e2b7d4c6f8a0e1d2c3b4a5f6e7d8c9b0a";
+
+/// ACT-017 and ACT-018: a release workflow in `web-app`, and advisories that are as fictional as the
+/// actions they name (ids of GitHub's shape that no real advisory has). Real actions get no advisory.
+fn actions_supply(snap: &mut Snapshot) {
+    let release = format!(
+        "name: Release\non:\n  push:\n    tags: ['v*']\npermissions:\n  contents: write\njobs:\n  release:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{SHA} # v4.2.2\n      - uses: example-vendor_fictional/sign-artifacts@{VENDOR_SHA} # v1.3.0\n      - uses: example-vendor_fictional/legacy-upload@v1\n      - uses: example-vendor_fictional/notify@main\n"
+    );
+    if let Some(web) = snap.repos.iter_mut().find(|r| r.name == "web-app") {
+        web.workflows
+            .get_or_insert_with(Vec::new)
+            .push(crate::model::WorkflowFile { path: ".github/workflows/release.yml".into(), text: release });
+    }
+    let fictional = |id: &str, sev: &str, what: &str, package: &str, range: &str, patched: Option<&str>| json!({"ghsa_id": id, "severity": sev, "summary": format!("Fictional advisory for the demo: {what}"), "package": package, "range": range, "first_patched": patched});
+    snap.action_advisories = serde_json::from_value(json!([
+        fictional(
+            "GHSA-2222-2222-2222",
+            "high",
+            "the v2 tag pointed at a malicious commit for two hours; it has been restored.",
+            "some-vendor_fictional/deploy-preview",
+            "= 2",
+            None
+        ),
+        fictional(
+            "GHSA-3333-3333-3333",
+            "medium",
+            "signing keys are written to the job log.",
+            "example-vendor_fictional/sign-artifacts",
+            ">= 1.0.0, < 1.4.1",
+            Some("1.4.1")
+        ),
+        fictional(
+            "GHSA-4444-4444-4444",
+            "low",
+            "webhook URLs are written to the job log.",
+            "example-vendor_fictional/notify",
+            "< 3.1.0",
+            Some("3.1.0")
+        ),
+    ]))
+    .ok();
+    let repo = |name: &str, archived: bool| json!({"name": name, "archived": archived});
+    snap.action_repos = serde_json::from_value(json!([
+        repo("actions/checkout", false),
+        repo("actions/download-artifact", false),
+        repo("pnpm/action-setup", false),
+        repo("some-vendor_fictional/deploy-preview", false),
+        repo("example-vendor_fictional/legacy-upload", true),
+        repo("example-vendor_fictional/notify", false),
+        {"name": "example-vendor_fictional/sign-artifacts", "archived": false, "pinned_tags": {VENDOR_SHA: "v1.3.0"}},
+    ]))
+    .ok();
+    // `example-vendor_fictional/notify@main` is a branch: recorded under Coverage, as the collector does.
+    let unmatched = crate::checks::unmatched_versions(snap);
+    snap.gaps.extend(unmatched);
+    snap.gaps.sort_by(|a, b| (&a.area, &a.repo).cmp(&(&b.area, &b.repo)));
 }
 
 #[cfg(test)]
@@ -468,6 +529,8 @@ mod tests {
     fn older_snapshot() -> Snapshot {
         let mut snap = snapshot();
         snap.org_roles = None;
+        snap.action_advisories = None;
+        snap.action_repos = None;
         snap.org_fork_pr_private = None;
         snap.org_fork_pr_approval = None;
         snap.runner_groups = None;
@@ -511,6 +574,8 @@ mod tests {
             ("Organization fork pull request approval policy", ""),
             ("Organization runner groups", ""),
             ("Organization roles", ""),
+            ("Actions advisory database", ""),
+            ("Action repositories", ""),
         ] {
             assert!(rows.contains(&want), "{want:?} missing from Coverage: {rows:?}");
         }
@@ -523,7 +588,7 @@ mod tests {
         assert_eq!((act7.assessed, act7.unknown), (3, 2), "{}", act7.note);
         assert!(!act7.note.contains("could not be read with this token"), "{}", act7.note);
         assert!(act7.note.contains("2 repositories have no list of allowed actions in this snapshot"), "{}", act7.note);
-        for id in ["ACT-014", "ACT-015", "ACT-016", "IAM-010"] {
+        for id in ["ACT-014", "ACT-015", "ACT-016", "ACT-017", "ACT-018", "IAM-010"] {
             let f = get(id);
             assert_eq!(f.status, Status::Unknown, "{id}");
             assert!(!f.note.contains("admin:org"), "{id} blames a scope the token has: {}", f.note);
@@ -543,6 +608,11 @@ mod tests {
         let html = report::render(&snap, &audit, &report::Meta::default());
         assert!(!html.contains("GitHub refused no request outright"));
         assert!(html.contains("scan again with this version of Shipshape"));
+        // Unread advisories are not "none" in the inventory, and the header names both gaps.
+        let inventory = html.split(r#"<section id="actions-inventory""#).nth(1).unwrap().split("</section>").next().unwrap();
+        assert!(!inventory.contains(">none<"), "{inventory}");
+        assert!(inventory.contains(">not read<"), "{inventory}");
+        assert!(inventory.contains("The advisory database and whether repositories are archived were not read"), "{inventory}");
 
         // A gap the collector recorded keeps its own row and its scope advice.
         let mut refused = older_snapshot();
@@ -591,6 +661,82 @@ mod tests {
         assert_eq!(detail.matches('`').count(), 4, "{detail:?}");
         assert!(detail.chars().all(|c| crate::terminal_safe(&c)), "{detail:?}");
         assert!(detail.contains("ruleset `x y  [31mRED ]8;;http://evil link`: repository admins can always bypass it"), "{detail:?}");
+    }
+
+    #[test]
+    fn demo_shows_advisories_archived_actions_and_the_inventory() {
+        let snap = snapshot();
+        let audit = checks::run(&snap);
+        let get = |id: &str| audit.findings.iter().find(|f| f.id == id).unwrap();
+        let act17 = get("ACT-017");
+        assert_eq!(act17.status, Status::Fail);
+        let web = &act17.items.iter().find(|i| i.repo == "web-app").unwrap().detail;
+        // A version tag where Dependabot alerts are on, and a commit pin mapped through its release tag.
+        assert!(web.contains("preview.yml:14 `some-vendor_fictional/deploy-preview@v2` (read as 2.0.0 as GitHub does): GHSA-2222-2222-2222 (high severity) lists `= 2` as affected, no patched version, also raised by Dependabot"), "{web}");
+        assert!(web.contains("`example-vendor_fictional/sign-artifacts@5f3c9a1e2b7d` (release `v1.3.0`): GHSA-3333-3333-3333 (medium severity) lists `>= 1.0.0, < 1.4.1` as affected, first patched `1.4.1`"), "{web}");
+        assert!(!web.contains("1.4.1`, also raised"), "Dependabot does not alert on commit pins: {web}");
+        assert!(web.contains("1 use could not be matched (see Coverage)"), "{web}");
+        assert!(!web.to_lowercase().contains("compromised code"));
+        let act18 = get("ACT-018");
+        assert_eq!(act18.status, Status::Fail);
+        assert_eq!(
+            act18.items.iter().map(|i| i.detail.as_str()).collect::<Vec<_>>(),
+            ["release.yml:13 `example-vendor_fictional/legacy-upload@v1`"]
+        );
+        // The branch ref is listed under Coverage, not passed.
+        let gap = snap.gaps.iter().find(|g| g.area == "Action versions").expect("a Coverage row");
+        assert_eq!(gap.repo, "web-app");
+        assert!(gap.message.contains("example-vendor_fictional/notify@main: not a release version"), "{}", gap.message);
+
+        let html = report::render(&snap, &audit, &report::Meta::default());
+        assert!(html.contains(r##"<a href="#actions-inventory">Actions inventory <span class="count">7</span></a>"##));
+        assert!(html.contains(r#"<a href="https://github.com/advisories/GHSA-3333-3333-3333" target="_blank""#));
+        assert!(html.contains(r#"<span class="tag hit">1 use in range</span>"#));
+        assert!(html.contains("Nothing to change on the token. Use a release tag"));
+    }
+
+    #[test]
+    fn inventory_without_actions_and_too_many_tags_say_what_is_true() {
+        let mut snap = snapshot();
+        for r in &mut snap.repos {
+            r.workflows = Some(Vec::new());
+        }
+        (snap.action_advisories, snap.action_repos) = (None, None);
+        snap.gaps.retain(|g| !g.area.starts_with("Action"));
+        snap.gaps.push(crate::model::Gap {
+            area: checks::AREA_ACTION_TAGS.into(),
+            status: 0,
+            message: "`x/y`: more than 5000 tags".into(),
+            ..Default::default()
+        });
+        let html = report::render(&snap, &checks::run(&snap), &report::Meta::default());
+        assert!(html.contains("No actions from other repositories were found"));
+        assert!(!html.contains("was not read") && !html.contains("were not read"), "no Coverage row backs it");
+        assert!(html.contains("running the scan again will not help"));
+    }
+
+    #[test]
+    fn advisory_text_is_escaped_and_odd_ids_are_not_linked() {
+        let mut snap = snapshot();
+        let adv = &mut snap.action_advisories.as_mut().unwrap()[0];
+        adv.summary = r#"<img src=x onerror=alert(1)> "quoted""#.into();
+        adv.range = "= 2<script>".into();
+        adv.first_patched = Some("<b>3</b>".into());
+        adv.ghsa_id = r#"GHSA-2222-2222-2222" onclick="x"#.into();
+        let html = report::render(&snap, &checks::run(&snap), &report::Meta::default());
+        assert!(html.contains("&lt;img src=x onerror=alert(1)&gt; &quot;quoted&quot;"));
+        assert!(html.contains("<code>= 2&lt;script&gt;</code>") && html.contains("<code>&lt;b&gt;3&lt;/b&gt;</code>"));
+        assert!(!html.contains("<img src=x") && !html.contains("<b>3</b>") && !html.contains(r#"" onclick="x"#));
+        assert!(!html.contains("advisories/GHSA-2222"), "an id without GitHub's shape is not linked");
+
+        // The patched version cannot break the detail's code spans or reach a terminal.
+        let mut snap = snapshot();
+        let adv = snap.action_advisories.as_mut().unwrap().iter_mut().find(|a| a.ghsa_id == "GHSA-3333-3333-3333").unwrap();
+        adv.first_patched = Some("1.4.1`<img src=x>`\u{1b}[31m\u{202e}".into());
+        let f = checks::run(&snap).findings.into_iter().find(|f| f.id == "ACT-017").unwrap();
+        let detail = &f.items.iter().find(|i| i.repo == "web-app").unwrap().detail;
+        assert!(detail.chars().all(|c| crate::terminal_safe(&c)), "{detail:?}");
+        assert!(detail.contains("lists `>= 1.0.0, < 1.4.1` as affected, first patched `1.4.1 <img src=x>  [31m`"), "{detail:?}");
     }
 
     /// Hosts the demo may name besides reserved ones: the API it says it read, the reference
