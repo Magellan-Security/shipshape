@@ -16,8 +16,9 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::dates;
-use crate::model::{Gap, Repo, Snapshot};
-use crate::workflows::{analyze, json_style, Analysis};
+use crate::lockfile::{Lock, Locked};
+use crate::model::{Gap, Repo, Snapshot, WorkflowFile};
+use crate::workflows::{analyze, analyze_with, calls_local_workflow, json_style, Analysis};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -275,7 +276,9 @@ impl<'a> Ctx<'a> {
             // A JSON-style workflow cannot be read line by line: leave the
             // repository's workflows unassessed rather than misread one.
             .filter(|r| r.workflows.iter().flatten().all(|f| !json_style(&f.text)))
-            .filter_map(|r| r.workflows.as_ref().map(|w| (r.name.clone(), w.iter().map(|f| (f.path.clone(), analyze(&f.text))).collect())))
+            .filter_map(|r| {
+                r.workflows.as_ref().map(|w| (r.name.clone(), w.iter().map(|f| (f.path.clone(), analyze_file(r, f))).collect()))
+            })
             .collect();
         Ctx {
             snap,
@@ -496,6 +499,8 @@ pub(crate) const AREA_ORG_ROLES: &str = "Organization roles";
 pub(crate) const AREA_ORG_ROLE_ASSIGNMENTS: &str = "Organization role assignments";
 pub(crate) const AREA_SELECTED_ACTIONS: &str = "Allowed actions list";
 pub(crate) const AREA_ORG_SELECTED_ACTIONS: &str = "Organization allowed actions list";
+/// `.github/workflows/actions.lock`, read and parsed.
+pub(crate) const AREA_LOCKFILE: &str = "Workflow dependency lockfile";
 /// Closed secret alerts from a push protection bypass (SEC-013).
 pub(crate) const AREA_BYPASSED_CLOSED: &str = "Secret scanning alerts (bypassed and closed)";
 /// Repositories whose security settings came back without the delegated bypass key (SEC-012).
@@ -586,6 +591,7 @@ pub(crate) fn not_in_snapshot(snap: &Snapshot, r: &Repo) -> Vec<&'static str> {
         (AREA_BYPASS, bypass),
         (AREA_FORCE_PUSH_EXEMPT, force_push),
         (AREA_SELECTED_ACTIONS, actions && actions::allows_selected(r.actions_permissions.as_ref()) && r.selected_actions.is_none()),
+        (AREA_LOCKFILE, actions && r.files.as_ref().is_some_and(|f| f.actions_lock == Some(true) && f.lockfile.is_none())),
     ] {
         if missing && recorded_gap(snap, area, &r.name).is_none() {
             out.push(area);
@@ -732,6 +738,34 @@ pub(crate) fn hidden_private_demo(classic: bool) -> Snapshot {
     }
     add_derived_gaps(&mut snap);
     snap
+}
+
+/// A workflow's analysis, with `actions/checkout` judged by the commit the repository's
+/// workflow dependency lockfile makes it run, where it locks it.
+fn analyze_file(r: &Repo, f: &WorkflowFile) -> Analysis {
+    match Lock::of(r) {
+        // Not onboarded itself, but called by a workflow that is: GitHub does not document which
+        // commits it then runs, so no release of actions/checkout is counted on.
+        Lock::Read(lock)
+            if !lock.workflows.contains_key(&f.path)
+                && r.workflows.iter().flatten().any(|w| lock.workflows.contains_key(&w.path) && calls_local_workflow(&w.text, &f.path)) =>
+        {
+            analyze_with(&f.text, &|_| None)
+        }
+        Lock::Read(lock) => analyze_with(&f.text, &|reference| match lock.lookup(&f.path, "actions/checkout", reference) {
+            Locked::NotOnboarded => Some(reference.to_string()),
+            Locked::Commit(commit) => Some(commit.to_string()),
+            Locked::Missing => None,
+        }),
+        Lock::Absent | Lock::Unknown => analyze(&f.text),
+    }
+}
+
+/// The Coverage message for a workflow dependency lockfile that could not be read, and why.
+pub(crate) fn lockfile_unread(why: &str) -> String {
+    format!(
+        "The workflow dependency lockfile (`.github/workflows/actions.lock`) could not be read: {why}. ACT-004 lists the actions it may lock as not pinned, and ACT-001 does not count on a release of `actions/checkout` refusing fork code in this repository."
+    )
 }
 
 /// Gaps the checks will run into that the snapshot does not record: a snapshot
@@ -1228,22 +1262,35 @@ mod tests {
     }
 
     #[test]
-    fn readme_check_count_matches_the_registry() {
-        const README: &str = include_str!("../../README.md");
+    fn stated_check_and_area_counts_match_the_registry() {
         let n = all().len().to_string();
-        // Every "runs N checks" in the README, by its number.
-        let stated: Vec<&str> = README
-            .split("runs ")
-            .skip(1)
-            .filter_map(|rest| rest.split_once(" checks").map(|(num, _)| num))
-            .filter(|num| !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()))
-            .collect();
-        assert!(
-            !stated.is_empty() && stated.iter().all(|s| *s == n),
-            "README.md should say \"runs {n} checks\" ({n} checks are registered in checks::all()), \
-             but it says {:?}. Update the number in README.md.",
-            stated.iter().map(|s| format!("runs {s} checks")).collect::<Vec<_>>(),
-        );
+        let areas = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"]
+            [Category::ALL.len()];
+        let pages = [("README.md", include_str!("../../README.md")), ("site/index.html", include_str!("../../site/index.html"))];
+        for (path, text) in pages {
+            // Every "N checks", wherever it stands ("runs N checks", "N checks in seven areas").
+            let checks: Vec<&str> = text
+                .match_indices(" checks")
+                .filter_map(|(at, _)| {
+                    let before = &text[..at];
+                    let start = before.rfind(|c: char| !c.is_ascii_digit()).map_or(0, |i| i + 1);
+                    (start < at).then(|| &text[start..at])
+                })
+                .collect();
+            assert!(
+                !checks.is_empty() && checks.iter().all(|s| *s == n),
+                "{path} should say \"{n} checks\" wherever it gives a count ({n} checks are registered in \
+                 checks::all()), but it says {checks:?}. Update every count in {path}."
+            );
+            // Every "checks in <number> areas".
+            let stated: Vec<&str> =
+                text.split("checks in ").skip(1).filter_map(|rest| rest.split_once(" areas").map(|(word, _)| word)).collect();
+            assert!(
+                stated.iter().all(|s| *s == areas),
+                "{path} should say \"{areas} areas\" ({} in Category::ALL), but it says {stated:?}",
+                Category::ALL.len()
+            );
+        }
     }
 
     #[test]

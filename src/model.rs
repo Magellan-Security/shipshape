@@ -384,6 +384,22 @@ pub struct Files {
     /// `.github/workflows/actions.lock`, which makes the commits it lists run whatever
     /// `uses:` says. None in snapshots written before this was looked for.
     pub actions_lock: Option<bool>,
+    /// What that lockfile locks, when it was read. None where there is none, where it could
+    /// not be read (see `gaps`), and in snapshots written before it was read.
+    pub lockfile: Option<ActionsLock>,
+}
+
+/// A workflow dependency lockfile as read from the default branch: which actions each workflow
+/// onboarded to it locks, and the commit each one runs. Only action references and commits are
+/// kept: no repository or owner ids and no host names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActionsLock {
+    /// Workflow path (`.github/workflows/ci.yml`) to the actions it locks, as `owner/repo@ref`
+    /// with owner and repository lowercased. An onboarded workflow without actions has an empty list.
+    pub workflows: std::collections::BTreeMap<String, Vec<String>>,
+    /// `owner/repo@ref` to the commit it runs, in lowercase hex. Only those a workflow lists.
+    pub commits: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

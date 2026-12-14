@@ -68,6 +68,12 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   workflow. Its links go to the reserved `github.example` host, GitHub's documentation and
   advisory database, this repository and the sources of the public incidents it cites, and a
   test fails on any other link.
+- README and landing page: a "What you get" list (checks, attack paths, Seen in the wild,
+  SARIF, the GitHub Action, Docker and Homebrew, the check catalogue, token links), the quick
+  start near the top, and a new demo screenshot that shows attack paths, with a dark variant
+  for GitHub's dark theme. The action and code scanning details moved to
+  `docs/github-action.md`, and CI now checks the action pins there too. A test keeps every
+  check and area count in the README and the landing page in step with the registry.
 - Running without a Rust toolchain: a `Dockerfile` (distroless, non-root) and a HEAD-only
   Homebrew formula in `Formula/`, both building from this repository. Nothing is published.
 - `docs/checks.md` is a check catalogue: one section per check with why it matters, how to fix
@@ -117,6 +123,15 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   only), or teams, apps and deploy keys a blocking ruleset lets bypass it at any time. Role-wide
   bypass stays with BP-005. A list that could not be read leaves the repository unknown, with
   a Coverage row.
+- Workflow dependency lockfiles (`.github/workflows/actions.lock`, written by `gh actions-lock`)
+  are read from the files query Shipshape already makes, keeping only each onboarded workflow's
+  action references and the commits they are locked to. ACT-004 no longer lists a third-party
+  action that the lockfile locks for its workflow (container images and reusable workflow calls
+  are not locked and stay listed), and ACT-001 judges a locked `actions/checkout` by its locked
+  commit instead of assuming the worst (but not in a workflow left out of the lockfile that an
+  onboarded workflow calls). A lockfile that cannot be read, or that a snapshot from
+  an older Shipshape does not hold, counts as unknown, not as a pin, and is listed under
+  Coverage. The demo's `api` repository has one.
 - ACT-017 resolves a moving short tag such as `@v1` or `@v1.2` when an advisory covers only
   later releases in its series. Only for such uses, Shipshape reads the action's tags
   (`GET /repos/{owner}/{repo}/tags`, the read it already makes for commit pins) and judges the
@@ -180,8 +195,7 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   GitHub Secret Protection), on public repositories of a Free organization too; SEC-012 and
   SEC-013 say so in their fix text.
 - ACT-004 says on a repository with a workflow dependency lockfile that actions locked there
-  run the locked commit (Shipshape does not read the lockfile yet), and its fix mentions
-  `gh actions-lock`.
+  run the locked commit, and its fix mentions `gh actions-lock`.
 - A collaborator without a role (IAM-007), a repository without a readable push or creation
   date (HYG-001), code scanning alerts without a severity (SEC-003) and a webhook URL without a
   scheme (INT-005) are counted as not assessed instead of passing or being left out.

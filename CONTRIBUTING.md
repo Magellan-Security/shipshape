@@ -51,7 +51,9 @@ catalogue and commit it with your change (CI fails if it is out of date):
 cargo run -- checks --markdown > docs/checks.md
 ```
 
-If you add a check, also update the "runs N checks" count in `README.md` (a test compares it).
+If you add a check, also update every "N checks" count in `README.md` and `site/index.html`
+(the landing page's description, lead and list); if you add an area, update "seven areas" in both.
+A test compares them with the registry.
 
 If you change `action.yml`, keep inputs out of `run:` blocks: map each one through `env:` and
 quote it in the shell (`"$INPUT_ORG"`). An expression inside `run:` is pasted into the script
