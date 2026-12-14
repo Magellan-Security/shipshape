@@ -4,6 +4,10 @@ Thank you for helping. Bug reports, false positives, new checks and fixes are al
 
 For a security problem in Shipshape itself, do not open an issue: see [SECURITY.md](SECURITY.md).
 
+Everyone taking part in the project is expected to follow the
+[Code of Conduct](CODE_OF_CONDUCT.md) (Contributor Covenant 2.1). Report unacceptable behaviour to
+Magellan Security at info@magellansec.com.
+
 ## Never share real organization data
 
 A Shipshape report, `findings.json`, `findings.csv` or `snapshot.json` describes an
@@ -122,6 +126,10 @@ These hold for every change. A pull request that breaks one will not be merged a
 
 Keep a pull request to one change, explain what it does and why, and say how you tested it. A
 change to the report is easier to review with a screenshot of the demo report.
+
+The [pull request template](.github/pull_request_template.md) lists what to confirm before you
+open one: the gate above, `docs/checks.md` and `docs/incidents.md` regenerated if a check or
+incident changed, nothing from a real organization, and a reason for any new crate.
 
 ## Licence
 
