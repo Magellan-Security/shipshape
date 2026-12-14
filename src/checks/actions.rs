@@ -1142,7 +1142,7 @@ fn advisory_hits(c: &Ctx) -> Outcome {
     if c.snap.action_advisories.is_none() && out.unknown > 0 {
         out.note = supply_unread(c, super::AREA_ACTION_ADVISORIES, "GitHub's advisory database for actions");
     } else if out.unknown > 0 {
-        let text = "Some uses of an action with an advisory could not be matched against its affected versions: a branch, a pre-release tag, a commit no release tag points at, or workflows that could not be read. See Coverage.";
+        let text = "Some uses of an action with an advisory could not be matched against its affected versions: a branch, a pre-release tag, a commit no release tag points at, a commit whose release tags were not read (past the lookup limit, or the lookup failed), an advisory range that could not be read, or workflows that could not be read. See Coverage.";
         out.note = if out.status == super::Status::Unknown { text.into() } else { format!("{} {text}", out.note).trim().to_string() };
     }
     out

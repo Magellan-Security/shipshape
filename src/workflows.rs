@@ -897,6 +897,14 @@ pub fn analyze(text: &str) -> Analysis {
             } else {
                 Block::Opaque
             };
+            // A download input written as a block scalar (`allow_forks: >-`) is
+            // not read. A marker value keeps it from counting as unset, so
+            // `allow_forks` is listed as not worked out rather than passed.
+            if kind == Block::Opaque && in_step && !in_env && !in_defaults {
+                if let Some(input) = ARTIFACT_INPUTS.iter().find(|i| **i == key && **i != "working-directory") {
+                    st.input(input, "|");
+                }
+            }
             // A block condition's text is never a quoted scalar.
             match kind {
                 Block::JobIf => st.jobs.last_mut().into_iter().for_each(|j| j.condition.block = true),
@@ -1985,11 +1993,14 @@ fn gh_run_download(script: &str) -> Option<(usize, String)> {
 }
 
 /// False for a command that runs no file: `cd`, `echo`, `mkdir` and the like,
-/// with no `$( )` or backticks in it.
+/// and `gh run` (another `gh run download`, `gh run view`), with no `$( )` or
+/// backticks in it.
 fn runs_something(command: &str) -> bool {
     const INERT: &[&str] = &["cd", "pushd", "popd", "echo", "printf", "mkdir", "ls", "true", "set", "exit"];
-    let first = command.split_whitespace().next().unwrap_or("");
-    !INERT.contains(&first) || command.contains("$(") || command.contains('`')
+    let mut words = command.split_whitespace();
+    let first = words.next().unwrap_or("");
+    let inert = INERT.contains(&first) || (first == "gh" && words.next() == Some("run"));
+    !inert || command.contains("$(") || command.contains('`')
 }
 
 /// True for `cd`/`pushd` into the runner's temporary directory.
@@ -3917,6 +3928,11 @@ mod artifact_tests {
         let next =
             "on: workflow_run\njobs:\n  a:\n    steps:\n      - run: gh run download 1\n      - run: |\n          echo\n          make\n";
         assert_eq!(same(next), [(5, 6, false)]);
+        // Another `gh run` command only downloads or reads; it runs nothing from the first.
+        let twice = "on: workflow_run\njobs:\n  a:\n    steps:\n      - run: |\n          gh run download 1 -n a\n          gh run download 2 -n b\n";
+        assert!(same(twice).is_empty());
+        let view = "on: workflow_run\njobs:\n  a:\n    steps:\n      - run: gh run download 1 && gh run view 1 && ./a/run.sh\n";
+        assert_eq!(same(view), [(5, 5, true)]);
     }
 
     #[test]
@@ -3990,6 +4006,18 @@ mod artifact_tests {
         }
         let sha = "bf251b5aa9c2f7eeb574a96ee720e24f801b7c11";
         assert!(forks("push:", &dawidd(sha, "")).is_empty(), "a commit's release is not known");
+        // A block scalar is not read either, whatever it holds.
+        for block in ["|", ">-", "|-"] {
+            for value in ["true", "false", "${{ inputs.forks }}"] {
+                let input = format!("          allow_forks: {block}\n            {value}\n");
+                for release in ["v6", "v3", sha] {
+                    assert_eq!(forks("push:", &dawidd(release, &input)), [ForkArtifacts::Unread], "{release} {block} {value}");
+                }
+            }
+        }
+        // A block-scalar `run_id` is set: the action does not search this repository's runs.
+        let run_id = "          run_id: >-\n            ${{ github.event.workflow_run.id }}\n";
+        assert_eq!(found(&job("workflow_run:", "", &dawidd("v6", run_id))).len(), 1);
     }
 
     #[test]
