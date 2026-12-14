@@ -780,6 +780,16 @@ mod tests {
         if url.starts_with(ADVISORIES) || url.starts_with(ADVISORIES.trim_start_matches("https://")) {
             return true;
         }
+        // The sources of the public incidents in "Seen in the wild": fixed, reviewed references
+        // like the checks' own, not demo data. Matched in full, not by host, with or without the
+        // scheme as the report shows them.
+        if crate::incidents::INCIDENTS
+            .iter()
+            .flat_map(|i| i.sources)
+            .any(|s| url.starts_with(s) || url.starts_with(s.trim_start_matches("https://")))
+        {
+            return true;
+        }
         let (secure, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
             (Some(rest), _) => (true, rest),
             (_, Some(rest)) => (false, rest),
@@ -798,6 +808,7 @@ mod tests {
             "http://jenkins.internal.example:8080",
             "https://github.com/advisories/GHSA-cxww-7g56-2vh6",
             "github.com/advisories/GHSA-cxww-7g56-2vh6",
+            "https://github.com/ultralytics/ultralytics/issues/18027",
         ] {
             assert!(allowed_link(ok), "{ok}");
         }
@@ -809,6 +820,7 @@ mod tests {
             "https://example.com.evil.net/",
             "github.com/someone",
             "https://github.com/advisories-fork/x",
+            "https://github.com/ultralytics",
         ] {
             assert!(!allowed_link(bad), "{bad}");
         }

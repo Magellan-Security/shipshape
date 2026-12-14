@@ -71,6 +71,26 @@ it, what it needs on GitHub's plans where that applies, and references. Each fin
 report and each row of the job summary links to that section, so the link can go straight into a
 ticket or a pull request. Run `shipshape checks` for the list in the terminal.
 
+## Seen in the wild
+
+In several recent supply-chain compromises, a workflow pattern that Shipshape checks for played
+a part. When one of these checks fails, the report says so on the finding and lists the incident in
+the Overview, with its sources; `findings.json` lists the incident ids on each failing finding.
+This is context for why a finding matters, not a claim that Shipshape would have changed the
+outcome.
+
+| Incident | Date | Related checks | What Shipshape looks at |
+|---|---|---|---|
+| Ultralytics | 2024-12 | ACT-002 | Pull request text such as a branch name expanded into a workflow script |
+| tj-actions/changed-files | 2025-03 | ACT-004, ACT-001, ACT-017 | Third-party actions used by a tag or branch instead of a commit SHA; privileged workflows that check out pull request code; action versions a published advisory lists as affected |
+| Nx (s1ngularity) | 2025-08 | ACT-002, ACT-005 | Pull request text such as a title expanded into a workflow script; a default workflow token that can write |
+| PostHog (Shai-Hulud 2.0) | 2025-11 | ACT-001 | `pull_request_target` workflows that check out and run pull request code |
+
+Shipshape reads the workflow files on each repository's default branch only, and not the actions
+they call, so an injection inside a called action does not show. The Nx workflow had already been
+removed from the default branch, though the project believes it still ran from an older one.
+Summaries, caveats and sources are in [docs/incidents.md](docs/incidents.md).
+
 ## Install
 
 Nothing is published yet: there is no container image, Homebrew bottle or crates.io release.

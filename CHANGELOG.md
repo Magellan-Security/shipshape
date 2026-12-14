@@ -77,6 +77,10 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   several repositories) and shows it as tags. SEC-012 lists push protection that anyone with
   write access can bypass, and SEC-013 lists secrets pushed past push protection and closed as
   test values or false positives.
+- "Seen in the wild": failing checks whose pattern played a part in a public supply-chain
+  incident (Ultralytics, tj-actions/changed-files, Nx, PostHog) say so in the report, with
+  sources, and `findings.json` lists the incident ids. `shipshape checks --incidents
+  --markdown` generates `docs/incidents.md`.
 
 ### Security
 

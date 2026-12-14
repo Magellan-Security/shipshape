@@ -359,6 +359,19 @@ mod tests {
         prior.findings.iter_mut().find(|f| f.id == id).unwrap()
     }
 
+    /// findings.json gains keys over time (`incidents` on each finding); a baseline ignores them.
+    #[test]
+    fn findings_with_incidents_load_as_a_baseline() {
+        let snap = crate::demo::snapshot();
+        let json = crate::findings_json(&snap, &checks::run(&snap), None, None);
+        let act004 = json["findings"].as_array().unwrap().iter().find(|f| f["id"] == "ACT-004").unwrap();
+        assert_eq!(act004["incidents"], serde_json::json!(["tj-actions-changed-files"]));
+        let passing = json["findings"].as_array().unwrap().iter().find(|f| f["status"] == "pass").unwrap();
+        assert_eq!(passing["incidents"], serde_json::json!([]));
+        let prior = parse(&json.to_string(), "findings.json").unwrap();
+        assert_eq!(prior.findings.len(), json["findings"].as_array().unwrap().len());
+    }
+
     #[test]
     fn identical_runs_have_no_changes() {
         let snap = demo::snapshot();
