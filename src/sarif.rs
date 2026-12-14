@@ -736,7 +736,7 @@ mod tests {
         let first = demo();
         let before = failing_fingerprints(&sarif(&first, None));
         // From the second run on, web-app's workflow files cannot be read. Each run's
-        // findings.json is the next run's baseline, as in the README's CI setup.
+        // findings.json is the next run's baseline, as in docs/github-action.md.
         let mut unread = crate::demo::snapshot();
         unread.repos.iter_mut().find(|r| r.name == "web-app").unwrap().workflows = None;
         checks::add_derived_gaps(&mut unread);

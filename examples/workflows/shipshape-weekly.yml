@@ -27,7 +27,7 @@
 # Public repositories: GitHub disables scheduled workflows after 60 days without activity in
 # the repository. Keep retention-days longer than the time between runs.
 #
-# GitHub code scanning (optional, see "GitHub code scanning" in the README): uncomment the job's
+# GitHub code scanning (optional, see docs/github-action.md): uncomment the job's
 # permissions, sarif: true and the upload step. Shipshape and its action upload nothing; the
 # upload step does, with security-events: write on this job only.
 name: Shipshape
