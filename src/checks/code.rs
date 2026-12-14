@@ -35,7 +35,7 @@ pub fn checks() -> Vec<Check> {
             why: "GitHub has found credentials committed to these repositories and nobody has resolved the alerts. Until a secret is revoked it works for anyone who can read the repository, its forks or its clones. Repositories are listed most urgent first: secrets GitHub reports as still active, then publicly leaked ones, ones pushed past push protection, ones found in several repositories, then by age. GitHub checks validity only for some kinds of token, so an alert without \"active\" is not known to be safe.",
             fix: "For each alert: revoke or rotate the credential at its provider first, check the provider's logs for use, then close the alert. Start with the ones marked active or publicly leaked. Removing the secret from the code does not remove it from history.",
             refs: &["https://docs.github.com/en/code-security/secret-scanning/managing-alerts-from-secret-scanning/resolving-alerts"],
-            run: |c| alerts(c, c.snap.secret_alerts.as_deref(), |_| true, "secret", |_, r| feature(r, "secret_scanning"), "Secret scanning is not enabled on any repository, so there are no alerts to count (see SEC-004)."),
+            run: |c| alerts(c, c.snap.secret_alerts.as_deref(), |_| true, |_| false, "secret", |_, r| feature(r, "secret_scanning"), "Secret scanning is not enabled on any repository, so there are no alerts to count (see SEC-004)."),
         },
         Check {
             id: "SEC-002",
@@ -45,7 +45,7 @@ pub fn checks() -> Vec<Check> {
             why: "These repositories depend on packages with known critical or high severity vulnerabilities. Exploits often follow public advisories quickly.",
             fix: "Merge the Dependabot security update where one exists, upgrade manually where not, and dismiss alerts with a reason only when the vulnerable code path is not reachable.",
             refs: &[DOC_DEPENDABOT],
-            run: |c| alerts(c, c.snap.dependabot_alerts.as_deref(), |a| matches!(a.severity.as_str(), "critical" | "high"), "dependency", |_, r| r.vulnerability_alerts, "Dependabot alerts are not enabled on any repository, so there are no alerts to count (see SEC-006)."),
+            run: |c| alerts(c, c.snap.dependabot_alerts.as_deref(), |a| matches!(a.severity.as_str(), "critical" | "high"), |_| false, "dependency", |_, r| r.vulnerability_alerts, "Dependabot alerts are not enabled on any repository, so there are no alerts to count (see SEC-006)."),
         },
         Check {
             id: "SEC-003",
@@ -55,7 +55,7 @@ pub fn checks() -> Vec<Check> {
             why: "Static analysis has flagged likely vulnerabilities in the code itself (injection, unsafe deserialization and similar) and the alerts are still open.",
             fix: "Triage each alert: fix it, or dismiss it with a reason if it is a false positive or test code.",
             refs: &[DOC_CODESCAN],
-            run: |c| alerts(c, c.snap.code_alerts.as_deref(), |a| matches!(a.severity.as_str(), "critical" | "high" | "error"), "code", code_scanning_on, "Code scanning is not set up on any repository, so there are no alerts to count (see SEC-008)."),
+            run: |c| alerts(c, c.snap.code_alerts.as_deref(), |a| matches!(a.severity.as_str(), "critical" | "high" | "error"), |a| a.severity.trim().is_empty(), "code", code_scanning_on, "Code scanning is not set up on any repository, so there are no alerts to count (see SEC-008)."),
         },
         Check {
             id: "SEC-004",
@@ -244,7 +244,7 @@ pub fn checks() -> Vec<Check> {
             severity: Severity::Low,
             category: Category::CodeSecurity,
             why: "Push protection is on, but delegated bypass is off. In GitHub's words, \"by default, anyone with write access to the repository can bypass push protection by specifying a bypass reason\". The bypass is recorded and raises an alert, but the secret is in the repository's history by then. Many organizations accept this and review bypass alerts afterwards instead; that works if someone does review them.",
-            fix: "For a review before a blocked secret is pushed: Settings → Advanced Security → Push protection → \"Who can bypass push protection for secret scanning\" → Specific roles or teams, and add who may bypass and review requests. Everyone else then has to request a bypass. In an organization security configuration the option is called Bypass privileges.",
+            fix: "For a review before a blocked secret is pushed: Settings → Advanced Security → Push protection → \"Who can bypass push protection for secret scanning\" → Specific roles or teams, and add who may bypass and review requests. Everyone else then has to request a bypass. In an organization security configuration the option is called Bypass privileges. Delegated bypass needs GitHub Team or Enterprise Cloud with GitHub Secret Protection.",
             refs: &[DOC_PUSH, DOC_DELEGATED],
             run: |c| {
                 let mut out = c.each_repo("Push protection is not on for any repository yet (see SEC-004 and SEC-005).", |r| {
@@ -275,7 +275,7 @@ pub fn checks() -> Vec<Check> {
             severity: Severity::Medium,
             category: Category::CodeSecurity,
             why: "Someone pushed these secrets past push protection with the reason \"It's used in tests\" or \"It's a false positive\". For those two reasons GitHub records the alert as already closed, so it never appears among the open alerts (SEC-001) and nobody else may have looked at it. Many will be genuine test values or real false positives; they deserve a second look, not an assumption that they are leaks. An alert closed with one of these reasons later, by someone reviewing it, is listed too.",
-            fix: "Open the repository's closed secret scanning alerts and look at the bypassed ones. If a value is a real credential, revoke or rotate it at its provider and reopen the alert. To have a reviewer approve such pushes in future, turn on delegated bypass (SEC-012).",
+            fix: "Open the repository's closed secret scanning alerts and look at the bypassed ones. If a value is a real credential, revoke or rotate it at its provider and reopen the alert. To have a reviewer approve such pushes in future, turn on delegated bypass (SEC-012), which needs GitHub Team or Enterprise Cloud with GitHub Secret Protection.",
             refs: &[DOC_PUSH, DOC_DELEGATED],
             run: |c| bypassed_closed(c, c.snap.bypassed_closed.as_deref()),
         },
@@ -298,11 +298,13 @@ fn code_scanning_on(c: &Ctx, r: &Repo) -> Option<bool> {
 
 /// One item per repository with matching open alerts. Only repositories where
 /// the scanner is on count as assessed: no alerts from a scanner that is off
-/// is not a pass.
+/// is not a pass. `unsure` picks alerts that may match but cannot be told
+/// (no severity): a repository with such alerts and none that match is unknown.
 fn alerts(
     c: &Ctx,
     list: Option<&[Alert]>,
     keep: impl Fn(&Alert) -> bool,
+    unsure: impl Fn(&Alert) -> bool,
     kind: &str,
     enabled: impl Fn(&Ctx, &Repo) -> Option<bool>,
     none_enabled: &str,
@@ -351,9 +353,17 @@ fn alerts(
     // Most urgent first; a stable sort keeps repositories in name order otherwise.
     ranked.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
     let items: Vec<Item> = ranked.into_iter().map(|(_, item)| item).collect();
+    // Repositories whose open alerts include some that cannot be judged, and none that match.
+    let mut unsure_repos: Vec<&str> = list.iter().filter(|a| unsure(a)).map(|a| a.repo.as_str()).collect();
+    unsure_repos.sort_unstable();
+    unsure_repos.dedup();
+    unsure_repos.retain(|name| !items.iter().any(|i| i.repo == *name));
     let active: Vec<&Repo> = c.snap.repos.iter().filter(|r| r.active()).collect();
-    let on = active.iter().filter(|r| enabled(c, r) == Some(true)).count();
-    let unknown = active.iter().filter(|r| enabled(c, r).is_none()).count();
+    let is_unsure = |r: &Repo| unsure_repos.contains(&r.name.as_str());
+    let on = active.iter().filter(|r| !is_unsure(r) && enabled(c, r) == Some(true)).count();
+    // Alerts of a repository not in the active list still say the scanner ran somewhere.
+    let unsure_elsewhere = unsure_repos.iter().filter(|name| !active.iter().any(|r| r.name == **name)).count();
+    let unknown = active.iter().filter(|r| is_unsure(r) || enabled(c, r).is_none()).count() + unsure_elsewhere;
     let mut out = Outcome::from_items(items, on, unknown, none_enabled);
     // One open alert is the problem, however many other repositories have none.
     out.all_or_nothing = true;
@@ -361,6 +371,18 @@ fn alerts(
         out.assessed = out.assessed.max(out.items.len());
     } else if out.status == Status::Pass && on < active.len() {
         out.note = format!("No matching open alerts in the {on} of {} repositories where the scanner is on.", active.len());
+    }
+    let unsure_n = unsure_repos.len();
+    if unsure_n > 0 {
+        let text = format!(
+            "{} open {kind} scanning alerts without a severity, so whether they are critical, high or error-level is not known.",
+            plural(unsure_n, "repository has", "repositories have")
+        );
+        if out.status == Status::Unknown && out.assessed == 0 && out.unknown == unsure_n {
+            out.note = text;
+        } else {
+            out.note = format!("{} {text}", out.note).trim().to_string();
+        }
     }
     out
 }
@@ -711,5 +733,52 @@ mod dependency_update_tests {
         let f: Files = serde_json::from_value(serde_json::json!({"codeowners": true, "dependabot_yml": false})).unwrap();
         assert_eq!(f.renovate, None);
         assert!(f.codeowners && !f.dependabot_yml);
+    }
+}
+
+#[cfg(test)]
+mod code_alert_tests {
+    use crate::checks::{self, Finding, Status};
+    use crate::demo::snapshot;
+    use crate::model::Snapshot;
+
+    fn sec003(snap: &Snapshot) -> Finding {
+        checks::run(snap).findings.into_iter().find(|f| f.id == "SEC-003").unwrap()
+    }
+
+    #[test]
+    fn code_alerts_without_a_severity_are_unknown_not_missing() {
+        // web-app's only code scanning alert has no severity, and code scanning reads as off
+        // everywhere: the alert itself says it ran.
+        let mut snap = snapshot();
+        snap.code_alerts.as_mut().unwrap()[0].severity = String::new();
+        for r in &mut snap.repos {
+            r.code_scanning_default_setup = Some("not-configured".into());
+            r.workflows = Some(vec![]);
+        }
+        let f = sec003(&snap);
+        assert_eq!(f.status, Status::Unknown, "not 'code scanning is not set up': {}", f.note);
+        assert_eq!((f.assessed, f.unknown), (0, 1));
+        assert_eq!(f.note, "1 repository has open code scanning alerts without a severity, so whether they are critical, high or error-level is not known.");
+
+        // Beside a repository that passes, it is not counted as passing either.
+        let mut snap = snapshot();
+        snap.code_alerts.as_mut().unwrap()[0].severity = String::new();
+        let api = snap.repos.iter_mut().find(|r| r.name == "api").unwrap();
+        api.code_scanning_default_setup = Some("configured".into());
+        let web = snap.repos.iter_mut().find(|r| r.name == "web-app").unwrap();
+        web.code_scanning_default_setup = Some("configured".into());
+        let f = sec003(&snap);
+        assert_eq!((f.assessed, f.unknown), (1, 1));
+        assert_eq!(f.status, Status::Unknown);
+
+        // With a high alert in the same repository, it fails as before.
+        let mut snap = snapshot();
+        let mut extra = snap.code_alerts.as_ref().unwrap()[0].clone();
+        extra.severity = String::new();
+        snap.code_alerts.as_mut().unwrap().push(extra);
+        let f = sec003(&snap);
+        assert_eq!(f.status, Status::Fail);
+        assert!(!f.note.contains("without a severity"), "{}", f.note);
     }
 }

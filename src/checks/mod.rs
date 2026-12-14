@@ -349,6 +349,9 @@ enum Needs {
     /// Environment protection: Team for a branch restriction on a private
     /// repository, Enterprise Cloud for required reviewers.
     Environments,
+    /// Delegated bypass for push protection: GitHub Team or Enterprise Cloud with GitHub
+    /// Secret Protection, for public repositories too.
+    DelegatedBypass,
 }
 
 /// Fixes that depend on the plan or on a paid product: (check, what it needs,
@@ -365,6 +368,7 @@ const REQUIREMENTS: &[(&str, Needs, bool, &str)] = &[
     ("ORG-006", Needs::Plan("enterprise"), false, "Private Pages sites need GitHub Enterprise Cloud. On this plan every Pages site is public, so the alternative is to stop members creating Pages sites."),
     ("ACT-012", Needs::Environments, true, ""),
     ("BP-010", Needs::Plan("team"), true, "Required code owner review on private repositories needs GitHub Team or higher."),
+    ("SEC-012", Needs::DelegatedBypass, false, "Until then, have someone review each secret pushed past push protection soon after it happens: the repository's secret scanning alerts can be filtered to bypassed ones."),
 ];
 
 /// What a check's fix needs, as a fixed label for the check catalogue. Unlike
@@ -389,6 +393,7 @@ pub(crate) fn plan_requirement(id: &str) -> Option<&'static str> {
         (Needs::Environments, _) => {
             "Needs GitHub Team or higher for environments on private repositories; required reviewers there need GitHub Enterprise Cloud"
         }
+        (Needs::DelegatedBypass, _) => "Needs GitHub Team or Enterprise Cloud with GitHub Secret Protection",
     })
 }
 
@@ -872,6 +877,14 @@ fn upgrade(c: &Ctx, id: &str, o: &Outcome) -> Option<Upgrade> {
             "Required reviewers on a private repository's environment need GitHub Enterprise Cloud. Restricting the environment to selected branches works on this plan and clears this finding.".into(),
         ),
         Needs::Environments => None,
+        // On Free it cannot be had at all, public repositories included. On Team and Enterprise
+        // it needs Secret Protection on the repository; whether a public repository has that is
+        // not something Shipshape reads, so nothing is claimed there.
+        Needs::DelegatedBypass if rank == 0 => done(
+            "Needs GitHub Team and GitHub Secret Protection".into(),
+            "Delegated bypass for push protection needs GitHub Team or Enterprise Cloud with GitHub Secret Protection, on public repositories too.".into(),
+        ),
+        Needs::DelegatedBypass => None,
         Needs::SecretProtection | Needs::CodeSecurity => {
             let (product, key, used) = match needs {
                 Needs::SecretProtection => ("GitHub Secret Protection", "secret_scanning", c.snap.secret_protection.as_ref()),
@@ -1008,12 +1021,56 @@ impl Audit {
     }
 }
 
+/// Per-repository checks that a hidden private or internal repository cannot change: they
+/// look at public repositories only (SEC-009, SEC-010, ACT-003, ACT-015, HYG-002), or, for
+/// ACT-014, account for hidden repositories themselves.
+const NOT_FOR_HIDDEN: &[&str] = &["SEC-009", "SEC-010", "ACT-003", "ACT-015", "HYG-002", "ACT-014"];
+
+/// Checks over organization-wide lists that hold nothing from repositories the token cannot
+/// see, although their outcome is not built per repository: the open and bypassed alerts, and
+/// the webhooks (counted per hook).
+const LISTS_FOR_HIDDEN: &[&str] = &["SEC-001", "SEC-002", "SEC-003", "SEC-013", "INT-005", "INT-006"];
+
+/// How many unknowns repositories hidden from the token add to a check that covers them, and
+/// the sentence that says so. None when nothing says repositories are hidden; an unverified
+/// list is left to its Coverage row.
+pub(crate) fn hidden_unknown(snap: &Snapshot) -> Option<(usize, String)> {
+    match hidden_repos(snap)? {
+        Hidden::Count(1) => Some((1, "1 private or internal repository was not visible to this token (see Coverage).".into())),
+        Hidden::Count(n) => {
+            Some((n as usize, format!("{n} private or internal repositories were not visible to this token (see Coverage).")))
+        }
+        Hidden::Unknown => Some((1, "Private or internal repositories may not have been visible to this token (see Coverage).".into())),
+        Hidden::Unverified => None,
+    }
+}
+
+/// Unknown is not a pass: a check over repositories has not looked at the ones the token could
+/// not see. They count as unknown, so a pass on a small visible part becomes Unknown through
+/// the rule in `run`, and a check with nothing visible to look at is Unknown rather than "does
+/// not apply". With Actions off for the whole organization, hidden repositories have it off too.
+fn add_hidden(o: &mut Outcome, c: &Check, hidden: Option<&(usize, String)>, actions_off: bool) {
+    let Some((n, text)) = hidden else { return };
+    let covers = (o.per_repo && !NOT_FOR_HIDDEN.contains(&c.id)) || LISTS_FOR_HIDDEN.contains(&c.id);
+    if !covers || (c.category == Category::Actions && actions_off) {
+        return;
+    }
+    o.unknown += n;
+    if o.status == Status::NotApplicable {
+        o.status = Status::Unknown;
+    }
+    o.note = format!("{} {text}", o.note).trim().to_string();
+}
+
 pub fn run(snap: &Snapshot) -> Audit {
     let ctx = Ctx::new(snap);
+    let hidden = hidden_unknown(snap);
+    let actions_off = org_actions_off(snap);
     let mut findings: Vec<Finding> = all()
         .into_iter()
         .map(|c| {
             let mut o = (c.run)(&ctx);
+            add_hidden(&mut o, &c, hidden.as_ref(), actions_off);
             // Nothing wrong in what was read, but part was unread. With half or
             // more unread that is not a pass; otherwise say so on the finding.
             if o.status == Status::Pass && o.unknown > 0 {
@@ -1550,5 +1607,97 @@ mod tests {
         let before = snap.gaps.len();
         add_derived_gaps(&mut snap);
         assert_eq!(snap.gaps.len(), before);
+    }
+
+    /// The checks a repository the token cannot see can change: per-repository checks that also
+    /// look at private and internal repositories, and the organization-wide alert and webhook lists.
+    fn covers_hidden(f: &Finding) -> bool {
+        (f.per_repo && !NOT_FOR_HIDDEN.contains(&f.id)) || LISTS_FOR_HIDDEN.contains(&f.id)
+    }
+
+    #[test]
+    fn hidden_private_repositories_are_not_a_pass() {
+        for classic in [false, true] {
+            let snap = hidden_private_demo(classic);
+            let audit = run(&snap);
+            let clear: Vec<_> = audit
+                .findings
+                .iter()
+                .filter(|f| covers_hidden(f) && f.status == Status::Pass && f.unknown == 0)
+                .map(|f| (f.id, f.assessed))
+                .collect();
+            assert!(clear.is_empty(), "classic={classic}: passed on the visible repository alone: {clear:?}");
+            for id in ["BP-001", "BP-002", "SEC-002", "SEC-004", "SEC-006", "HYG-001"] {
+                let f = audit.findings.iter().find(|f| f.id == id).unwrap();
+                assert!(f.unknown > 0 && f.note.contains("not have been visible") == classic, "classic={classic} {id}: {}", f.note);
+            }
+            for id in ["BP-001", "SEC-002"] {
+                let f = audit.findings.iter().find(|f| f.id == id).unwrap();
+                assert_eq!(f.status, Status::Unknown, "classic={classic} {id}: {}", f.note);
+            }
+            let bp001 = audit.findings.iter().find(|f| f.id == "BP-001").unwrap();
+            let want = if classic {
+                "Private or internal repositories may not have been visible to this token (see Coverage)."
+            } else {
+                "5 private or internal repositories were not visible to this token (see Coverage)."
+            };
+            assert!(bp001.note.contains(want), "{}", bp001.note);
+            assert_eq!(bp001.unknown, if classic { 1 } else { 5 });
+            // A check over public repositories only is not touched.
+            let sec009 = audit.findings.iter().find(|f| f.id == "SEC-009").unwrap();
+            assert_eq!(sec009.unknown, 0, "{}", sec009.note);
+            // Nothing visible to look at is not "does not apply" while repositories are hidden.
+            assert!(
+                audit.findings.iter().all(|f| !covers_hidden(f) || f.status != Status::NotApplicable),
+                "{:?}",
+                audit.findings.iter().filter(|f| covers_hidden(f) && f.status == Status::NotApplicable).map(|f| f.id).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn one_hidden_repository_in_a_larger_organization_keeps_the_pass_and_says_so() {
+        // The demo without Dependabot alerts: SEC-002 passes on the three repositories with alerts on.
+        let mut snap = crate::demo::snapshot();
+        snap.dependabot_alerts = Some(vec![]);
+        assert_eq!(run(&snap).findings.iter().find(|f| f.id == "SEC-002").unwrap().status, Status::Pass);
+        let private = snap.repos.iter().filter(|r| !r.is_public()).count() as u64;
+        snap.org["total_private_repos"] = serde_json::json!(private + 1);
+        add_derived_gaps(&mut snap);
+        assert_eq!(hidden_repos(&snap), Some(Hidden::Count(1)));
+        let f = run(&snap).findings.into_iter().find(|f| f.id == "SEC-002").unwrap();
+        assert_eq!(f.status, Status::Pass, "{}", f.note);
+        assert_eq!((f.assessed, f.unknown), (3, 1));
+        assert!(f.note.contains("1 private or internal repository was not visible to this token (see Coverage)."), "{}", f.note);
+        // ACT-014 sees some private repositories here: the hidden one is unknown there too.
+        let act014 = run(&snap).findings.into_iter().find(|f| f.id == "ACT-014").unwrap();
+        assert_eq!(act014.unknown, 1, "{}", act014.note);
+        // An unverified list changes nothing (see an_unverified_list_gets_one_coverage_row_that_stays_unverified).
+    }
+
+    #[test]
+    fn delegated_bypass_on_the_free_plan_is_tagged_for_public_repositories_too() {
+        let mut snap = crate::demo::snapshot();
+        snap.org["plan"] = serde_json::json!("free");
+        let billing = snap.repos.iter_mut().find(|r| r.name == "billing").unwrap();
+        billing.visibility = "public".into();
+        let f = run(&snap).findings.into_iter().find(|f| f.id == "SEC-012").unwrap();
+        assert_eq!(f.status, Status::Fail);
+        assert_eq!(
+            f.items.iter().map(|i| (i.repo.as_str(), i.detail.as_str())).collect::<Vec<_>>(),
+            [("billing", "push protection on, delegated bypass off")]
+        );
+        let up = f.upgrade.expect("delegated bypass cannot be had on Free");
+        assert_eq!(up.needs, "Needs GitHub Team and GitHub Secret Protection");
+        assert!(up.detail.starts_with("This organization is on the `free` plan. Delegated bypass for push protection needs GitHub Team or Enterprise Cloud with GitHub Secret Protection, on public repositories too."), "{}", up.detail);
+        assert!(up.detail.contains("Until then, have someone review each secret pushed past push protection"), "{}", up.detail);
+        // On Team nothing is claimed: whether the repository has Secret Protection is not read.
+        snap.org["plan"] = serde_json::json!("team");
+        assert!(run(&snap).findings.into_iter().find(|f| f.id == "SEC-012").unwrap().upgrade.is_none());
+        assert_eq!(plan_requirement("SEC-012"), Some("Needs GitHub Team or Enterprise Cloud with GitHub Secret Protection"));
+        for id in ["SEC-012", "SEC-013"] {
+            let c = all().into_iter().find(|c| c.id == id).unwrap();
+            assert!(c.fix.contains("GitHub Team or Enterprise Cloud with GitHub Secret Protection"), "{id}: {}", c.fix);
+        }
     }
 }

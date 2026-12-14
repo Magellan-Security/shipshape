@@ -1,5 +1,6 @@
 //! GitHub Actions: policy, workflow content, secrets, runners and environments.
 
+use super::repos::plain_name;
 use super::{plural, Category, Check, Ctx, Hit, Item, Outcome, Severity, V};
 use crate::dates::human_age;
 use crate::model::{b, Repo, Runner, RunnerGroup, Secret, SelectedActions};
@@ -25,6 +26,7 @@ const DOC_ORG_ACTIONS: &str =
     "https://docs.github.com/en/organizations/managing-organization-settings/disabling-or-limiting-github-actions-for-your-organization";
 const DOC_WORKFLOW_RUN: &str =
     "https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run";
+const DOC_LOCKFILE: &str = "https://docs.github.com/en/actions/concepts/security/workflow-dependency-lockfiles";
 const DOC_ARTIFACT_POISONING: &str = "https://codeql.github.com/codeql-query-help/actions/actions-artifact-poisoning-critical/";
 const GHSA_DOWNLOAD_ARTIFACT: &str = "https://github.com/advisories/GHSA-cxww-7g56-2vh6";
 const GHSA_DAWIDD6: &str = "https://github.com/advisories/GHSA-5xr6-xhww-33m4";
@@ -370,9 +372,10 @@ fn fork_pr_private(c: &Ctx) -> Outcome {
     out.note = notes.join(" ").trim().to_string();
     // No private repository in view is not the same as none existing: those the
     // token could not see were not assessed.
+    let hidden_unknown = super::hidden_unknown(c.snap);
     if out.status == super::Status::NotApplicable && !org_actions_off(c.snap) {
         let hidden = super::private_repos_hidden(c.snap);
-        if hidden.is_some() || super::private_gap(c.snap) {
+        if hidden_unknown.is_some() {
             if capped {
                 out = Outcome::pass();
                 out.note = "This token could see no private or internal repository, but the organization setting keeps workflows from fork pull requests from running on all of them.".into();
@@ -389,6 +392,10 @@ fn fork_pr_private(c: &Ctx) -> Outcome {
                 ));
             }
         }
+    } else if let Some((n, text)) = hidden_unknown.filter(|_| !capped && !org_actions_off(c.snap)) {
+        // Some private repositories were seen and some were not: those not seen were not assessed.
+        out.unknown += n;
+        out.note = format!("{} {text}", out.note).trim().to_string();
     }
     out
 }
@@ -410,9 +417,9 @@ fn runner_mix(members: &[&Runner]) -> String {
 
 /// Groups shared by the enterprise that public repositories may use. Their runners are
 /// registered at the enterprise level and do not appear in the organization's runner list.
-fn inherited_open_note(groups: &[RunnerGroup]) -> String {
+fn inherited_open_note<'a>(groups: impl IntoIterator<Item = &'a RunnerGroup>) -> String {
     let open: Vec<String> = groups
-        .iter()
+        .into_iter()
         .filter(|g| g.inherited && g.allows_public() == Some(true))
         .map(|g| format!("`{}`", super::repos::plain_name(&g.name)))
         .collect();
@@ -438,12 +445,32 @@ fn runner_groups(c: &Ctx) -> Outcome {
             org_unread(c, super::AREA_ORG_RUNNERS, "")
         ));
     };
-    let inherited = c.snap.runner_groups.as_deref().map(inherited_open_note).unwrap_or_default();
+    let public = c.snap.repos.iter().filter(|r| r.is_public() && !r.archived && !r.disabled).count();
+    // Groups shared by the enterprise that a public repository here may use. Their runners are
+    // registered at the enterprise level, out of Shipshape's sight, so such a group is not
+    // assessed: not a pass, and not "no runners" either.
+    let enterprise_open = |g: &RunnerGroup| {
+        g.inherited
+            && g.allows_public() == Some(true)
+            && match g.visibility.as_str() {
+                "private" => false,
+                "all" => public > 0,
+                "selected" => g.public_repositories.as_ref().is_none_or(|names| !names.is_empty()),
+                _ => true,
+            }
+    };
+    let open_inherited: Vec<&RunnerGroup> = c.snap.runner_groups.iter().flatten().filter(|g| enterprise_open(g)).collect();
+    // Said as a note when no such group is counted as unknown; otherwise it is the reason.
+    let inherited = if open_inherited.is_empty() {
+        c.snap.runner_groups.as_deref().map(inherited_open_note).unwrap_or_default()
+    } else {
+        String::new()
+    };
     let with_note = |mut out: Outcome, note: &str| {
         out.note = format!("{} {note}", out.note).trim().to_string();
         out
     };
-    if runners.is_empty() {
+    if runners.is_empty() && open_inherited.is_empty() {
         return with_note(Outcome::from_items(vec![], 0, 0, NONE), &inherited);
     }
     let Some(groups) = c.snap.runner_groups.as_deref() else {
@@ -453,14 +480,19 @@ fn runner_groups(c: &Ctx) -> Outcome {
             org_unread(c, super::AREA_RUNNER_GROUPS, "")
         ));
     };
-    let public = c.snap.repos.iter().filter(|r| r.is_public() && !r.archived && !r.disabled).count();
     let mut items = Vec::new();
     let (mut assessed, mut unknown) = (0, 0);
     // Why each unassessed group or runner was not assessed.
     let mut unread: Vec<String> = Vec::new();
+    if !open_inherited.is_empty() {
+        unread.push(inherited_open_note(open_inherited.iter().copied()));
+    }
     for g in groups {
         let members: Vec<&Runner> = runners.iter().filter(|r| r.runner_group_id == Some(g.id)).collect();
         if members.is_empty() {
+            // An enterprise group open to public repositories is unknown, not empty: its runners
+            // are not in the organization's list.
+            unknown += usize::from(open_inherited.iter().any(|o| std::ptr::eq(*o, g)));
             continue;
         }
         let name = super::repos::plain_name(&g.name);
@@ -674,7 +706,7 @@ pub fn checks() -> Vec<Check> {
             title: "Privileged workflow checks out untrusted pull request code",
             severity: Severity::High,
             category: Category::Actions,
-            why: "Workflows started by `pull_request_target`, `workflow_run` or `issue_comment` run with the base repository's secrets and, unless restricted, a write token, even when a fork's pull request set them off. One that then checks out and builds the pull request's code hands those secrets to whoever opened it. This is the \"pwn request\" pattern behind several real supply-chain compromises. Since July 2026 `actions/checkout` refuses the most common forms of it, and a checkout that is certain to be refused is not listed. It does not refuse code for `issue_comment`, code fetched with git or gh, or code from a fork that has been deleted, and neither `v1`, an older pinned release nor a step with `allow-unsafe-pr-checkout: true` refuses anything. A checkout pinned to a commit that this version of Shipshape does not know is listed too.",
+            why: "Workflows started by `pull_request_target`, `workflow_run` or `issue_comment` run with the base repository's secrets and, unless restricted, a write token, even when a fork's pull request set them off. One that then checks out and builds the pull request's code hands those secrets to whoever opened it. This is the \"pwn request\" pattern behind several real supply-chain compromises. Since June 2026 (v7, backported to v2 to v6 in July 2026) `actions/checkout` refuses the most common forms of it, and a checkout that is certain to be refused is not listed. It does not refuse code for `issue_comment`, code fetched with git or gh, or code from a fork that has been deleted, and neither `v1`, an older pinned release nor a step with `allow-unsafe-pr-checkout: true` refuses anything. A checkout pinned to a commit that this version of Shipshape does not know is listed too.",
             fix: "Build and test contributor code under `pull_request`, which gets no secrets from forks. Keep the privileged workflow for labelling, commenting or publishing results, and have it treat anything produced from the pull request (artifacts included) as untrusted instead of checking the code out. If it must check out, limit the job to branches of this repository: on `pull_request_target`, `if: github.event.pull_request.head.repo.full_name == github.repository`. A test of `head.repo.fork` is not enough, because it can let a pull request through once its fork has been deleted. Do not rely on `actions/checkout` refusing the code: a current release is worth having as a safety net, but the job fails for forks instead of doing its work, and code that gets in another way still runs with the secrets. Never set `allow-unsafe-pr-checkout`. On public repositories, keep GitHub's default block on `pull_request_target` rather than allowing it in an Actions policy.",
             refs: &[DOC_PWN, DOC_HARDEN],
             run: untrusted_checkouts,
@@ -687,7 +719,7 @@ pub fn checks() -> Vec<Check> {
             why: "`${{ ... }}` is substituted into the script before the shell runs it. A branch name, issue title or comment containing shell syntax becomes commands in the job, with access to its token and secrets.",
             fix: "Pass the value through an environment variable (`env: TITLE: ${{ github.event.issue.title }}`) and use `\"$TITLE\"` in the script. Never put `github.event.*` text or `github.head_ref` directly in `run:` or `script:`.",
             refs: &[DOC_INJECT, DOC_HARDEN],
-            run: |c| workflow_check(c, |_, _, a| a.injections.iter().map(|(l, e)| (*l, format!("`${{{{ {e} }}}}`"))).collect()),
+            run: |c| workflow_check(c, |_, _, a| a.injections.iter().map(|(l, e)| (*l, format!("`${{{{ {} }}}}`", plain_name(e)))).collect()),
         },
         Check {
             id: "ACT-003",
@@ -731,23 +763,39 @@ pub fn checks() -> Vec<Check> {
             severity: Severity::Medium,
             category: Category::Actions,
             why: "A tag such as `@v4` or a branch such as `@main` can be moved by whoever controls the action's repository. If that account is compromised, the next run of your workflow executes the attacker's code with your secrets. This is how the tj-actions/changed-files compromise in 2025 spread.",
-            fix: "Pin each third-party action to a full 40-character commit SHA with the version in a comment (`uses: owner/action@<sha> # v1.2.3`) and let Dependabot or Renovate keep the pins current. The Actions setting \"Require actions to be pinned to a full-length commit SHA\" enforces this, but it also applies to GitHub's own actions and your organization's, which this check does not list.",
-            refs: &[DOC_HARDEN],
+            fix: "Pin each third-party action to a full 40-character commit SHA with the version in a comment (`uses: owner/action@<sha> # v1.2.3`) and let Dependabot or Renovate keep the pins current, or onboard the workflows to a workflow dependency lockfile with `gh actions-lock`; locked actions need no SHA in the workflow file, but `docker://` images and reusable workflow calls are not locked and still need one. The Actions setting \"Require actions to be pinned to a full-length commit SHA\" enforces this, but it also applies to GitHub's own actions and your organization's, which this check does not list.",
+            refs: &[DOC_HARDEN, DOC_LOCKFILE],
             run: |c| {
                 let org = c.org_login.to_ascii_lowercase();
-                let mut out = workflow_check(c, move |_, _, a| {
+                // Repositories with a lockfile and an action listed that a lockfile can lock.
+                let locked: RefCell<std::collections::HashSet<String>> = RefCell::default();
+                let mut out = workflow_check(c, |r, _, a| {
+                    let has_lock = r.files.as_ref().is_some_and(|f| f.actions_lock == Some(true));
                     a.uses
                         .iter()
                         .filter_map(|(line, u)| match u {
                             Uses::Action { owner, name, reference, pinned: false } => {
                                 let owner = owner.to_ascii_lowercase();
-                                (!FIRST_PARTY.contains(&owner.as_str()) && owner != org).then(|| (*line, format!("`{name}@{reference}`")))
+                                if FIRST_PARTY.contains(&owner.as_str()) || owner == org {
+                                    return None;
+                                }
+                                // A reusable workflow call is not locked by the caller's lockfile.
+                                if has_lock && !name.contains("/.github/workflows/") {
+                                    locked.borrow_mut().insert(r.name.clone());
+                                }
+                                Some((*line, format!("`{}@{}`", plain_name(name), plain_name(reference))))
                             }
-                            Uses::Docker { image, pinned: false } => Some((*line, format!("`docker://{image}`"))),
+                            Uses::Docker { image, pinned: false } => Some((*line, format!("`docker://{}`", plain_name(image)))),
                             _ => None,
                         })
                         .collect()
                 });
+                // The lockfile is not read yet, so which workflows it covers is not known: say so on
+                // the item rather than drop it. The hits, which SARIF fingerprints, stay as they are.
+                let locked = locked.into_inner();
+                for item in out.items.iter_mut().filter(|i| locked.contains(&i.repo)) {
+                    item.detail.push_str(" · this repository has a workflow dependency lockfile (`.github/workflows/actions.lock`), which Shipshape does not read yet: in a workflow onboarded to it, a listed action runs the commit locked there, not whatever its tag points at now (`docker://` images and reusable workflow calls are not locked)");
+                }
                 let sha_required = c.snap.org_actions_permissions.as_ref().and_then(|v| v.get("sha_pinning_required")).and_then(|v| v.as_bool());
                 if out.status == super::Status::Fail && sha_required == Some(true) {
                     out.note = format!(
@@ -969,7 +1017,7 @@ pub fn checks() -> Vec<Check> {
                         if prod.is_empty() {
                             return V::Skip;
                         }
-                        let open: Vec<String> = prod.iter().filter(|e| !e.required_reviewers && !e.branch_policy).map(|e| format!("`{}`", e.name)).collect();
+                        let open: Vec<String> = prod.iter().filter(|e| !e.required_reviewers && !e.branch_policy).map(|e| format!("`{}`", super::repos::plain_name(&e.name))).collect();
                         if open.is_empty() {
                             V::Pass
                         } else {
@@ -1014,8 +1062,8 @@ pub fn checks() -> Vec<Check> {
             title: "Organization runner groups let public repositories use self-hosted runners",
             severity: Severity::High,
             category: Category::Actions,
-            why: "A runner group decides which repositories can send jobs to the self-hosted runners in it. When a group with organization runners allows public repositories, anyone who opens a pull request against one of those repositories may get their code run on your machines, which often keep state between jobs and sit inside your network. Runners registered at the enterprise level and shared through an inherited group are not in the organization's runner list, so this check cannot see them.",
-            fix: "Organization settings → Actions → Runner groups → the group: turn off access for public repositories, or limit Repository access to selected private repositories. If public repositories need self-hosted runners, give them a separate group of ephemeral, isolated runners, limit that group to selected workflows, and require approval for workflows from all external contributors.",
+            why: "A runner group decides which repositories can send jobs to the self-hosted runners in it. When a group with organization runners allows public repositories, anyone who opens a pull request against one of those repositories may get their code run on your machines, which often keep state between jobs and sit inside your network. Runners registered at the enterprise level and shared through an inherited group are not in the organization's runner list, so an inherited group that public repositories may use is reported as not assessed rather than passed: check its runners in the enterprise settings.",
+            fix: "Organization settings → Actions → Runner groups → the group: turn off access for public repositories, or limit Repository access to selected private repositories. If public repositories need self-hosted runners, give them a separate group of ephemeral, isolated runners, limit that group to selected workflows on GitHub Enterprise Cloud, and require approval for workflows from all external contributors.",
             refs: &[DOC_RUNNER_GROUPS, DOC_RUNNERS],
             run: runner_groups,
         },
@@ -1024,8 +1072,8 @@ pub fn checks() -> Vec<Check> {
             title: "Workflows use an action version that a published advisory lists as affected",
             severity: Severity::High,
             category: Category::Actions,
-            why: "GitHub's Advisory Database lists action versions with known problems, from leaking secrets into logs to tags that were briefly pointed at malicious code. Many of those incidents were short and the tags are clean again today, but the advisory still lists the version as affected and names the release that fixes it. An action runs with the job's token and secrets, so this check is High whatever the advisory's own rating; each item shows that rating. Dependabot alerts already cover actions referenced by a version tag in repositories that have them on, and those items are marked; this check also covers actions pinned to a commit (matched through the release tag that points at it), repositories with Dependabot alerts off, and every severity. Like GitHub, Shipshape reads a short tag with zeros added: `@v4` is matched as 4.0.0, so it is listed when an advisory covers 4.0.0 even though `v4` usually points at a later, fixed release today. A version that cannot be matched is listed under Coverage, not passed. Only the `uses:` lines of your own workflows are read, not the actions those actions use.",
-            fix: "Move each listed action to the first patched version its advisory names, or later, and pin that release by its full commit SHA with the version in a comment. For an item read from a short tag such as `@v4`, pin the full release (the first patched version or later, for example `v4.1.3`) or its commit SHA. Where the advisory names no patched version (a range such as `= 1` for a tag that was briefly replaced), move to a specific later release tag or to a commit SHA you have reviewed, not the moving tag. Read the advisory: some ask you to rotate secrets that a job could read during the affected window. The Actions inventory section links every advisory.",
+            why: "GitHub's Advisory Database lists action versions with known problems, from leaking secrets into logs to tags that were briefly pointed at malicious code. Many of those incidents were short and the tags are clean again today, but the advisory still lists the version as affected and names the release that fixes it. An action runs with the job's token and secrets, so this check is High whatever the advisory's own rating; each item shows that rating. Dependabot alerts already cover actions referenced by a version tag in repositories that have them on, and those items are marked; this check also covers actions pinned to a commit (matched through the release tag that points at it), repositories with Dependabot alerts off, and every severity. Like GitHub, Shipshape reads a short tag with zeros added: `@v4` is matched as 4.0.0, so it is listed when an advisory covers 4.0.0 even though `v4` usually points at a later, fixed release today. The tag also moves the other way: when an advisory covers only later releases in its series (such as `>= 4.1.0`), `@v4` may point at one of them now, so that use is listed under Coverage as not matched rather than passed. A version that cannot be matched is listed under Coverage, not passed. Only the `uses:` lines of your own workflows are read, not the actions those actions use.",
+            fix: "Move each listed action to the first patched version its advisory names, or later, and pin that release by its full commit SHA with the version in a comment. For an item read from a short tag such as `@v4`, or a short tag listed under Coverage, pin the full release (the first patched version or later, for example `v4.1.3`) or its commit SHA. Where the advisory names no patched version (a range such as `= 1` for a tag that was briefly replaced), move to a specific later release tag or to a commit SHA you have reviewed, not the moving tag. Read the advisory: some ask you to rotate secrets that a job could read during the affected window. The Actions inventory section links every advisory.",
             refs: &[DOC_ADVISORIES, DOC_HARDEN],
             run: advisory_hits,
         },
@@ -1123,7 +1171,9 @@ fn advisory_hits(c: &Ctx) -> Outcome {
                             .map(|p| format!("first patched `{}`", plain(p)))
                             .unwrap_or("no patched version".into());
                         hits.push(format!(
-                            "{file}:{line} `{name}@{shown}`{tag}: {} ({} severity) lists `{}` as affected, {patched}{dependabot}",
+                            "{file}:{line} `{}@{}`{tag}: {} ({} severity) lists `{}` as affected, {patched}{dependabot}",
+                            plain_name(name),
+                            plain_name(shown),
                             plain(&a.ghsa_id),
                             severity(a),
                             plain(&a.range)
@@ -1142,7 +1192,7 @@ fn advisory_hits(c: &Ctx) -> Outcome {
     if c.snap.action_advisories.is_none() && out.unknown > 0 {
         out.note = supply_unread(c, super::AREA_ACTION_ADVISORIES, "GitHub's advisory database for actions");
     } else if out.unknown > 0 {
-        let text = "Some uses of an action with an advisory could not be matched against its affected versions: a branch, a pre-release tag, a commit no release tag points at, a commit whose release tags were not read (past the lookup limit, or the lookup failed), an advisory range that could not be read, or workflows that could not be read. See Coverage.";
+        let text = "Some uses of an action with an advisory could not be matched against its affected versions: a branch, a pre-release tag, a short tag such as `@v1` that can point at a later release the advisory lists, a commit no release tag points at, a commit whose release tags were not read (past the lookup limit, or the lookup failed), an advisory range that could not be read, or workflows that could not be read. See Coverage.";
         out.note = if out.status == super::Status::Unknown { text.into() } else { format!("{} {text}", out.note).trim().to_string() };
     }
     out
@@ -1161,7 +1211,7 @@ fn archived_actions(c: &Ctx) -> Outcome {
         let (mut hits, mut unknown) = (Vec::new(), 0);
         for (file, line, name, reference, _) in uses {
             match c.supply.archived(name) {
-                Some(true) => hits.push(format!("{file}:{line} `{name}@{reference}`")),
+                Some(true) => hits.push(format!("{file}:{line} `{}@{}`", plain_name(name), plain_name(reference))),
                 Some(false) => {}
                 None => unknown += 1,
             }
@@ -1261,7 +1311,7 @@ fn stale_secrets<'a>(c: &Ctx, list: &'a [Secret]) -> (Vec<(i64, &'a str)>, usize
 /// `2 of 3 unchanged for over a year: `A` (3 years), `B` (2 years)`, oldest first.
 fn stale_detail(stale: &mut [(i64, &str)], total: usize, unreadable: usize) -> String {
     stale.sort_by_key(|s| std::cmp::Reverse(s.0));
-    let names: Vec<String> = stale.iter().take(5).map(|(d, n)| format!("`{n}` ({})", human_age(*d))).collect();
+    let names: Vec<String> = stale.iter().take(5).map(|(d, n)| format!("`{}` ({})", plain_name(n), human_age(*d))).collect();
     let more = if stale.len() > 5 { " …" } else { "" };
     let unread = if unreadable > 0 { format!(" ({unreadable} more with an unreadable date)") } else { String::new() };
     format!("{} of {total} unchanged for over a year: {}{more}{unread}", stale.len(), names.join(", "))
@@ -2013,13 +2063,66 @@ mod runner_group_tests {
         snap.runner_groups = None;
         assert_eq!(finding(&snap, "ACT-016").status, Status::NotApplicable);
         assert!(checks::derived_gaps(&snap).iter().all(|g| g.area != AREA_RUNNER_GROUPS));
-        // An enterprise group open to public repositories is pointed out: its runners are not listed here.
+        // An enterprise group open to public repositories is not assessed: its runners are not listed here.
         let mut snap = snapshot();
         snap.org_runners = Some(vec![]);
         farm(&mut snap).inherited = true;
         let f = finding(&snap, "ACT-016");
-        assert_eq!(f.status, Status::NotApplicable);
+        assert_eq!(f.status, Status::Unknown);
+        assert_eq!((f.assessed, f.unknown), (0, 1));
         assert!(f.note.contains("runner group `build-farm` inherited from the enterprise allows public repositories"), "{}", f.note);
+        // An enterprise group closed to public repositories, or with no public repository to take, changes nothing.
+        farm(&mut snap).allows_public_repositories = Some(false);
+        assert_eq!(finding(&snap, "ACT-016").status, Status::NotApplicable);
+        let mut snap = snapshot();
+        snap.org_runners = Some(vec![]);
+        farm(&mut snap).inherited = true;
+        snap.repos.retain(|r| !r.is_public());
+        assert_eq!(finding(&snap, "ACT-016").status, Status::NotApplicable);
+    }
+
+    /// The groups and runners of the repro: the default group with one organization runner,
+    /// and an enterprise group whose own setting is off but whose inherited one admits public repositories.
+    fn with_enterprise_farm(runners: Vec<Runner>) -> Snapshot {
+        let mut snap = snapshot();
+        snap.runner_groups = serde_json::from_value(json!([
+            {"id": 1, "name": "Default", "visibility": "all", "default": true, "allows_public_repositories": false},
+            {"id": 9, "name": "enterprise-farm", "visibility": "all", "inherited": true, "allows_public_repositories": false, "inherited_allows_public_repositories": true}
+        ]))
+        .unwrap();
+        snap.org_runners = Some(runners);
+        snap
+    }
+
+    #[test]
+    fn an_inherited_group_open_to_public_repositories_is_not_a_pass() {
+        let build = Runner { name: "build-01".into(), runner_group_id: Some(1), ephemeral: Some(false), ..Default::default() };
+        let f = finding(&with_enterprise_farm(vec![build]), "ACT-016");
+        assert_eq!(f.status, Status::Unknown, "{}", f.note);
+        assert_eq!((f.assessed, f.unknown), (1, 1));
+        assert!(f.note.contains("runner group `enterprise-farm` inherited from the enterprise allows public repositories"), "{}", f.note);
+        // Said once, as the reason, not again as a trailing note.
+        assert_eq!(f.note.matches("inherited from the enterprise").count(), 1, "{}", f.note);
+
+        let f = finding(&with_enterprise_farm(vec![]), "ACT-016");
+        assert_eq!(f.status, Status::Unknown, "not 'no runners': {}", f.note);
+        assert_eq!((f.assessed, f.unknown), (0, 1));
+        assert!(f.note.contains("`enterprise-farm`"), "{}", f.note);
+
+        // A sure failure in another group still fails the check.
+        let mut snap = with_enterprise_farm(vec![]);
+        snap.runner_groups.as_mut().unwrap()[0].allows_public_repositories = Some(true);
+        snap.org_runners =
+            Some(vec![Runner { name: "build-01".into(), runner_group_id: Some(1), ephemeral: Some(false), ..Default::default() }]);
+        let f = finding(&snap, "ACT-016");
+        assert_eq!(f.status, Status::Fail);
+        assert_eq!((f.assessed, f.unknown), (1, 1));
+    }
+
+    #[test]
+    fn workflow_restrictions_are_said_to_need_enterprise_cloud() {
+        let act016 = checks::all().into_iter().find(|c| c.id == "ACT-016").unwrap();
+        assert!(act016.fix.contains("limit that group to selected workflows on GitHub Enterprise Cloud"), "{}", act016.fix);
     }
 
     #[test]
@@ -2388,5 +2491,146 @@ mod artifact_poisoning_tests {
             assert!(!check.fix.contains(short), "{}", check.fix);
         }
         assert!(check.fix.contains("full release") && check.fix.contains("ACT-017"), "{}", check.fix);
+    }
+}
+
+#[cfg(test)]
+mod short_tag_tests {
+    use crate::checks::{self, Finding, Status, AREA_ACTION_VERSIONS};
+    use crate::demo::snapshot;
+    use crate::model::{Snapshot, WorkflowFile};
+    use serde_json::json;
+
+    /// The demo with one workflow left, in `infra`, that uses `vendor_fictional/tool@{reference}`,
+    /// and one fictional advisory for that action with `range`. No Action versions rows yet.
+    fn one_use(reference: &str, range: &str) -> Snapshot {
+        let mut snap = snapshot();
+        for r in &mut snap.repos {
+            r.workflows = Some(vec![]);
+        }
+        let infra = snap.repos.iter_mut().find(|r| r.name == "infra").unwrap();
+        let text =
+            format!("on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: vendor_fictional/tool@{reference}\n");
+        infra.workflows = Some(vec![WorkflowFile { path: ".github/workflows/ci.yml".into(), text }]);
+        snap.action_advisories = serde_json::from_value(json!([
+            {"ghsa_id": "GHSA-demo-0000-0009", "severity": "high", "package": "vendor_fictional/tool", "range": range, "first_patched": null}
+        ]))
+        .unwrap();
+        snap.action_repos = serde_json::from_value(json!([{"name": "vendor_fictional/tool", "archived": false}])).unwrap();
+        snap.gaps.retain(|g| g.area != AREA_ACTION_VERSIONS);
+        checks::add_derived_gaps(&mut snap);
+        snap
+    }
+
+    fn act017(snap: &Snapshot) -> Finding {
+        checks::run(snap).findings.into_iter().find(|f| f.id == "ACT-017").unwrap()
+    }
+
+    /// The moving tag is not matched: ACT-017 cannot assess the one use, and Coverage says why.
+    fn assert_not_matched(snap: &Snapshot, reference: &str, series: &str) {
+        let f = act017(snap);
+        assert_eq!(f.status, Status::Unknown, "{}", f.note);
+        assert_eq!((f.assessed, f.unknown), (0, 1));
+        assert!(f.note.contains("a short tag such as `@v1`"), "{}", f.note);
+        let rows = checks::unmatched_versions(snap);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((rows[0].area.as_str(), rows[0].repo.as_str()), (AREA_ACTION_VERSIONS, "infra"));
+        let want = format!(
+            "vendor_fictional/tool@{reference}: `@{reference}` moves to later {series} releases, some of which GHSA-demo-0000-0009 lists as affected"
+        );
+        assert!(rows[0].message.contains(&want), "{}", rows[0].message);
+    }
+
+    #[test]
+    fn a_major_tag_below_an_advisory_range_is_not_matched() {
+        assert_not_matched(&one_use("v1", ">= 1.1.0"), "v1", "1.x");
+    }
+
+    #[test]
+    fn a_minor_tag_around_an_advisory_range_is_not_matched() {
+        assert_not_matched(&one_use("v1.2", ">= 1.2.3, < 1.2.9"), "v1.2", "1.2.x");
+    }
+
+    #[test]
+    fn a_major_tag_with_one_later_affected_release_is_not_matched() {
+        assert_not_matched(&one_use("v1", "= 1.4.0"), "v1", "1.x");
+    }
+
+    #[test]
+    fn short_tags_outside_or_at_the_start_of_a_range_keep_their_verdicts() {
+        // 1.0.0, as GitHub reads `@v1`, is in the range: listed, as before.
+        assert_eq!(act017(&one_use("v1", "< 1.4.1")).status, Status::Fail);
+        // No 1.x release is in the range, or no 1.2.x one: clear.
+        for (reference, range) in [("v1", ">= 2.0.0"), ("v1", "< 1.0.0"), ("v1.2", ">= 1.3.0"), ("v1.2", "<= 1.1.9")] {
+            let snap = one_use(reference, range);
+            assert_eq!(act017(&snap).status, Status::Pass, "{reference} {range}");
+            assert!(checks::unmatched_versions(&snap).is_empty(), "{reference} {range}");
+        }
+        // A full version does not move.
+        assert_eq!(act017(&one_use("v1.0.0", ">= 1.1.0")).status, Status::Pass);
+    }
+}
+
+#[cfg(test)]
+mod lockfile_tests {
+    use crate::checks::{self, Finding, Status};
+    use crate::demo::snapshot;
+    use crate::model::Snapshot;
+
+    fn act004(snap: &Snapshot) -> Finding {
+        checks::run(snap).findings.into_iter().find(|f| f.id == "ACT-004").unwrap()
+    }
+
+    #[test]
+    fn a_repository_with_a_lockfile_says_its_listed_actions_may_be_locked() {
+        let before = act004(&snapshot());
+        assert_eq!(before.status, Status::Fail);
+        assert!(before.items.iter().all(|i| !i.detail.contains("lockfile")));
+        let mut snap = snapshot();
+        for r in &mut snap.repos {
+            if let Some(f) = r.files.as_mut() {
+                f.actions_lock = Some(true);
+            }
+        }
+        let after = act004(&snap);
+        assert_eq!(after.status, Status::Fail, "the lockfile is not read, so nothing is cleared");
+        assert_eq!(after.items.len(), before.items.len());
+        for (b, a) in before.items.iter().zip(&after.items) {
+            assert_eq!(a.hits, b.hits, "SARIF locations and fingerprints stay as they were");
+            assert!(a.detail.starts_with(&b.detail), "{}", a.detail);
+            assert!(
+                a.detail.contains("workflow dependency lockfile (`.github/workflows/actions.lock`), which Shipshape does not read yet"),
+                "{}",
+                a.detail
+            );
+        }
+        // Only a docker image or a reusable workflow call listed: a lockfile does not lock those.
+        let web = snap.repos.iter_mut().find(|r| r.name == "web-app").unwrap();
+        web.workflows = Some(vec![crate::model::WorkflowFile {
+            path: ".github/workflows/x.yml".into(),
+            text: "on: push\njobs:\n  a:\n    uses: vendor_fictional/flows/.github/workflows/build.yml@main\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: docker://alpine:3\n".into(),
+        }]);
+        let f = act004(&snap);
+        let item = f.items.iter().find(|i| i.repo == "web-app").expect("still listed");
+        assert!(!item.detail.contains("lockfile"), "{}", item.detail);
+        let check = checks::all().into_iter().find(|c| c.id == "ACT-004").unwrap();
+        assert!(check.fix.contains("`gh actions-lock`; locked actions need no SHA in the workflow file"), "{}", check.fix);
+    }
+
+    #[test]
+    fn environment_names_cannot_break_code_spans() {
+        let mut snap = snapshot();
+        let web = snap.repos.iter_mut().find(|r| r.name == "web-app").unwrap();
+        web.environments.as_mut().unwrap()[0].name = "production`<b>x</b>`".into();
+        let f = checks::run(&snap).findings.into_iter().find(|f| f.id == "ACT-012").unwrap();
+        let item = f.items.iter().find(|i| i.repo == "web-app").unwrap();
+        assert!(item.detail.starts_with("`production <b>x</b>`:"), "{}", item.detail);
+        assert_eq!(item.detail.matches('`').count(), 2, "{}", item.detail);
+    }
+
+    #[test]
+    fn checkout_refusal_dates_match_the_releases() {
+        let check = checks::all().into_iter().find(|c| c.id == "ACT-001").unwrap();
+        assert!(check.why.contains("Since June 2026 (v7, backported to v2 to v6 in July 2026)"), "{}", check.why);
     }
 }

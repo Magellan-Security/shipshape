@@ -116,7 +116,7 @@ pub fn checks() -> Vec<Check> {
             run: |c| match c.snap.org.get("default_repository_permission").and_then(|v| v.as_str()) {
                 Some(p @ ("write" | "admin")) => Outcome::fail(format!("The base permission is `{p}`.")),
                 Some("read" | "none") => Outcome::pass(),
-                Some(other) => Outcome::unknown(format!("The base permission is `{other}`, a value Shipshape does not know.")),
+                Some(other) => Outcome::unknown(format!("The base permission is `{}`, a value Shipshape does not know.", super::repos::plain_name(other))),
                 None => Outcome::unknown("Only organization owners can read this setting."),
             },
         },
@@ -133,10 +133,13 @@ pub fn checks() -> Vec<Check> {
                     None => V::Unknown,
                     Some(list) => {
                         let admins: Vec<&str> = list.iter().filter(|u| u.role == "admin").map(|u| u.login.as_str()).collect();
-                        if admins.is_empty() {
-                            V::Pass
-                        } else {
+                        if !admins.is_empty() {
                             V::Fail(format!("admin: {}", admins.join(", ")))
+                        } else if list.iter().any(|u| u.role.trim().is_empty()) {
+                            // No role returned (older GitHub Enterprise Server): not known to be below admin.
+                            V::Unknown
+                        } else {
+                            V::Pass
                         }
                     }
                 })
@@ -607,14 +610,19 @@ pub(super) fn new_repo_gaps(c: &Ctx) -> Result<NewRepoGaps, String> {
         let config_applies = defaults.iter().any(|d| applies_to(d, "public") || applies_to(d, "private_and_internal"));
         return Ok(NewRepoGaps { public: missing("public"), private: missing("private_and_internal"), via_config: true, config_applies });
     }
-    let mut off = Vec::new();
-    for (key, _) in NEW_REPO_FEATURES {
-        match c.org_bool(&format!("{key}_enabled_for_new_repositories")) {
-            Some(false) => off.push(key),
-            Some(true) => {}
-            None => return Err("Only organization owners can read these settings.".into()),
+    let legacy: Vec<(&'static str, Option<bool>)> =
+        NEW_REPO_FEATURES.iter().map(|(key, _)| (*key, c.org_bool(&format!("{key}_enabled_for_new_repositories")))).collect();
+    if legacy.iter().any(|(_, v)| v.is_none()) {
+        // GitHub stopped returning the older per-feature switches on `GET /orgs/{org}` in April
+        // 2026. The defaults list is shown to owners and security managers only, so having read
+        // it, an empty one means that no default configuration applies to new repositories.
+        if defaults.is_some() {
+            let all: Vec<&'static str> = NEW_REPO_FEATURES.iter().map(|(key, _)| *key).collect();
+            return Ok(NewRepoGaps { public: all.clone(), private: all, via_config: true, config_applies: false });
         }
+        return Err("Only organization owners can read these settings.".into());
     }
+    let off: Vec<&'static str> = legacy.iter().filter(|(_, v)| *v == Some(false)).map(|(key, _)| *key).collect();
     if !off.is_empty() && defaults.is_none() {
         return Err(
             "The default security configurations could not be read, so it is not known whether new repositories get these features.".into(),
@@ -776,9 +784,19 @@ mod tests {
         assert_eq!(org005(&snap).status, Status::Pass);
     }
 
+    /// The demo as an older snapshot or GitHub Enterprise Server returns it, with the per-feature
+    /// switches for new repositories that GitHub.com stopped returning in April 2026.
+    fn with_legacy_switches(dependabot: bool, secrets: bool, push: bool) -> Snapshot {
+        let mut snap = crate::demo::snapshot();
+        snap.org["dependabot_alerts_enabled_for_new_repositories"] = json!(dependabot);
+        snap.org["secret_scanning_enabled_for_new_repositories"] = json!(secrets);
+        snap.org["secret_scanning_push_protection_enabled_for_new_repositories"] = json!(push);
+        snap
+    }
+
     #[test]
     fn legacy_switches_all_off_keep_the_old_sentence_and_tag() {
-        let snap = crate::demo::snapshot();
+        let snap = with_legacy_switches(false, false, false);
         let f = org005(&snap);
         assert_eq!(f.status, Status::Fail);
         assert_eq!(
@@ -790,9 +808,7 @@ mod tests {
 
     #[test]
     fn legacy_switch_off_only_for_dependabot_needs_nothing_paid() {
-        let mut snap = crate::demo::snapshot();
-        snap.org["secret_scanning_enabled_for_new_repositories"] = json!(true);
-        snap.org["secret_scanning_push_protection_enabled_for_new_repositories"] = json!(true);
+        let snap = with_legacy_switches(false, true, true);
         let f = org005(&snap);
         assert_eq!(f.status, Status::Fail);
         assert!(f.note.ends_with("off for them: Dependabot alerts."), "{}", f.note);
@@ -800,19 +816,63 @@ mod tests {
     }
 
     #[test]
-    fn legacy_switches_unreadable_are_unknown() {
+    fn no_default_configuration_and_no_legacy_switches_fail() {
+        // GitHub.com today: the switches are gone, and the defaults list read empty.
+        let snap = crate::demo::snapshot();
+        assert!(snap.org.get("secret_scanning_enabled_for_new_repositories").is_none(), "the demo follows the current API");
+        assert_eq!(snap.code_security_defaults.as_deref(), Some(&[][..]));
+        let f = org005(&snap);
+        assert_eq!(f.status, Status::Fail);
+        assert_eq!(
+            f.note,
+            "No default security configuration is set to apply to new repositories, so they do not get Dependabot alerts, secret scanning and push protection from one."
+        );
+        assert!(f.upgrade.is_some(), "the secret scanning default needs Secret Protection on private repositories");
+        assert!(!crate::checks::derived_gaps(&snap).iter().any(|g| g.area.contains("security configuration")));
+        // Only some of the switches returned: the defaults list still decides.
+        let mut part = crate::demo::snapshot();
+        part.org["dependabot_alerts_enabled_for_new_repositories"] = json!(true);
+        assert_eq!(org005(&part).note, f.note);
+    }
+
+    #[test]
+    fn unreadable_defaults_and_no_legacy_switches_are_unknown() {
         let mut snap = crate::demo::snapshot();
-        snap.org.as_object_mut().expect("org is an object").remove("secret_scanning_enabled_for_new_repositories");
+        snap.code_security_defaults = None;
         let f = org005(&snap);
         assert_eq!(f.status, Status::Unknown);
+        assert_eq!(f.note, "Only organization owners can read these settings.");
         assert!(f.upgrade.is_none());
     }
 
     #[test]
     fn legacy_switch_off_without_readable_configurations_is_unknown() {
-        let mut snap = crate::demo::snapshot();
+        let mut snap = with_legacy_switches(false, false, false);
         snap.code_security_defaults = None;
-        assert_eq!(org005(&snap).status, Status::Unknown);
+        let f = org005(&snap);
+        assert_eq!(f.status, Status::Unknown);
+        assert!(f.note.starts_with("The default security configurations could not be read"), "{}", f.note);
+    }
+
+    #[test]
+    fn a_collaborator_without_a_role_is_unknown_not_a_pass() {
+        let iam007 = |snap: &Snapshot| run(snap).findings.into_iter().find(|f| f.id == "IAM-007").unwrap();
+        let mut snap = crate::demo::snapshot();
+        let web = snap.repos.iter_mut().find(|r| r.name == "web-app").unwrap();
+        web.outside_collaborators = Some(vec![crate::model::Collaborator { login: "contractor_fictional".into(), role: String::new() }]);
+        let f = iam007(&snap);
+        assert_eq!((f.assessed, f.unknown), (4, 1), "web-app is not counted as passing");
+        assert!(f.note.contains("1 of 5 could not be assessed"), "{}", f.note);
+        let mut alone = snap.clone();
+        alone.repos.retain(|r| r.name == "web-app");
+        assert_eq!(iam007(&alone).status, Status::Unknown);
+        // An admin beside it is still a failure.
+        let web = snap.repos.iter_mut().find(|r| r.name == "web-app").unwrap();
+        web.outside_collaborators
+            .as_mut()
+            .unwrap()
+            .push(crate::model::Collaborator { login: "other_fictional".into(), role: "admin".into() });
+        assert_eq!(iam007(&snap).status, Status::Fail);
     }
 }
 

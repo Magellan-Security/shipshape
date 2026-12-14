@@ -1,7 +1,7 @@
 //! GitHub Apps, deploy keys and webhooks.
 
 use super::access::web_base;
-use super::{repo_item, Category, Check, Ctx, Item, Outcome, Severity, Status};
+use super::{repo_item, Category, Check, Ctx, Item, Outcome, Severity, Status, V};
 use crate::dates::human_age;
 use crate::model::{Hook, Installation};
 
@@ -65,22 +65,29 @@ fn hook_name(place: &str, h: &Hook) -> String {
     }
 }
 
-fn hook_items(c: &Ctx, bad: impl Fn(&Hook) -> Option<String>) -> Outcome {
+/// What a webhook check decided about each active webhook: `V::Fail(detail)`, `V::Pass`, or
+/// `V::Unknown` when what it needs could not be read from the hook.
+fn hook_items(c: &Ctx, judge: impl Fn(&Hook) -> V) -> Outcome {
     let mut items = Vec::new();
     let (mut assessed, mut unknown) = (0, 0);
     match &c.snap.org_hooks {
         None => unknown += 1,
         Some(hooks) => {
             for h in hooks.iter().filter(|h| h.active) {
-                assessed += 1;
-                if let Some(detail) = bad(h) {
-                    items.push(Item {
-                        name: hook_name("organization", h),
-                        url: String::new(),
-                        detail,
-                        repo: String::new(),
-                        ..Default::default()
-                    });
+                match judge(h) {
+                    V::Unknown => unknown += 1,
+                    V::Skip => {}
+                    V::Pass => assessed += 1,
+                    V::Fail(detail) => {
+                        assessed += 1;
+                        items.push(Item {
+                            name: hook_name("organization", h),
+                            url: String::new(),
+                            detail,
+                            repo: String::new(),
+                            ..Default::default()
+                        });
+                    }
                 }
             }
         }
@@ -90,12 +97,17 @@ fn hook_items(c: &Ctx, bad: impl Fn(&Hook) -> Option<String>) -> Outcome {
             None => unknown += 1,
             Some(hooks) => {
                 for h in hooks.iter().filter(|h| h.active) {
-                    assessed += 1;
-                    if let Some(detail) = bad(h) {
-                        let mut item = repo_item(r, detail);
-                        item.name = hook_name(&r.name, h);
-                        item.url = format!("{}/settings/hooks/{}", r.html_url, h.id);
-                        items.push(item);
+                    match judge(h) {
+                        V::Unknown => unknown += 1,
+                        V::Skip => {}
+                        V::Pass => assessed += 1,
+                        V::Fail(detail) => {
+                            assessed += 1;
+                            let mut item = repo_item(r, detail);
+                            item.name = hook_name(&r.name, h);
+                            item.url = format!("{}/settings/hooks/{}", r.html_url, h.id);
+                            items.push(item);
+                        }
                     }
                 }
             }
@@ -174,13 +186,13 @@ pub fn checks() -> Vec<Check> {
             refs: &[DOC_KEYS],
             run: |c| {
                 c.each_repo("No repositories to inspect.", |r| match &r.deploy_keys {
-                    None => super::V::Unknown,
+                    None => V::Unknown,
                     Some(keys) => {
-                        let w: Vec<String> = keys.iter().filter(|k| !k.read_only).map(|k| format!("`{}`", k.title)).collect();
+                        let w: Vec<String> = keys.iter().filter(|k| !k.read_only).map(|k| format!("`{}`", super::repos::plain_name(&k.title))).collect();
                         if w.is_empty() {
-                            super::V::Pass
+                            V::Pass
                         } else {
-                            super::V::Fail(format!("write access: {}", w.join(", ")))
+                            V::Fail(format!("write access: {}", w.join(", ")))
                         }
                     }
                 })
@@ -196,7 +208,7 @@ pub fn checks() -> Vec<Check> {
             refs: &[DOC_KEYS],
             run: |c| {
                 c.each_repo("No repositories to inspect.", |r| match &r.deploy_keys {
-                    None => super::V::Unknown,
+                    None => V::Unknown,
                     Some(keys) => {
                         let (mut stale, mut unreadable) = (Vec::new(), 0);
                         for k in keys {
@@ -220,15 +232,15 @@ pub fn checks() -> Vec<Check> {
                                     }
                                 },
                             };
-                            stale.push(format!("`{}` (added {} ago, {used})", k.title, human_age(age)));
+                            stale.push(format!("`{}` (added {} ago, {used})", super::repos::plain_name(&k.title), human_age(age)));
                         }
                         if !stale.is_empty() {
                             let unread = if unreadable > 0 { format!(" ({unreadable} more with an unreadable date)") } else { String::new() };
-                            super::V::Fail(format!("{}{unread}", stale.join(", ")))
+                            V::Fail(format!("{}{unread}", stale.join(", ")))
                         } else if unreadable > 0 {
-                            super::V::Unknown
+                            V::Unknown
                         } else {
-                            super::V::Pass
+                            V::Pass
                         }
                     }
                 })
@@ -243,15 +255,34 @@ pub fn checks() -> Vec<Check> {
             fix: "Change each listed webhook to an `https://` URL and turn SSL verification on.",
             refs: &[DOC_HOOKS],
             run: |c| {
-                hook_items(c, |h| {
+                let unparsed = std::cell::Cell::new(0usize);
+                let mut out = hook_items(c, |h| {
                     if h.target.starts_with("http://") {
-                        Some(format!("{} uses plain HTTP", h.target))
+                        V::Fail(format!("{} uses plain HTTP", h.target))
                     } else if h.insecure_ssl {
-                        Some(format!("{} has SSL verification disabled", h.target))
+                        V::Fail(format!("{} has SSL verification disabled", h.target))
+                    } else if h.target.is_empty() {
+                        // No `://` in the URL: whether it is plain HTTP is not known.
+                        unparsed.set(unparsed.get() + 1);
+                        V::Unknown
                     } else {
-                        None
+                        V::Pass
                     }
-                })
+                });
+                let n = unparsed.get();
+                if n > 0 {
+                    let text = format!(
+                        "{} a URL without a scheme Shipshape could read, so whether {} HTTPS is not known.",
+                        super::plural(n, "active webhook has", "active webhooks have"),
+                        if n == 1 { "it uses" } else { "they use" }
+                    );
+                    out.note = if out.status == Status::Unknown && out.assessed == 0 && out.unknown == n {
+                        text
+                    } else {
+                        format!("{} {text}", out.note).trim().to_string()
+                    };
+                }
+                out
             },
         },
         Check {
@@ -262,7 +293,11 @@ pub fn checks() -> Vec<Check> {
             why: "Without a secret the receiver cannot verify that a delivery really came from GitHub, so anyone who learns the URL can send it forged events.",
             fix: "Set a random secret on each listed webhook and verify the `X-Hub-Signature-256` header in the receiver.",
             refs: &[DOC_HOOK_SECRET],
-            run: |c| hook_items(c, |h| (!h.has_secret).then(|| format!("{} has no secret", h.target))),
+            run: |c| hook_items(c, |h| match (h.has_secret, h.target.as_str()) {
+                (true, _) => V::Pass,
+                (false, "") => V::Fail("has no secret".into()),
+                (false, target) => V::Fail(format!("{target} has no secret")),
+            }),
         },
     ]
 }
@@ -440,5 +475,51 @@ mod tests {
         web.deploy_keys.as_mut().unwrap()[0].last_used = Some(String::new());
         let f = int004(&snap);
         assert!(f.items.iter().any(|i| i.detail.contains("never used")), "{:?}", f.items);
+    }
+}
+
+#[cfg(test)]
+mod unread_target_tests {
+    use crate::checks::{self, Finding, Status};
+    use crate::demo::snapshot;
+    use crate::model::Snapshot;
+
+    fn finding(snap: &Snapshot, id: &str) -> Finding {
+        checks::run(snap).findings.into_iter().find(|f| f.id == id).unwrap()
+    }
+
+    /// The demo with its organization webhook fixed and web-app's webhook URL reduced to
+    /// nothing, as the collector does for a URL without `://`.
+    fn unread_target() -> Snapshot {
+        let mut snap = snapshot();
+        snap.org_hooks.as_mut().unwrap()[0].insecure_ssl = false;
+        let web = snap.repos.iter_mut().find(|r| r.name == "web-app").unwrap();
+        web.hooks.as_mut().unwrap()[0].target = String::new();
+        snap
+    }
+
+    #[test]
+    fn a_webhook_url_without_a_scheme_is_unknown_not_a_pass() {
+        let f = finding(&unread_target(), "INT-005");
+        assert_eq!(f.status, Status::Unknown, "{}", f.note);
+        assert_eq!((f.assessed, f.unknown), (1, 1));
+        assert!(f.note.contains("1 active webhook has a URL without a scheme Shipshape could read"), "{}", f.note);
+        // Without a URL, the secret is still judged, and the detail does not start with a blank.
+        let f = finding(&unread_target(), "INT-006");
+        let item = f.items.iter().find(|i| i.repo == "web-app").unwrap();
+        assert_eq!(item.detail, "has no secret");
+    }
+
+    #[test]
+    fn deploy_key_titles_cannot_break_code_spans() {
+        let mut snap = snapshot();
+        let web = snap.repos.iter_mut().find(|r| r.name == "web-app").unwrap();
+        web.deploy_keys.as_mut().unwrap()[0].title = "ci`<i>x</i>`".into();
+        for id in ["INT-003", "INT-004"] {
+            let f = finding(&snap, id);
+            let item = f.items.iter().find(|i| i.repo == "web-app").unwrap();
+            assert!(item.detail.contains("`ci <i>x</i>`"), "{id}: {}", item.detail);
+            assert_eq!(item.detail.matches('`').count(), 2, "{id}: {}", item.detail);
+        }
     }
 }

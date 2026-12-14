@@ -2634,7 +2634,10 @@ mod tests {
         let audit = crate::checks::run(&snap);
         let html = render(&snap, &audit, &Meta::default());
         assert!(!html.contains('\u{202e}'), "no override reaches the page");
-        assert!(finding_html(&html, "BP-001").contains("main\u{FFFD}evitcetorp"), "{}", finding_html(&html, "BP-001"));
+        // The checks already turn it into a space in a finding's code span (`plain_name`); the
+        // repositories inventory shows the raw name, where `esc` replaces it.
+        assert!(finding_html(&html, "BP-001").contains("<code>main evitcetorp</code>"), "{}", finding_html(&html, "BP-001"));
+        assert!(html.contains("<code>main\u{FFFD}evitcetorp</code>"), "the inventory escapes the raw branch name");
     }
 
     #[test]
