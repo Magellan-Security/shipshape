@@ -99,6 +99,9 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   README links the same template, and the report's Coverage section links one when something
   could not be read for lack of a read permission. Only read permissions from a fixed list
   reach a link. Shipshape never sees or stores the token.
+- Report layout on phones and in the PDF: on a narrow screen each Actions inventory row stacks
+  with its column names instead of scrolling sideways, and in `report.pdf` the "Seen in the
+  wild" panel breaks between incidents instead of moving whole to the next page.
 
 ### Fixed
 
