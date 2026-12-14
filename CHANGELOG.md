@@ -60,6 +60,9 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   are ones GitHub cannot issue, and its links go to the reserved `github.example` host.
 - Running without a Rust toolchain: a `Dockerfile` (distroless, non-root) and a HEAD-only
   Homebrew formula in `Formula/`, both building from this repository. Nothing is published.
+- `docs/checks.md` is a check catalogue: one section per check with why it matters, how to fix
+  it, the plan it needs and references, under an anchor that never changes. Each finding in the
+  report and each row of the job summary links its check ID to that section.
 
 ### Security
 

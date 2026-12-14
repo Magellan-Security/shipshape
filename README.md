@@ -66,7 +66,10 @@ startups whose GitHub organization grew faster than anyone had time to configure
 | Apps, keys & webhooks | Apps with administrative write access, write deploy keys, unused keys, webhooks without TLS verification or a secret |
 | Repository hygiene | Dormant repositories, public repositories to confirm |
 
-The full list is in [docs/checks.md](docs/checks.md), or run `shipshape checks`.
+Every check has its own section in [docs/checks.md](docs/checks.md): why it matters, how to fix
+it, what it needs on GitHub's plans where that applies, and references. Each finding in the
+report and each row of the job summary links to that section, so the link can go straight into a
+ticket or a pull request. Run `shipshape checks` for the list in the terminal.
 
 ## Install
 
@@ -250,10 +253,10 @@ or the repository name as `item`) match nothing after upgrading; use the new nam
 
 `--summary-md FILE` appends a short Markdown summary to `FILE`: the score, what changed since
 `--baseline`, how many risks are accepted, failing checks by severity and the first 15 failing
-checks with how many items each affects. It is only written when you ask for it. Job summaries
-can be read by anyone who can see the workflow run. Shipshape leaves out the names of
-repositories and people, but the score and failing checks are there, so use it in private
-repositories.
+checks with how many items each affects, each linked to its section in `docs/checks.md`. It is
+only written when you ask for it. Job summaries can be read by anyone who can see the workflow
+run. Shipshape leaves out the names of repositories and people, but the score and failing checks
+are there, so use it in private repositories.
 
 The steps below build Shipshape on the runner (GitHub's Ubuntu runners come with Rust). Replace
 `FULL_COMMIT_SHA` with the 40-character SHA of the Shipshape commit you want to run: a pinned

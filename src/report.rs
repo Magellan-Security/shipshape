@@ -832,7 +832,11 @@ fn finding(h: &mut String, f: &Finding, open: bool, marks: Option<&Marks>, accep
     for r in f.refs {
         let _ = write!(h, "<li>{}</li>", link(r, r.trim_start_matches("https://")));
     }
-    let _ = write!(h, r###"</ul><p class="muted">{} · {}</p></div></div></details>"###, esc(f.category_label), f.id);
+    // The check's section in the catalogue: a stable URL to paste into a ticket. Listed with
+    // the references so it is easy to find, and on the ID in the footer.
+    let docs = link(&checks::doc_url(f.id), f.id);
+    let _ = write!(h, "<li>{}</li>", link(&checks::doc_url(f.id), &format!("Shipshape documentation for {}", f.id)));
+    let _ = write!(h, r###"</ul><p class="muted">{} · {docs}</p></div></div></details>"###, esc(f.category_label));
     h.push('\n');
 }
 
@@ -1501,6 +1505,24 @@ mod tests {
         for f in [&alerts, &per_repo, &org_wide, &one_of_five] {
             assert!(priority(&critical) < priority(f));
         }
+    }
+
+    #[test]
+    fn a_failing_finding_links_to_its_check_documentation() {
+        let snap = crate::demo::snapshot();
+        let audit = crate::checks::run(&snap);
+        let html = render(&snap, &audit, &Meta::default());
+        assert!(audit.findings.iter().any(|f| f.id == "SEC-001" && f.status == Status::Fail));
+        let docs = format!(
+            r#"· <a href="{}/blob/main/docs/checks.md#sec-001" target="_blank" rel="noopener noreferrer">SEC-001</a></p>"#,
+            "https://github.com/Magellan-Security/shipshape"
+        );
+        assert!(html.contains(&docs), "SEC-001 footer has no documentation link");
+        let item = format!(
+            r#"<li><a href="{}#sec-001" target="_blank" rel="noopener noreferrer">Shipshape documentation for SEC-001</a></li></ul>"#,
+            crate::checks::CHECK_DOCS
+        );
+        assert!(html.contains(&item), "SEC-001 references have no documentation item");
     }
 
     fn fix_first_block(audit: &Audit) -> String {
