@@ -197,7 +197,7 @@ fn gap_hint(gap: &Gap, snap: &Snapshot) -> String {
         return "GitHub rate-limited the scan. Wait and run it again, or narrow it with <code>--repo</code>.".into();
     }
     if gap.area == crate::checks::AREA_ACTION_TAGS && gap.status == 0 && message.contains("more than") {
-        return "The action has more tags than Shipshape reads, so running the scan again will not help. Find the release the pinned commit belongs to on the action's Releases page and compare it with the advisory by hand.".into();
+        return "The action has more tags than Shipshape reads, so running the scan again will not help. Find the release that the pinned commit or short tag points at on the action's tags page and compare it with the advisory by hand.".into();
     }
     if let Some(text) = advice::no_token_fix(&gap.area) {
         return rich(text);

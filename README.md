@@ -541,8 +541,9 @@ cap how long tokens may live or block personal access tokens altogether.
 | Code scanning alerts (repository): read | Open code scanning alerts |
 
 The Actions supply-chain checks read public data that needs no scope or permission: GitHub's
-advisory database for actions, whether each action's repository is archived, and, for an action
-with an advisory that a workflow pins to a commit, its release tags.
+advisory database for actions, whether each action's repository is archived, and the release
+tags of an action with an advisory that a workflow pins to a commit or uses by a short tag such
+as `@v1` that may point at an affected release (at most 100 actions in a scan).
 
 GitHub's documentation lists no fine-grained permission for the paid-feature billing figures,
 so those may show as not read. A workflow's own `GITHUB_TOKEN` only reaches its repository and

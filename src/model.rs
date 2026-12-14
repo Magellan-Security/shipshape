@@ -280,6 +280,14 @@ pub struct ActionRepo {
     /// (lowercased) and the release tag that points at it, None when no tag does. None when the
     /// tags were not read or not needed.
     pub pinned_tags: Option<std::collections::BTreeMap<String, Option<String>>>,
+    /// For an action with an advisory that covers later releases of a short tag's series: each
+    /// such short tag as written (`v1`) and the full release that pointed at the same commit
+    /// when the tags were read, None when none did or there is no such tag. None when the tags
+    /// were not read or not needed.
+    pub short_tags: Option<std::collections::BTreeMap<String, Option<String>>>,
+    /// When the tags behind `pinned_tags` and `short_tags` were read (UTC, RFC 3339). A short
+    /// tag can move after that.
+    pub tags_read_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

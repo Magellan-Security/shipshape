@@ -117,6 +117,14 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   only), or teams, apps and deploy keys a blocking ruleset lets bypass it at any time. Role-wide
   bypass stays with BP-005. A list that could not be read leaves the repository unknown, with
   a Coverage row.
+- ACT-017 resolves a moving short tag such as `@v1` or `@v1.2` when an advisory covers only
+  later releases in its series. Only for such uses, Shipshape reads the action's tags
+  (`GET /repos/{owner}/{repo}/tags`, the read it already makes for commit pins) and judges the
+  highest full release in the series (`v1.4.2`) that points at the same commit as the short
+  tag. The item names that release and the day the tags were read, and the snapshot records
+  both. If the tags could not be read, or no full release shares the tag's commit, the use
+  stays "could not be assessed" with a Coverage row. Tags are read for at most 100 actions in a
+  scan (pins and short tags together), and Coverage says when the limit was reached.
 
 ### Fixed
 

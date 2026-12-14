@@ -504,7 +504,8 @@ pub(crate) const AREA_DELEGATED_BYPASS: &str = "Delegated bypass setting";
 pub(crate) const AREA_ACTION_ADVISORIES: &str = "Actions advisory database";
 /// Whether each action's repository is archived (ACT-018). One gap per action, named in the message.
 pub(crate) const AREA_ACTION_REPOS: &str = "Action repositories";
-/// Release tags of an action pinned to a commit, to tell which version the commit is.
+/// Release tags of an action pinned to a commit or used by a moving short tag, to tell which
+/// release the commit or tag is.
 pub(crate) const AREA_ACTION_TAGS: &str = "Action release tags";
 /// Uses whose version could not be matched against the advisories naming the action.
 pub(crate) const AREA_ACTION_VERSIONS: &str = "Action versions";
