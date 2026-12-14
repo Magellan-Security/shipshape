@@ -209,11 +209,11 @@ time the data was collected (`--out DIR` picks another):
 - `findings.json`: the same results for scripts and trend tracking. Its `format` field (now
   `1`) changes when the layout does. `version` is Shipshape's version and `commit` the Git
   commit it was built from (`-dirty` when the source had uncommitted changes), or null for a
-  build without a Git checkout, such as the Docker image or the GitHub Action. `gaps` lists what could not be read (the Coverage
-  section), and `hidden_repositories` is set when the token could not see every private
-  repository (`count` is null when GitHub did not say how many) or, with `"verified": false`,
-  when Shipshape could not confirm that it saw them all. `attack_paths` has the
-  [attack paths](#attack-paths). With `--baseline` it also has
+  build without a Git checkout, such as the Docker image or the GitHub Action. `gaps` lists
+  what could not be read (the Coverage section), and `hidden_repositories` is set when the
+  token could not see every private repository (`count` is null when GitHub did not say how
+  many) or, with `"verified": false`, when Shipshape could not confirm that it saw them all.
+  `attack_paths` has the [attack paths](#attack-paths). With `--baseline` it also has
   a `baseline` section listing what is new, worse, fixed and could not be confirmed, and with
   `--accept` an `acceptance` section listing what the accept file covers, what expired and any
   warnings. An item of a workflow check also lists every place it was found, as `hits`

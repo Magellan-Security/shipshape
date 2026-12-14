@@ -69,16 +69,18 @@ fn commit(root: &Path) -> Option<String> {
     Some(if dirty { format!("{hash}-dirty") } else { hash })
 }
 
-/// The files that change when HEAD moves: HEAD itself and, on a branch, that branch's ref
-/// (loose, packed or in a reftable). Asked of `git` so that a worktree, whose `.git` is a file
-/// pointing elsewhere, works too. Only files that exist: Cargo reruns a build script on every
-/// build while a watched path is missing.
+/// The files that change when HEAD moves: HEAD itself and, on a branch, that branch's ref,
+/// which is loose (under `refs/heads`), packed or in a reftable. The whole `refs/heads`
+/// directory is watched, not the branch's own file: once `git gc` has packed the refs that file
+/// does not exist, and a commit creates it. Cargo looks through a watched directory's files.
+/// Asked of `git` so that a worktree, whose `.git` is a file pointing elsewhere, works too. Only
+/// paths that exist: Cargo reruns a build script on every build while a watched path is missing.
+///
+/// The index is not watched, because most `git` commands touch it: a change to the index alone,
+/// such as `git rm --cached`, is not reflected in `-dirty` until the next rebuild for another
+/// reason.
 fn git_files(root: &Path) -> Vec<PathBuf> {
-    let mut names = vec!["HEAD".to_string(), "packed-refs".to_string(), "reftable".to_string()];
-    if let Some(branch) = git(root, &["symbolic-ref", "-q", "HEAD"]) {
-        names.push(branch);
-    }
-    names
+    ["HEAD", "packed-refs", "reftable", "refs/heads"]
         .iter()
         .filter_map(|name| git(root, &["rev-parse", "--git-path", name]))
         .map(|path| root.join(path))
