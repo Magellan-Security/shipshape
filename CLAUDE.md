@@ -47,5 +47,7 @@ src/export.rs      CI outputs: --summary-md job summary and findings.csv
 src/dates.rs       day-precision date handling ("how old is this")
 tests/cli.rs       end-to-end tests of the built binary
 docs/checks.md     generated: `cargo run -- checks --markdown`
+Dockerfile         container build from source (distroless, non-root); smoke-tested in CI
+Formula/           HEAD-only Homebrew formula; the repository is its own tap
 site/              the GitHub Pages landing page; site/build.sh adds the demo report (pages.yml)
 ```

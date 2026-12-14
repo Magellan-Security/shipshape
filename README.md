@@ -13,8 +13,22 @@ organization, in your browser: no install, no token.
 
 ## Quick start
 
-You need [Rust](https://rustup.rs) 1.85 or newer, a C compiler, and the
-[GitHub CLI](https://cli.github.com) to sign in (or [a token](#authentication)).
+To see a report first, with [Docker](https://docs.docker.com/get-started/get-docker/) and no
+Rust, token or sign-in:
+
+```
+docker build -t shipshape https://github.com/Magellan-Security/shipshape.git
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/out" shipshape demo --no-pdf
+```
+
+Then open `shipshape-reports/acme_fictional-*/report.html` in the current folder: the report for a
+fictional organization. [Install](#install) also covers Homebrew and scanning from the
+container.
+
+To install Shipshape natively and scan your own organization, you need
+[Rust](https://rustup.rs) 1.85 or newer, a C compiler, and the [GitHub CLI](https://cli.github.com)
+to sign in (or [a token](#authentication)). To scan from the container instead, see
+[Docker](#docker-no-rust-needed).
 
 ```
 cargo install --locked --git https://github.com/Magellan-Security/shipshape
@@ -56,8 +70,57 @@ The full list is in [docs/checks.md](docs/checks.md), or run `shipshape checks`.
 
 ## Install
 
-Shipshape is a single Rust binary. Installing it needs [Rust](https://rustup.rs) 1.85 or newer
-and a C compiler:
+Nothing is published yet: there is no container image, Homebrew bottle or crates.io release.
+Each way below builds Shipshape from this Git repository, at the latest commit on `main` or at
+a commit you choose.
+
+### Docker (no Rust needed)
+
+```
+docker build -t shipshape https://github.com/Magellan-Security/shipshape.git
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/out" shipshape demo --no-pdf
+```
+
+- The image is about 60 MB: the binary on a distroless base, with no shell, running as a
+  non-root user.
+- Shipshape writes to `/out` in the container, so mount a host folder there. The path it prints
+  starts with `/out`, which above is the current folder.
+- Keep `--user "$(id -u):$(id -g)"` on every run, so the reports belong to you. On Linux the
+  image's own user (uid 65532) cannot write into your folder, and Shipshape makes reports
+  readable by their owner only. In Windows PowerShell, where `$(id -u)` does not work, leave
+  `--user` out.
+- To build a fixed commit, add `?ref=` and the full 40-character SHA (a short SHA does not work):
+  `docker build -t shipshape "https://github.com/Magellan-Security/shipshape.git?ref=SHA"`.
+  Build again to update.
+
+To scan an organization, pass the token in from your shell:
+
+```
+export SHIPSHAPE_TOKEN="$(gh auth token)"   # or a token you made, see Authentication
+docker run --rm --user "$(id -u):$(id -g)" -e SHIPSHAPE_TOKEN -v "$PWD:/out" shipshape scan your-org --no-pdf
+```
+
+`-e SHIPSHAPE_TOKEN` with no value copies the variable from your shell, so the token is not
+part of the command or your shell history. Do not put a token in the image or a build argument.
+The container has no GitHub CLI and no browser: it cannot sign in for you, open the report or
+make `report.pdf`, so `--no-pdf` skips that step.
+
+### Homebrew (builds from source)
+
+This repository is its own tap. The formula builds the latest commit on `main` and installs
+Rust as a build dependency:
+
+```
+brew tap magellan-security/shipshape https://github.com/Magellan-Security/shipshape
+brew install --HEAD magellan-security/shipshape/shipshape
+```
+
+Use the full name `magellan-security/shipshape/shipshape` as above. To update, run
+`brew upgrade --fetch-HEAD magellan-security/shipshape/shipshape`.
+
+### Cargo
+
+With [Rust](https://rustup.rs) 1.85 or newer and a C compiler:
 
 ```
 cargo install --locked --git https://github.com/Magellan-Security/shipshape
