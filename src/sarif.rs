@@ -764,6 +764,24 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_on_part_of_a_check_is_a_note_and_keeps_the_old_alert() {
+        let first = demo();
+        let now = checks::failing_repo_unread_demo();
+        let audit = checks::run(&now);
+        let delta = crate::baseline::compare(&findings_of(&first, &checks::run(&first), None), &audit, &now);
+        let log = render(&Input { snap: &now, audit: &audit, anchor: DEFAULT_ANCHOR, delta: Some(&delta), acceptance: None });
+        let int003: Vec<&Value> = results(&log).iter().filter(|r| r["ruleId"] == "INT-003").collect();
+        assert_eq!(int003.len(), 1, "{int003:?}");
+        assert_eq!(int003[0]["properties"]["shipshape-status"], "not confirmed this run");
+        let note = results(&log)
+            .iter()
+            .find(|r| r["ruleId"] == COVERAGE_RULE && r["properties"]["shipshape/check"] == "INT-003")
+            .expect("a coverage note for INT-003");
+        assert_eq!(note["properties"]["shipshape-status"], "partly unknown");
+        assert!(note["message"]["text"].as_str().unwrap().starts_with("Partly assessed: INT-003"), "{note}");
+    }
+
+    #[test]
     fn a_hit_keeps_its_fingerprint_when_its_context_changes() {
         let act001 = |snap: &Snapshot| -> Vec<(String, String)> {
             let log = sarif(snap, None);

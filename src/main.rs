@@ -612,6 +612,8 @@ fn findings_value(
         "findings": audit.findings.iter().map(|f| {
             let mut v = serde_json::json!(f);
             v["incidents"] = serde_json::json!(incidents::ids(f));
+            // A pass here is not "clear": part of what the check looks at was not read.
+            v["partly_assessed"] = serde_json::json!(f.partly_assessed());
             v
         }).collect::<Vec<_>>(),
         "attack_paths": paths,
@@ -805,7 +807,7 @@ fn summary(
         let since = terminal_line(d.since.get(..10).unwrap_or(&d.since));
         let since = if since.is_empty() { String::new() } else { format!(" ({since})") };
         say!(
-            "  Since the baseline{since}: {} new, {} worse, {} fixed, {} could not be confirmed.",
+            "  Since the baseline{since}: {} new, {} worse, {} fixed, {} not re-checked.",
             d.new.len(),
             d.worse.len(),
             d.fixed.len(),
@@ -1233,6 +1235,28 @@ mod tests {
         let mut p = paths::find(&snap, &audit);
         p.found.clear();
         assert!(path_line(&p).contains("That does not mean there is none."));
+    }
+
+    #[test]
+    fn a_pass_on_part_of_a_check_is_marked_and_not_re_checked_items_are_counted() {
+        let demo = demo::snapshot();
+        let snap = checks::failing_repo_unread_demo();
+        let audit = checks::run(&snap);
+        let prior = serde_json::to_string(&findings_json(&demo, &checks::run(&demo), None, None)).unwrap();
+        let delta = baseline::compare(&baseline::parse(&prior, "f").unwrap(), &audit, &snap);
+        let json = findings_json(&snap, &audit, Some(&delta), None);
+        let finding = |id: &str| json["findings"].as_array().unwrap().iter().find(|f| f["id"] == id).unwrap().clone();
+        let int003 = finding("INT-003");
+        assert_eq!((int003["status"].as_str(), int003["partly_assessed"].as_bool()), (Some("pass"), Some(true)));
+        assert_eq!(finding("IAM-001")["partly_assessed"], false);
+        assert_eq!(json["baseline"]["unconfirmed"].as_array().unwrap().len(), 3);
+        let lines = summary_lines(&snap, &audit, "acme_fictional", Some(&delta), None);
+        assert!(lines.iter().any(|l| l.ends_with(": 0 new, 0 worse, 0 fixed, 3 not re-checked.")), "{lines:?}");
+        let partly = audit.partly_assessed();
+        assert!(lines.contains(&format!("  {partly} checks were only partly assessed (see Coverage in the report).")), "{lines:?}");
+        let md = export::summary_markdown(&snap, &audit, Some(&delta), None);
+        assert!(md.contains(":** 0 new, 0 worse, 0 fixed, 3 not re-checked.\n"), "{md}");
+        assert!(md.contains(&format!("\n{partly} checks were only partly assessed")), "{md}");
     }
 
     #[test]

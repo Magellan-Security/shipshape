@@ -181,6 +181,9 @@ pub struct Outcome {
     pub all_or_nothing: bool,
     /// `assessed` counts repositories.
     pub per_repo: bool,
+    /// The repositories counted in `unknown` by name, where the check knows them (`each_repo`).
+    /// Hidden repositories and unknowns that are not repositories are not named.
+    pub unread: Vec<String>,
 }
 
 impl Outcome {
@@ -193,6 +196,7 @@ impl Outcome {
             note: String::new(),
             all_or_nothing: false,
             per_repo: false,
+            unread: vec![],
         }
     }
 
@@ -206,6 +210,7 @@ impl Outcome {
             note: detail.into(),
             all_or_nothing: false,
             per_repo: false,
+            unread: vec![],
         }
     }
 
@@ -218,6 +223,7 @@ impl Outcome {
             note: note.into(),
             all_or_nothing: false,
             per_repo: false,
+            unread: vec![],
         }
     }
 
@@ -237,7 +243,7 @@ impl Outcome {
             Status::Unknown => "The data for this check could not be read with this token. See Coverage.".to_string(),
             _ => String::new(),
         };
-        Outcome { status, items, assessed, unknown, note, all_or_nothing: false, per_repo: false }
+        Outcome { status, items, assessed, unknown, note, all_or_nothing: false, per_repo: false, unread: vec![] }
     }
 
     pub fn from_setting(value: Option<bool>, bad_when: bool, detail: &str) -> Self {
@@ -310,7 +316,8 @@ impl<'a> Ctx<'a> {
     /// Run a verdict function over every active repository.
     pub fn each_repo(&self, empty_note: &str, f: impl Fn(&Repo) -> V) -> Outcome {
         let mut items = Vec::new();
-        let (mut assessed, mut unknown) = (0, 0);
+        let mut assessed = 0;
+        let mut unread = Vec::new();
         for r in self.snap.repos.iter().filter(|r| r.active()) {
             match f(r) {
                 V::Pass => assessed += 1,
@@ -318,12 +325,13 @@ impl<'a> Ctx<'a> {
                     assessed += 1;
                     items.push(repo_item(r, detail));
                 }
-                V::Unknown => unknown += 1,
+                V::Unknown => unread.push(r.name.clone()),
                 V::Skip => {}
             }
         }
-        let mut out = Outcome::from_items(items, assessed, unknown, empty_note);
+        let mut out = Outcome::from_items(items, assessed, unread.len(), empty_note);
         out.per_repo = true;
+        out.unread = unread;
         out
     }
 }
@@ -740,6 +748,29 @@ pub(crate) fn hidden_private_demo(classic: bool) -> Snapshot {
     snap
 }
 
+/// The demo as a later scan collects it when web-app, the only repository failing INT-003,
+/// INT-004 and IAM-007, can no longer have its deploy keys and outside collaborators read: the
+/// lists are missing and the collector's Coverage rows are there. Every other repository is
+/// read as before, so the three checks pass on what was read.
+#[cfg(test)]
+pub(crate) fn failing_repo_unread_demo() -> Snapshot {
+    let mut snap = crate::demo::snapshot();
+    let web = snap.repos.iter_mut().find(|r| r.name == "web-app").expect("the demo has web-app");
+    web.deploy_keys = None;
+    web.outside_collaborators = None;
+    for area in ["Deploy keys", "Repository collaborators"] {
+        snap.gaps.push(Gap {
+            area: area.into(),
+            repo: "web-app".into(),
+            status: 403,
+            message: "Resource not accessible by personal access token".into(),
+            ..Default::default()
+        });
+    }
+    add_derived_gaps(&mut snap);
+    snap
+}
+
 /// A workflow's analysis, with `actions/checkout` judged by the commit the repository's
 /// workflow dependency lockfile makes it run, where it locks it.
 fn analyze_file(r: &Repo, f: &WorkflowFile) -> Analysis {
@@ -1002,17 +1033,36 @@ pub struct Finding {
     pub all_or_nothing: bool,
     #[serde(skip)]
     pub per_repo: bool,
+    /// The repositories this check could not read, where it knows them by name (see `Outcome`).
+    /// Baseline comparison uses it to say an earlier failure there was not re-checked.
+    #[serde(skip)]
+    pub unread: Vec<String>,
 }
 
 impl Finding {
-    /// Share of the assessed things that passed, 0.0 to 1.0.
+    /// Share of what the check looks at that was read and passed, 0.0 to 1.0. What could not
+    /// be read earns nothing: otherwise a failing repository that becomes unreadable would
+    /// raise the score, and a pass on part of the organization would count as a full one.
     pub fn pass_fraction(&self) -> f64 {
+        let total = self.assessed + self.unknown;
         match self.status {
-            Status::Pass => 1.0,
+            Status::Pass if self.unknown == 0 || total == 0 => 1.0,
+            Status::Pass => self.assessed as f64 / total as f64,
             Status::Fail if self.items.is_empty() || self.assessed == 0 || self.all_or_nothing => 0.0,
-            Status::Fail => 1.0 - (self.items.len().min(self.assessed) as f64 / self.assessed as f64),
+            Status::Fail => (self.assessed - self.items.len().min(self.assessed)) as f64 / total as f64,
             _ => 1.0,
         }
+    }
+
+    /// A result (pass or fail) on only part of what the check looks at: the rest could not be
+    /// read. A pass like this is never "clear".
+    pub fn partly_assessed(&self) -> bool {
+        self.status != Status::Unknown && self.unknown > 0
+    }
+
+    /// Nothing failing in what was read, but part could not be read.
+    pub fn partly_clear(&self) -> bool {
+        self.status == Status::Pass && self.unknown > 0
     }
 }
 
@@ -1043,7 +1093,7 @@ impl Audit {
     /// Checks with a result that could not read all of what they look at
     /// (`unknown` above zero, status not Unknown). --fail-on-unknown counts them.
     pub fn partly_assessed(&self) -> usize {
-        self.findings.iter().filter(|f| f.status != Status::Unknown && f.unknown > 0).count()
+        self.findings.iter().filter(|f| f.partly_assessed()).count()
     }
 
     pub fn failed_at(&self, sev: Severity) -> usize {
@@ -1138,6 +1188,7 @@ pub fn run(snap: &Snapshot) -> Audit {
                 note: o.note,
                 all_or_nothing: o.all_or_nothing,
                 per_repo: o.per_repo,
+                unread: o.unread,
             }
         })
         .collect();
@@ -1153,12 +1204,16 @@ pub fn run(snap: &Snapshot) -> Audit {
 }
 
 /// Weighted share of assessed checks that pass. Checks that could not be
-/// assessed, or do not apply, are left out of both sides of the fraction.
+/// assessed, or do not apply, are left out of both sides of the fraction. A check
+/// assessed on only part of what it looks at earns nothing for the unread part
+/// (`Finding::pass_fraction`), so a failing repository that becomes unreadable does
+/// not raise the score. A check that becomes Unknown (half or more unread) leaves
+/// both sides, so in that case the score can still rise; the report says why.
 ///
-/// 100 is kept for "nothing failing in what was assessed"; any failing weighted
-/// check caps the score at 99. Without the cap, partial credit on a large
-/// organization (one repository of forty failing a high check) rounds back up
-/// to 100.
+/// 100 is kept for "nothing failing, and everything read"; any failing or partly
+/// assessed weighted check caps the score at 99. Without the cap, partial credit on
+/// a large organization (one repository of forty failing a high check) rounds back
+/// up to 100.
 pub fn score(findings: &[Finding]) -> (Option<u32>, Option<char>, u32) {
     let (mut earned, mut possible, mut unread) = (0.0, 0.0, 0.0);
     for f in findings {
@@ -1177,7 +1232,7 @@ pub fn score(findings: &[Finding]) -> (Option<u32>, Option<char>, u32) {
         return (None, None, assessed_percent);
     }
     let mut score = (100.0 * earned / possible).round() as u32;
-    // Only a failing check with weight earns less than it could; info failures never cap.
+    // Only a failing or partly assessed check with weight earns less than it could; info never caps.
     if earned + 1e-9 < possible {
         score = score.min(99);
     }
@@ -1319,6 +1374,7 @@ mod tests {
             upgrade: None,
             all_or_nothing: aon,
             per_repo: true,
+            unread: vec![],
         }
     }
 
@@ -1406,6 +1462,50 @@ mod tests {
         assert_eq!(x.pass_fraction(), 0.0);
         let v = vec![x, f(Severity::High, Status::Pass, 0, 5, false)];
         assert_eq!(score(&v), (Some(50), Some('F'), 100));
+    }
+
+    #[test]
+    fn a_partly_assessed_pass_earns_only_what_was_read() {
+        let mut partly = f(Severity::High, Status::Pass, 0, 9, false);
+        partly.unknown = 1;
+        assert!((partly.pass_fraction() - 0.9).abs() < 1e-9);
+        // (6 * 0.9 + 1) / 7.
+        let v = vec![partly.clone(), f(Severity::Low, Status::Pass, 0, 9, false)];
+        assert_eq!(score(&v).0, Some(91));
+        // Never 100: a pass on part of the organization is not "nothing failing, everything read".
+        let mut nearly = f(Severity::High, Status::Pass, 0, 999, false);
+        nearly.unknown = 1;
+        assert_eq!(score(&[nearly]).0, Some(99));
+        // A failing repository that becomes unreadable earns the same as when it was read.
+        let failing = f(Severity::High, Status::Fail, 1, 10, false);
+        assert!((failing.pass_fraction() - partly.pass_fraction()).abs() < 1e-9);
+        // A failing check with unread parts earns nothing for them either.
+        let mut both = f(Severity::High, Status::Fail, 1, 8, false);
+        both.unknown = 2;
+        assert!((both.pass_fraction() - 0.7).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_failing_repository_that_becomes_unreadable_is_not_clear() {
+        let before = run(&crate::demo::snapshot());
+        let snap = failing_repo_unread_demo();
+        let after = run(&snap);
+        for id in ["INT-003", "INT-004", "IAM-007"] {
+            let was = before.findings.iter().find(|f| f.id == id).unwrap();
+            assert_eq!(was.status, Status::Fail, "{id}");
+            assert_eq!(was.items.iter().map(|i| i.repo.as_str()).collect::<Vec<_>>(), ["web-app"], "{id}");
+            let now = after.findings.iter().find(|f| f.id == id).unwrap();
+            // Four of five read and passing: still a pass, but a partial one, and it says so.
+            assert_eq!((now.status, now.assessed, now.unknown), (Status::Pass, 4, 1), "{id}: {}", now.note);
+            assert!(now.partly_assessed() && now.partly_clear(), "{id}");
+            assert_eq!(now.unread, ["web-app"], "{id}");
+            assert!(now.note.contains("1 of 5 could not be assessed (see Coverage)."), "{id}: {}", now.note);
+            // Losing sight of the failing repository earns no more than the failure did.
+            assert!(now.pass_fraction() <= was.pass_fraction() + 1e-9, "{id}");
+        }
+        assert!(after.partly_assessed() >= before.partly_assessed() + 3);
+        let (was, now) = (before.score.unwrap(), after.score.unwrap());
+        assert!(now <= was, "the score rose from {was} to {now} because data went missing");
     }
 
     #[test]

@@ -408,8 +408,12 @@ pub(crate) fn priority(f: &Finding) -> (Severity, u8, u8, std::cmp::Reverse<u64>
 
 fn overview(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, failing: usize, unknown: usize, inspected: usize) {
     let assessed = failing + audit.count(Status::Pass);
-    let mut say = if failing == 0 {
+    // A pass on part of what a check looks at is not "clear".
+    let partly = audit.findings.iter().filter(|f| f.partly_clear()).count();
+    let mut say = if failing == 0 && partly == 0 {
         format!("All {assessed} assessed checks are clear across {}.", plural(inspected, "repository", "repositories"))
+    } else if failing == 0 {
+        format!("Nothing failing in the {assessed} assessed checks across {}.", plural(inspected, "repository", "repositories"))
     } else {
         format!(
             "{failing} of {assessed} assessed checks need attention across {}.{}",
@@ -429,6 +433,14 @@ fn overview(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, failing
             " This run was limited with --repo to {} of the organization's {}, so the score describes only that part.",
             inspected,
             plural(snap.repos.len(), "repository", "repositories")
+        );
+    }
+    if partly > 0 {
+        let _ = write!(
+            say,
+            " {} found nothing in what {} read, but could not read all of it.",
+            plural(partly, "check", "checks"),
+            if partly == 1 { "it" } else { "they" }
         );
     }
     if unknown > 0 {
@@ -501,8 +513,7 @@ fn overview(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, failing
             new = d.new.len(),
             worse = if d.worse.is_empty() { String::new() } else { format!(", {} worse", d.worse.len()) },
             fixed = d.fixed.len(),
-            unconfirmed =
-                if d.unconfirmed.is_empty() { String::new() } else { format!(", {} could not be confirmed", d.unconfirmed.len()) },
+            unconfirmed = if d.unconfirmed.is_empty() { String::new() } else { format!(", {} not re-checked", d.unconfirmed.len()) },
         );
     }
     if let Some(a) = meta.acceptance.filter(|a| !a.accepted.is_empty() || !a.expired.is_empty()) {
@@ -577,11 +588,16 @@ fn overview(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, failing
     for cat in Category::ALL {
         let in_cat: Vec<&Finding> = audit.findings.iter().filter(|f| f.category == cat).collect();
         let fail = in_cat.iter().filter(|f| f.status == Status::Fail).count();
-        let pass = in_cat.iter().filter(|f| f.status == Status::Pass).count();
+        let partly = in_cat.iter().filter(|f| f.partly_clear()).count();
+        let pass = in_cat.iter().filter(|f| f.status == Status::Pass).count() - partly;
         let worst = in_cat.iter().filter(|f| f.status == Status::Fail).map(|f| f.severity).min();
-        let total = fail + pass;
+        let total = fail + pass + partly;
         let pct = if total == 0 { 0.0 } else { 100.0 * pass as f64 / total as f64 };
-        let n = if total == 0 { "not assessed".to_string() } else { format!("{pass} of {total} clear") };
+        let n = match (total, partly) {
+            (0, _) => "not assessed".to_string(),
+            (_, 0) => format!("{pass} of {total} clear"),
+            _ => format!("{pass} of {total} clear, {partly} partly assessed"),
+        };
         // The worst severity goes into the link's text as well, since a colour and a tooltip
         // reach neither screen readers nor keyboard users.
         let (dot, worst) = match worst {
@@ -677,7 +693,7 @@ fn since(h: &mut String, audit: &Audit, d: &Delta) {
     let lists = [
         ("New or worse", d.new_or_worse().into_iter().map(|(_, c)| c).collect::<Vec<_>>()),
         ("Fixed", d.fixed.iter().collect()),
-        ("Could not be confirmed", d.unconfirmed.iter().collect()),
+        ("Not re-checked", d.unconfirmed.iter().collect()),
     ];
     for (label, list) in lists {
         if list.is_empty() {
@@ -852,10 +868,23 @@ fn attack_path(h: &mut String, p: &Path, meta: &Meta) {
     h.push_str("</ul></div></div></details>\n");
 }
 
+/// The `data-status` of a pass on part of what a check looks at, and its group in Findings.
+const PARTLY: &str = "partly";
+
+/// A finding's status as the Findings list groups and marks it: a pass with something
+/// unread is "partly", never "pass".
+fn status_key(f: &Finding) -> &'static str {
+    if f.partly_clear() {
+        PARTLY
+    } else {
+        f.status.key()
+    }
+}
+
 /// "11 of 13 repositories", "3 affected", "Organization setting".
 pub(crate) fn scope_text(f: &Finding) -> String {
     match f.status {
-        Status::Pass if f.unknown > 0 => format!("Clear · {} not assessed", f.unknown),
+        Status::Pass if f.unknown > 0 => format!("Partly assessed · {} not assessed", f.unknown),
         Status::Pass => "Clear".into(),
         Status::Unknown => "Not assessed".into(),
         Status::NotApplicable => "Not applicable".into(),
@@ -913,14 +942,15 @@ fn findings(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta) {
     );
 
     let groups = [
-        (Status::Fail, "Needs attention", false),
-        (Status::Unknown, "Could not be assessed", false),
-        (Status::Pass, "Checked and clear", true),
-        (Status::NotApplicable, "Not applicable to this organization", true),
+        ("fail", "Needs attention", false),
+        ("unknown", "Could not be assessed", false),
+        (PARTLY, "Partly assessed, nothing found", false),
+        ("pass", "Checked and clear", true),
+        ("na", "Not applicable to this organization", true),
     ];
     let marks = meta.delta.map(Marks::new);
-    for (status, label, collapsed) in groups {
-        let list: Vec<&Finding> = audit.findings.iter().filter(|f| f.status == status).collect();
+    for (key, label, collapsed) in groups {
+        let list: Vec<&Finding> = audit.findings.iter().filter(|f| status_key(f) == key).collect();
         if list.is_empty() {
             continue;
         }
@@ -1021,10 +1051,12 @@ fn finding(
         id = f.id,
         sev = f.severity.key(),
         cat = f.category.key(),
-        status = f.status.key(),
+        status = status_key(f),
         repos = esc(&repos.join(" ")),
         pill = pill(f.severity),
-        title = if f.status == Status::Pass {
+        title = if f.partly_clear() {
+            format!(r###"<span class="muted">Not found in what could be read: </span>{}"###, rich(f.title))
+        } else if f.status == Status::Pass {
             format!(r###"<span class="muted">Not found: </span>{}"###, rich(f.title))
         } else {
             rich(f.title)
@@ -1927,7 +1959,43 @@ mod tests {
             upgrade: None,
             all_or_nothing,
             per_repo: failed > 0,
+            unread: vec![],
         }
+    }
+
+    #[test]
+    fn a_pass_on_part_of_a_check_is_never_shown_as_clear() {
+        let demo = crate::demo::snapshot();
+        let snap = crate::checks::failing_repo_unread_demo();
+        let audit = crate::checks::run(&snap);
+        let int003 = audit.findings.iter().find(|f| f.id == "INT-003").unwrap();
+        assert_eq!(scope_text(int003), "Partly assessed · 1 not assessed");
+        assert_eq!(status_key(int003), PARTLY);
+        let prior = serde_json::to_string(&crate::findings_json(&demo, &crate::checks::run(&demo), None, None)).unwrap();
+        let delta = crate::baseline::compare(&crate::baseline::parse(&prior, "f").unwrap(), &audit, &snap);
+        let html = render(&snap, &audit, &Meta { delta: Some(&delta), ..Meta::default() });
+        // Its own group, before "Checked and clear", and marked for filtering and printing.
+        let partly = html.find("Partly assessed, nothing found <span").expect("a partly assessed group");
+        let clear = html.find("Checked and clear <span").expect("a clear group");
+        for id in ["INT-003", "INT-004", "IAM-007"] {
+            let card = html.find(&format!(r#"id="f-{id}""#)).unwrap();
+            assert!(partly < card && card < clear, "{id} is not in the partly assessed group");
+            assert!(html[card..].starts_with(&format!(r#"id="f-{id}" data-text="#)), "{id}");
+            let tag_end = card + html[card..].find('>').unwrap();
+            assert!(html[card..tag_end].contains(r#"data-status="partly""#), "{id}: {}", &html[card..tag_end]);
+        }
+        assert!(html.contains("Not found in what could be read: </span>"));
+        assert!(!html.contains("Clear · "), "a partial pass reads as clear");
+        assert!(html.contains(" found nothing in what they read, but could not read all of it."));
+        let integrations = html.find(r#"data-value="integrations""#).unwrap();
+        assert!(html[integrations..].contains(" partly assessed</span>"), "the area tile counts partial passes apart");
+        // Since the baseline: listed as not re-checked, not as fixed.
+        assert!(html.contains(", 0 fixed, 3 not re-checked."), "banner");
+        assert!(html.contains(r#"<h4>Not re-checked <span class="gcount num">3</span></h4>"#));
+        assert!(!html.contains("<h4>Fixed "));
+        // With everything read, nothing is partial.
+        let full = render(&demo, &crate::checks::run(&demo), &Meta::default());
+        assert!(!full.contains(r#"data-status="partly""#) && !full.contains("Partly assessed, nothing found"));
     }
 
     /// The attack paths section of a report.
