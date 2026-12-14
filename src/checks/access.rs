@@ -35,7 +35,7 @@ pub fn checks() -> Vec<Check> {
             title: "Two-factor authentication is not required for the organization",
             severity: Severity::High,
             category: Category::Access,
-            why: "Without the requirement, members can sign in with a password alone. GitHub may ask for a code sent by email when such an account signs in on a new device, so the account is only as safe as its password and its email inbox. Someone with a leaked, reused or phished password who can also get that code can take over the account and everything it can reach in the organization.",
+            why: "Without the requirement, members who have not turned on a second factor sign in with a password. GitHub may ask for a code sent by email when such an account signs in on a new device, so the account is only as safe as its password and its email inbox. Someone with a leaked, reused or phished password who can also get that code can take over the account and everything it can reach in the organization.",
             fix: "Organization settings → Authentication security → Require two-factor authentication. Members without it lose access to the organization's resources until they enable it, and outside collaborators without it are removed, so warn people first.",
             refs: &[DOC_2FA, DOC_DEVICE],
             run: |c| Outcome::from_setting(c.org_bool("two_factor_requirement_enabled"), false, "The organization does not require two-factor authentication."),

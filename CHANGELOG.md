@@ -193,11 +193,16 @@ Shipshape has not had a release yet. This section describes what is on `main` to
 - First run: `scan` and `report` check that the report directory and the `--sarif` and
   `--summary-md` files can be written before anything runs, so a scan no longer reads an
   organization for minutes and then fails to write (`--baseline` and `--accept` were already
-  read up front). Without a token, `scan` says which variables are unset or set but empty,
-  whether the GitHub CLI is missing or installed without a token for the host, and the next
-  step for that case (in GitHub Actions, the step's `env:`). IAM-001 and IAM-002 no longer say
-  one password is enough: GitHub may ask an account without a second factor for an emailed code
-  on a new device, so the text names the password and the email inbox.
+  read up front). A `--sarif` or `--summary-md` file inside the `--out` directory that the run
+  creates still works, and report files left in `--out` by an earlier run must be replaceable.
+  Without a token, `scan` says which variables are unset or set but empty, whether the GitHub
+  CLI is missing or installed without a token for the host (with the first line gh printed),
+  and the next step for that case (in GitHub Actions, the step's `env:`). The GitHub CLI is
+  always asked for the token of the host being scanned: for github.com it was asked without
+  `--hostname`, so it answered for `GH_HOST` or its only signed-in host, which could be a
+  GitHub Enterprise Server. IAM-001 and IAM-002 no longer say one password is enough: GitHub
+  may ask an account without a second factor for an emailed code on a new device, so the text
+  names the password and the email inbox.
 - Exit status 2 prints which threshold tripped and how many checks or findings tripped it, also
   with `--quiet`.
 - The demo report's Coverage no longer suggests changing a token for the fictional organization.
