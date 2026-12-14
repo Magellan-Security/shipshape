@@ -129,6 +129,75 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   are indexed by name instead of scanned per use, and a scan looks up at most 1000 action
   repositories and the release tags of at most 100 pinned actions, listing the rest under
   Coverage.
+- Workflow files whose top-level keys are indented (`---`, then `  on:` and `  jobs:`), which
+  GitHub runs, are read like any other. Before, ACT-001 passed a `pull_request_target`
+  workflow of that shape that checks out the pull request, ACT-009 said it had no
+  `permissions:`, and attack paths could not place its jobs.
+- Workflow reading: `uses: >-` with the reference on the next line is read; GitHub's `$/path`
+  self-repository actions count as a step that runs an action for ACT-019 (ACT-004, ACT-017 and
+  ACT-018 do not list them); the literal labels beside an expression in `runs-on:` count, so
+  `[self-hosted, "job-${{ github.run_id }}"]` is a self-hosted runner for attack paths; and a
+  `- cron:` written level with `schedule:` is no longer taken for an event.
+- ACT-002 also treats a workflow run's head commit author and committer names and emails, and
+  the head repository's description (of a workflow run or a pull request), as text an outside
+  contributor controls. ACT-019 no longer counts shell keywords and builtins (`done`, `fi`,
+  `break`, `sleep`, `test`, `[`) or `$(( ))` arithmetic as running something after a
+  `gh run download`; a command after `then` or `do` still counts.
+- SARIF size: repeats of one hit on one line are one result with a count, an item lists at most
+  50 places plus one result that counts the rest, and a run stops at GitHub's limit of 25,000
+  results, keeping the most severe. What was left out is counted in the run's properties, in a
+  notification and in a terminal warning; `findings.json` still lists everything.
+- `--accept` looks each entry up in an index of the finding's items instead of comparing it
+  with every item, so thousands of entries on a large organization no longer slow a run.
+- Repositories the token could not see are no longer a pass. When the organization's count
+  says private or internal repositories are missing, or a classic token without `repo` may
+  have missed some, every per-repository check that covers them and the alert and webhook
+  checks (SEC-001, SEC-002, SEC-003, SEC-013, INT-005, INT-006) count them as not assessed
+  and say so. A pass on a small visible part becomes "could not be assessed", and a check with
+  nothing visible to look at is no longer "does not apply". ACT-014 counts hidden ones when
+  some private repositories are visible.
+- ACT-017: a moving short tag such as `@v1` or `@v1.2` is no longer cleared when an advisory
+  covers only later releases in its series (`>= 1.1.0`, `= 1.4.0`). Such a use is listed under
+  Coverage as not matched instead.
+- ACT-016: a runner group inherited from the enterprise that public repositories may use is
+  "could not be assessed" instead of a pass or "does not apply", as its runners are not in the
+  organization's list. The fix text says that limiting a group to selected workflows needs
+  GitHub Enterprise Cloud.
+- ORG-005: GitHub no longer returns the older per-feature switches for new repositories. With
+  the default security configurations read and none applying, the check fails as it should
+  instead of saying only owners can read the setting.
+- SEC-012 is tagged with what delegated bypass needs (GitHub Team or Enterprise Cloud with
+  GitHub Secret Protection), on public repositories of a Free organization too; SEC-012 and
+  SEC-013 say so in their fix text.
+- ACT-004 says on a repository with a workflow dependency lockfile that actions locked there
+  run the locked commit (Shipshape does not read the lockfile yet), and its fix mentions
+  `gh actions-lock`.
+- A collaborator without a role (IAM-007), a repository without a readable push or creation
+  date (HYG-001), code scanning alerts without a severity (SEC-003) and a webhook URL without a
+  scheme (INT-005) are counted as not assessed instead of passing or being left out.
+- Branch, deploy key, environment, secret and action names with a backtick can no longer end a
+  code span in a finding's detail. ACT-001 dates the `actions/checkout` refusal to June 2026
+  (v7, backported to v2 to v6 in July 2026).
+- Attack paths when private repositories are hidden from the token: PATH-001 and PATH-004 are
+  listed as not fully assessed instead of disappearing, and an outside collaborator without a
+  second factor whose only access is hidden keeps a "not settled" PATH-003 route.
+- Attack paths in large organizations: PATH-001 shares the lists its routes have in common
+  instead of copying them (3000 repositories and 60 runner groups went from 10.8 GB to about
+  300 MB), the paths are worked out once per run instead of up to four times, routes that are
+  not settled and differ only in where they start share one reason, and a repository's
+  organization secrets are one link. A backtick in a name no longer breaks the formatting of a
+  path.
+- `report.pdf` shows at most 50 affected rows per finding ("And N more: see findings.csv") and
+  leaves out the search text, so a large organization prints within the time limit; when the
+  browser times out, Shipshape says so and suggests `--no-pdf`.
+- Exit status 2 prints which threshold tripped and how many checks or findings tripped it, also
+  with `--quiet`.
+- The demo report's Coverage no longer suggests changing a token for the fictional organization.
+- When `--sarif` cannot be written, the report's path is still printed: the SARIF file and the
+  job summary are written after it.
+- CLI: `--workers` outside 1 to 16 is a usage error instead of being changed silently, `--out`
+  naming a file says it is not a directory, and the help for `checks --markdown` and for `--out`
+  on `scan` and `demo` says what they do.
 - Collection: a list whose next-page link repeats a page, or an empty page that links on, is
   recorded under Coverage instead of being followed for ever, and lists stop at a page cap; a
   default branch with more than 1000 rules is unknown, not read from a cut-off list; next-page
@@ -142,7 +211,15 @@ Shipshape has not had a release yet. This section describes what is on `main` to
 
 ### Security
 
+- Control characters and bidirectional overrides or isolates from GitHub become U+FFFD in the
+  report, so a name cannot reorder the sentence around it. Text for the terminal, SARIF and the
+  job summary also leaves out zero-width characters, the byte order mark and Unicode line
+  separators.
 - Report files are written owner-only (`0700` directory, `0600` files).
+- `findings.csv` replaces control and bidirectional characters from GitHub data (a workflow
+  file name, an alert title, a branch name) with U+FFFD, keeping line breaks, so showing the
+  file in a terminal cannot run escape sequences such as a clipboard write or hidden text. A
+  formula behind leading spaces is neutralised too.
 - Everything from GitHub is escaped in the report, and the page carries a strict
   Content-Security-Policy. Spreadsheet formulas in `findings.csv` are neutralised.
 - Tokens are never taken on the command line, and `GH_TOKEN`/`GITHUB_TOKEN` are only sent to

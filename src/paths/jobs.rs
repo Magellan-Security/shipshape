@@ -162,13 +162,31 @@ fn hosted_label(label: &str) -> bool {
         && (rest == "latest" || (rest.starts_with(|c: char| c.is_ascii_digit()) && rest.chars().all(|c| c.is_ascii_digit() || c == '.')))
 }
 
+/// The text with each `${{ }}` (or an unclosed `${{` to the end) replaced by a placeholder that
+/// is no label, and whether there was one. One pass, however many there are.
+fn without_expressions(text: &str) -> (String, bool) {
+    let (mut out, mut rest, mut found) = (String::with_capacity(text.len()), text, false);
+    while let Some(start) = rest.find("${{") {
+        out.push_str(&rest[..start]);
+        out.push('\u{1}');
+        found = true;
+        rest = rest[start..].find("}}").map_or("", |end| &rest[start + end + 2..]);
+    }
+    out.push_str(rest);
+    (out, found)
+}
+
 fn runner(value: &str, under: &[&str]) -> Runner {
     let mut labels: Vec<String> = Vec::new();
     let mut other = false;
     let text = std::iter::once(value).chain(under.iter().filter(|l| !empty(l)).map(|l| l.split(" #").next().unwrap_or("")));
     for part in text {
         let part = part.trim().trim_start_matches('-').trim();
-        if part.contains("${{") || part.starts_with('*') || part.starts_with('&') {
+        // An expression may be any label, but the literal labels beside it still count.
+        let (owned, expression) = without_expressions(part);
+        other |= expression;
+        let part = owned.as_str();
+        if part.starts_with('*') || part.starts_with('&') {
             other = true;
         } else if let Some((key, rest)) = part.split_once(':') {
             // `group:` or `labels:` of the mapping form.
@@ -195,6 +213,7 @@ fn runner(value: &str, under: &[&str]) -> Runner {
 /// None when the jobs cannot be told apart.
 pub fn read(text: &str) -> Option<File> {
     let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n");
+    let text = crate::workflows::dedent_root(&text);
     let lines: Vec<&str> = text.lines().collect();
     let end = lines.len();
     let mut tops: Vec<(usize, &str, &str)> = Vec::new();
@@ -212,7 +231,10 @@ pub fn read(text: &str) -> Option<File> {
     let under = &lines[on + 1..block_end(&lines, on, end)];
     let first = under.iter().filter(|l| !empty(l)).map(|l| indent(l)).min();
     let mut triggers: Vec<String> = words(inline).map(str::to_string).collect();
-    for line in under.iter().filter(|l| !empty(l) && Some(indent(l)) == first) {
+    let at_first = |l: &&&str| !empty(l) && Some(indent(l)) == first;
+    // In the mapping form only keys name events: `- cron:` can sit level with `schedule:`.
+    let mapping = under.iter().filter(at_first).any(|l| !l.trim_start().starts_with('-'));
+    for line in under.iter().filter(at_first).filter(|l| !mapping || !l.trim_start().starts_with('-')) {
         triggers.extend(words(line.split('#').next().unwrap_or("")).next().map(str::to_string));
     }
     let types: Vec<&str> = words(inline).chain(under.iter().filter(|l| !empty(l)).flat_map(|l| words(l))).collect();
@@ -406,5 +428,40 @@ jobs:
         assert!(job("echo ${{ secrets.KEY }}").secrets);
         assert!(read("on: push\njobs:\n  a:\n    if: github.actor == 'x'\n    runs-on: x\n").unwrap().jobs[0].gated);
         assert!(read("on: push\nenv:\n  K: ${{ secrets.K }}\njobs:\n  a:\n    runs-on: x\n").unwrap().jobs[0].secrets);
+    }
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+
+    #[test]
+    fn an_indented_root_mapping_is_read() {
+        let flat = "on:\n  pull_request_target:\njobs:\n  a:\n    permissions:\n      contents: read\n    runs-on: [self-hosted, linux]\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n      - run: make\n";
+        let indented: String = std::iter::once("---\n".to_string()).chain(flat.lines().map(|l| format!("  {l}\n"))).collect();
+        let f = read(&indented).expect("read");
+        assert_eq!(f.triggers, ["pull_request_target"]);
+        assert_eq!((f.jobs.len(), f.jobs[0].first, f.jobs[0].runner, f.jobs[0].token), (1, 5, Runner::SelfHosted, Some(Token::NoWrite)));
+        assert_eq!(f.job_at(12), Some(0), "the checkout's line is placed in its job");
+    }
+
+    #[test]
+    fn literal_labels_beside_an_expression_count() {
+        let runs =
+            |r: &str| read(&format!("on: push\njobs:\n  a:\n    runs-on: {r}\n    steps:\n      - run: x\n")).unwrap().jobs[0].runner;
+        assert_eq!(runs("[self-hosted, \"job-${{ github.run_id }}\"]"), Runner::SelfHosted);
+        assert_eq!(runs("\n      - self-hosted\n      - ${{ matrix.size }}"), Runner::SelfHosted);
+        assert_eq!(runs("[ubuntu-latest, \"${{ matrix.x }}\"]"), Runner::Unknown, "the expression may name another label");
+        assert_eq!(runs("${{ matrix.os }}"), Runner::Unknown);
+        assert_eq!(runs("${{ 'self-hosted' }}"), Runner::Unknown, "text inside an expression is not a label");
+        assert_eq!(without_expressions("a${{ x }}b${{ y"), ("a\u{1}b\u{1}".to_string(), true));
+    }
+
+    #[test]
+    fn list_items_under_an_event_are_not_events() {
+        let f = read("on:\n  schedule:\n  - cron: '0 0 * * *'\n  push:\njobs:\n  a:\n    runs-on: x\n").unwrap();
+        assert_eq!(f.triggers, ["schedule", "push"]);
+        let f = read("on:\n- push\n- issues\njobs:\n  a:\n    runs-on: x\n").unwrap();
+        assert_eq!(f.triggers, ["push", "issues"], "the list form names events by its items");
     }
 }

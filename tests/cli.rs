@@ -41,6 +41,8 @@ mod closed_stdout {
         let _ = std::fs::remove_dir_all(&out);
         assert!(!stderr.contains("panicked"), "{stderr}");
         assert_eq!(result.status.code(), Some(2), "{stderr}");
+        // Also with --quiet, the line printed with it says why.
+        assert!(stderr.contains("shipshape: exit status 2 (--fail-on high): ") && stderr.contains("at high or above."), "{stderr}");
     }
 
     #[test]
@@ -93,6 +95,57 @@ mod closed_stdout {
         let result = run(&["demo", "--no-open", "--no-pdf", "--out", &r, "--sarif", file.to_str().unwrap(), "--sarif-anchor", "../x"]);
         let _ = std::fs::remove_dir_all(&out);
         assert_eq!(result.status.code(), Some(64), "a bad anchor is a usage error");
+    }
+}
+
+/// What the demo prints and writes, with stdout read.
+mod demo_outputs {
+    use std::process::{Command, Output, Stdio};
+
+    fn run(args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_shipshape"))
+            .args(args)
+            .env("CI", "true")
+            .env_remove("SHIPSHAPE_BROWSER")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run shipshape")
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("shipshape-out-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn a_sarif_file_that_cannot_be_written_still_names_the_report() {
+        let out = scratch("sarif-fail");
+        let report = out.join("r");
+        // A directory where the SARIF file should go.
+        let taken = out.join("taken");
+        std::fs::create_dir_all(&taken).unwrap();
+        let args = ["demo", "--no-open", "--no-pdf", "-q", "--sarif", taken.to_str().unwrap(), "--out", report.to_str().unwrap()];
+        let result = run(&args);
+        let (stdout, stderr) = (String::from_utf8_lossy(&result.stdout).into_owned(), String::from_utf8_lossy(&result.stderr).into_owned());
+        let written = report.join("report.html").is_file();
+        let _ = std::fs::remove_dir_all(&out);
+        assert_eq!(result.status.code(), Some(1), "{stderr}");
+        assert!(written && stdout.trim_end().ends_with("report.html"), "the report's path is printed: {stdout:?} {stderr}");
+        assert!(stderr.contains("could not write"), "{stderr}");
+    }
+
+    #[test]
+    fn out_naming_a_file_says_so() {
+        let out = scratch("out-file");
+        std::fs::create_dir_all(&out).unwrap();
+        let file = out.join("a-file");
+        std::fs::write(&file, "x").unwrap();
+        let result = run(&["demo", "--no-open", "--no-pdf", "-q", "--out", file.to_str().unwrap()]);
+        let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+        let _ = std::fs::remove_dir_all(&out);
+        assert_eq!(result.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("is a file, not a directory"), "{stderr}");
     }
 }
 

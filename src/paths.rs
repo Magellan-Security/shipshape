@@ -23,13 +23,14 @@ mod jobs;
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::checks::repos::{effective, plain_name, ruleset_ids};
 use crate::checks::{self, plural, role_kind, Audit, Ctx, Hit, RoleKind, Severity};
-use crate::model::{b, Repo, Runner, Snapshot};
+use crate::model::{b, Repo, Runner, RunnerGroup, Snapshot};
 use jobs::Token;
 
 /// What `find` found, for the report, the terminal and findings.json.
@@ -128,7 +129,8 @@ pub struct FixFirst {
 #[derive(Debug, Clone)]
 struct Route {
     through: Vec<String>,
-    steps: Vec<Vec<Link>>,
+    /// Shared, not copied: one step's links can be the same list in thousands of routes.
+    steps: Vec<Rc<Vec<Link>>>,
 }
 
 impl Route {
@@ -139,11 +141,6 @@ impl Route {
     /// Nothing read rules it out.
     fn live(&self) -> bool {
         self.steps.iter().all(|links| !links.is_empty())
-    }
-
-    /// Some step has every one of its links closed by these fixes.
-    fn closed_by(&self, fixes: &[&str]) -> bool {
-        self.steps.iter().any(|links| links.iter().all(|l| l.fixes.iter().any(|f| fixes.contains(f))))
     }
 }
 
@@ -194,20 +191,13 @@ pub fn find(snap: &Snapshot, audit: &Audit) -> Paths {
         let mut out = Out::default();
         (rule.run)(&cx, &mut out);
         out.routes.retain(Route::live);
-        let unsettled: Vec<String> = out
-            .routes
-            .iter()
-            .filter(|r| !r.holds())
-            .map(|r| {
-                const SHOWN: usize = 4;
-                let open: Vec<&Link> = r.steps.iter().filter(|links| !links.iter().any(|l| l.sure)).flatten().collect();
-                let mut shown: Vec<String> = open.iter().take(SHOWN).map(|l| format!("{}: {}", l.subject, l.detail)).collect();
-                if open.len() > SHOWN {
-                    shown.push(format!("and {} more", open.len() - SHOWN));
-                }
-                format!("Through {}, not settled: {}", r.through.join(" → "), shown.join("; "))
-            })
-            .collect();
+        // Routes that differ only in where they start share one reason: a runner group open to
+        // thousands of public repositories gives one line, not one per repository.
+        let mut by_rest: HashMap<&[String], Vec<&Route>> = HashMap::new();
+        for r in out.routes.iter().filter(|r| !r.holds()) {
+            by_rest.entry(r.through.get(1..).unwrap_or_default()).or_default().push(r);
+        }
+        let unsettled: Vec<String> = by_rest.into_iter().map(|(rest, routes)| unsettled(rest, &routes)).collect();
         for why in unsettled {
             out.unread(&why, "");
         }
@@ -225,13 +215,45 @@ pub fn find(snap: &Snapshot, audit: &Audit) -> Paths {
     Paths { rules: rules.len(), found, not_assessed, limits: limits(snap), fix_first, note: NOTE }
 }
 
+/// "Through a, b → runner group x → c, not settled: ...", for routes that share all but their start.
+fn unsettled(rest: &[String], routes: &[&Route]) -> String {
+    const SHOWN: usize = 4;
+    let (mut lists, mut seen) = (HashSet::new(), HashSet::new());
+    let mut open: Vec<&Link> = Vec::new();
+    for r in routes {
+        for links in r.steps.iter().filter(|links| !links.iter().any(|l| l.sure)) {
+            if lists.insert(Rc::as_ptr(links)) {
+                open.extend(links.iter().filter(|l| seen.insert(*l)));
+            }
+        }
+    }
+    let mut shown: Vec<String> = open.iter().take(SHOWN).map(|l| format!("{}: {}", l.subject, l.detail)).collect();
+    if open.len() > SHOWN {
+        shown.push(format!("and {} more", open.len() - SHOWN));
+    }
+    let mut distinct = HashSet::new();
+    let starts: Vec<&str> = routes.iter().filter_map(|r| r.through.first()).map(String::as_str).filter(|s| distinct.insert(*s)).collect();
+    let start = match starts.as_slice() {
+        [one] => one.to_string(),
+        _ => names(&starts).replace('`', ""),
+    };
+    let through: Vec<&str> = std::iter::once(start.as_str()).chain(rest.iter().map(String::as_str)).collect();
+    format!("Through {}, not settled: {}", through.join(" → "), shown.join("; "))
+}
+
 /// "`a`, `b` and 3 more".
 pub fn names<T: AsRef<str>>(list: impl IntoIterator<Item = T>) -> String {
     const SHOWN: usize = 5;
-    let all: Vec<String> = list.into_iter().map(|n| format!("`{}`", n.as_ref())).collect();
-    let mut shown: Vec<String> = all.iter().take(SHOWN).cloned().collect();
-    if all.len() > SHOWN {
-        shown.push(format!("{} more", all.len() - SHOWN));
+    let (mut shown, mut total) = (Vec::new(), 0);
+    for n in list {
+        // Each value is made plain first, so a backtick in a name cannot end the code span early.
+        if total < SHOWN {
+            shown.push(format!("`{}`", plain_name(n.as_ref())));
+        }
+        total += 1;
+    }
+    if total > SHOWN {
+        shown.push(format!("{} more", total - SHOWN));
     }
     match shown.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
@@ -266,7 +288,15 @@ fn path(rule: &Rule, out: &Out) -> Path {
         .enumerate()
         .map(|(i, title)| {
             let mut seen = HashSet::new();
-            let mut links: Vec<Link> = holding.iter().flat_map(|r| &r.steps[i]).filter(|l| seen.insert(*l)).cloned().collect();
+            let mut lists = HashSet::new();
+            let mut links: Vec<Link> = holding
+                .iter()
+                .map(|r| &r.steps[i])
+                .filter(|s| lists.insert(Rc::as_ptr(s)))
+                .flat_map(|s| s.iter())
+                .filter(|l| seen.insert(*l))
+                .cloned()
+                .collect();
             links.sort_by_key(|l| !l.sure);
             Step { title, links }
         })
@@ -289,7 +319,14 @@ fn path(rule: &Rule, out: &Out) -> Path {
 fn breaks(rule: &Rule, routes: &[Route]) -> Vec<Break> {
     const SHOWN: usize = 6;
     const MOST: usize = 12;
-    let all: BTreeSet<&'static str> = routes.iter().flat_map(|r| &r.steps).flatten().flat_map(|l| l.fixes.iter().copied()).collect();
+    let mut lists = HashSet::new();
+    let all: BTreeSet<&'static str> = routes
+        .iter()
+        .flat_map(|r| &r.steps)
+        .filter(|s| lists.insert(Rc::as_ptr(s)))
+        .flat_map(|s| s.iter())
+        .flat_map(|l| l.fixes.iter().copied())
+        .collect();
     let all: Vec<&'static str> = all.into_iter().take(MOST).collect();
     let mut enough: Vec<Vec<&'static str>> = Vec::new();
     let mut sets: Vec<Vec<&'static str>> = vec![vec![]];
@@ -300,7 +337,14 @@ fn breaks(rule: &Rule, routes: &[Route]) -> Vec<Break> {
             .flat_map(|set| all.iter().filter(|f| set.last().is_none_or(|last| last < *f)).map(|f| [set.as_slice(), &[*f]].concat()))
             .filter(|set| !enough.iter().any(|e| e.iter().all(|f| set.contains(f))))
             .collect();
-        let (closing, rest): (Vec<_>, Vec<_>) = sets.into_iter().partition(|set| routes.iter().all(|r| r.closed_by(set)));
+        let (closing, rest): (Vec<_>, Vec<_>) = sets.into_iter().partition(|set| {
+            let mut memo: HashMap<*const Vec<Link>, bool> = HashMap::new();
+            routes.iter().all(|r| {
+                r.steps
+                    .iter()
+                    .any(|s| *memo.entry(Rc::as_ptr(s)).or_insert_with(|| s.iter().all(|l| l.fixes.iter().any(|f| set.contains(f)))))
+            })
+        });
         enough.extend(closing);
         sets = rest;
     }
@@ -352,6 +396,9 @@ struct Cx<'a> {
     /// not be read job by job.
     files: HashMap<&'a str, Vec<Option<jobs::File>>>,
     dotcom: bool,
+    /// Why private or internal repositories this token could not see may be part of a route,
+    /// without the full stop. None when the list is complete, or only unconfirmed (`limits` says that).
+    hidden: Option<String>,
 }
 
 /// A place in a workflow where an outsider may get commands into a job.
@@ -384,7 +431,11 @@ impl<'a> Cx<'a> {
             .filter(|r| ctx.workflows(r).is_some())
             .map(|r| (r.name.as_str(), r.workflows.iter().flatten().map(|f| jobs::read(&f.text)).collect()))
             .collect();
-        Cx { snap, ctx, failing, hits, files, dotcom: crate::github::is_dotcom(&snap.api_url) }
+        let hidden = match checks::hidden_repos(snap) {
+            Some(h @ (checks::Hidden::Count(_) | checks::Hidden::Unknown)) => Some(h.sentence().trim_end_matches('.').to_string()),
+            _ => None,
+        };
+        Cx { snap, ctx, failing, hits, files, dotcom: crate::github::is_dotcom(&snap.api_url), hidden }
     }
 
     /// Repositories something can happen in: inspected, not archived, with commits.
@@ -700,8 +751,9 @@ const UNREAD_WORKFLOWS: &str = "Workflow files could not be read";
 /// PATH-001
 fn shared_runner(cx: &Cx, out: &mut Out) {
     let public: Vec<&Repo> = cx.live().filter(|r| r.is_public() && cx.actions_on(r) != Tri::No).collect();
-    let victims = victims(cx);
-    if public.is_empty() || victims.is_empty() {
+    let victims = Rc::new(victims(cx));
+    // A private repository this token could not see may send its jobs to a shared group.
+    if public.is_empty() || (victims.is_empty() && cx.hidden.is_none()) {
         return;
     }
     let Some(runners) = cx.snap.org_runners.as_deref() else {
@@ -712,11 +764,19 @@ fn shared_runner(cx: &Cx, out: &mut Out) {
         out.unread("The organization's runner groups could not be read", "");
         return;
     };
+    if let Some(why) = &cx.hidden {
+        if reaches_shared_runner(&public, runners, groups) {
+            out.unread(why, "");
+        }
+    }
+    if victims.is_empty() {
+        return;
+    }
     let victim_names: Vec<String> = victims.iter().map(|l| l.subject.clone()).collect();
     let victim_names = names(&victim_names).replace('`', "");
     // The first step depends only on the public repository: work it out once, when a group needs it.
-    let mut firsts: Vec<Option<Vec<Link>>> = vec![None; public.len()];
-    let mut first = |i: usize, out: &mut Out| firsts[i].get_or_insert_with(|| stranger_runs(cx, public[i], out)).clone();
+    let mut firsts: Vec<Option<Rc<Vec<Link>>>> = vec![None; public.len()];
+    let mut first = |i: usize, out: &mut Out| firsts[i].get_or_insert_with(|| Rc::new(stranger_runs(cx, public[i], out))).clone();
     // A runner in no group Shipshape read may be in one open to public repositories and every
     // private one. No fix it checks for closes that.
     let unmatched: Vec<String> = runners
@@ -736,7 +796,7 @@ fn shared_runner(cx: &Cx, out: &mut Out) {
             .unsure();
         for (i, p) in public.iter().enumerate() {
             let through = vec![plain_name(&p.name), "a runner group that could not be matched".into(), victim_names.clone()];
-            let steps = vec![first(i, out), vec![second.clone()], victims.clone()];
+            let steps = vec![first(i, out), Rc::new(vec![second.clone()]), victims.clone()];
             out.routes.push(Route { through, steps });
         }
     }
@@ -776,24 +836,51 @@ fn shared_runner(cx: &Cx, out: &mut Out) {
         let third = if g.visibility == "all" {
             victims.clone()
         } else {
-            vec![cx.note(&subject, "which private repositories may use it is not collected").unsure()]
+            Rc::new(vec![cx.note(&subject, "which private repositories may use it is not collected").unsure()])
         };
+        let selected = selected_set(g);
         for (i, &p) in public.iter().enumerate() {
-            let open = match (g.visibility.as_str(), &g.public_repositories) {
-                ("all", _) => Tri::Yes,
-                ("selected", Some(list)) if list.iter().any(|n| n.eq_ignore_ascii_case(&p.name)) => Tri::Yes,
-                ("selected", Some(_)) => Tri::No,
-                _ => Tri::Unknown,
-            };
+            let open = group_open(g, selected.as_ref(), p);
             if open == Tri::No {
                 continue;
             }
             let first = first(i, out);
-            let second = second.iter().cloned().map(|l| if open == Tri::Yes { l } else { l.unsure() }).collect();
+            let second = Rc::new(second.iter().cloned().map(|l| if open == Tri::Yes { l } else { l.unsure() }).collect());
             let through = vec![plain_name(&p.name), format!("runner group {name}"), victim_names.clone()];
             out.routes.push(Route { through, steps: vec![first, second, third.clone()] });
         }
     }
+}
+
+/// The public repositories a `selected` runner group names, in lower case, built once per group.
+fn selected_set(g: &RunnerGroup) -> Option<HashSet<String>> {
+    g.public_repositories.as_ref().map(|list| list.iter().map(|n| n.to_lowercase()).collect())
+}
+
+/// Whether a runner group takes jobs from this public repository.
+fn group_open(g: &RunnerGroup, selected: Option<&HashSet<String>>, p: &Repo) -> Tri {
+    match (g.visibility.as_str(), selected) {
+        ("all", _) => Tri::Yes,
+        ("selected", Some(set)) if set.contains(&p.name.to_lowercase()) => Tri::Yes,
+        ("selected", Some(_)) => Tri::No,
+        _ => Tri::Unknown,
+    }
+}
+
+/// Whether a public repository may get a job onto a self-hosted runner that private
+/// repositories can share: a runner in no group Shipshape read, or a group that is not
+/// private-only, may take public repositories, may take this one, and has a runner that may be
+/// kept between jobs (or is the enterprise's, whose runners are not listed).
+fn reaches_shared_runner(public: &[&Repo], runners: &[Runner], groups: &[RunnerGroup]) -> bool {
+    let kept = |r: &&Runner| r.ephemeral != Some(true);
+    if runners.iter().filter(kept).any(|r| r.runner_group_id.is_none_or(|id| !groups.iter().any(|g| g.id == id))) {
+        return true;
+    }
+    groups.iter().filter(|g| g.visibility != "private" && g.allows_public() != Some(false)).any(|g| {
+        let has_runner = g.inherited || runners.iter().filter(kept).any(|r| r.runner_group_id == Some(g.id));
+        let selected = selected_set(g);
+        has_runner && public.iter().any(|p| group_open(g, selected.as_ref(), p) != Tri::No)
+    })
 }
 
 /// How an outsider's code gets to run on a self-hosted runner of a public repository, with
@@ -884,7 +971,7 @@ fn outsider_to_branch(cx: &Cx, out: &mut Out) {
         if entries.is_empty() {
             continue;
         }
-        let branch = branch_takes(cx, r);
+        let branch = Rc::new(branch_takes(cx, r));
         if branch.is_empty() {
             continue;
         }
@@ -901,7 +988,7 @@ fn outsider_to_branch(cx: &Cx, out: &mut Out) {
                 out.assume(RUNS_IT);
             }
             let through = vec![plain_name(&r.name), cx.workflow_name(r, file), plain_name(&r.default_branch)];
-            out.routes.push(Route { through, steps: vec![first, token, branch.clone()] });
+            out.routes.push(Route { through, steps: vec![first.into(), token.into(), branch.clone()] });
         }
     }
 }
@@ -1058,14 +1145,17 @@ fn no_second_factor(cx: &Cx, out: &mut Out) {
         let detail = format!("{who} without a second factor could not be listed, and the organization does not require one");
         let first = cx.link("IAM-001", "", "", who, detail, &["IAM-001"]).unsure();
         let second = cx.note(who, "may have write access").unsure();
-        Route { through: vec![who.to_lowercase(), "repositories they may write to".into()], steps: vec![vec![first], vec![second]] }
+        Route {
+            through: vec![who.to_lowercase(), "repositories they may write to".into()],
+            steps: vec![Rc::new(vec![first]), Rc::new(vec![second])],
+        }
     };
     match cx.snap.two_factor_disabled.as_deref() {
         None => out.routes.push(unlisted("Members")),
         Some(list) => {
             for login in list {
                 let (access, what) = member_access(cx, login);
-                out.routes.push(Route { through: vec![plain_name(login), what.into()], steps: vec![first(login), access] });
+                out.routes.push(Route { through: vec![plain_name(login), what.into()], steps: vec![first(login).into(), access.into()] });
             }
         }
     }
@@ -1074,8 +1164,9 @@ fn no_second_factor(cx: &Cx, out: &mut Out) {
         Some(list) => {
             for login in list {
                 let (access, repos) = collaborator_access(cx, login);
-                let through = vec![plain_name(login), names(&repos).replace('`', "")];
-                out.routes.push(Route { through, steps: vec![first(login), access] });
+                let what = if repos.is_empty() { "repositories they may write to".to_string() } else { names(&repos).replace('`', "") };
+                let through = vec![plain_name(login), what];
+                out.routes.push(Route { through, steps: vec![first(login).into(), access.into()] });
             }
         }
     }
@@ -1156,6 +1247,9 @@ fn collaborator_access(cx: &Cx, login: &str) -> (Vec<Link>, Vec<String>) {
     if !unread.is_empty() {
         out.push(cx.note(login, format!("whether they have access to {} could not be read", names(&unread))).unsure());
     }
+    if cx.hidden.is_some() && !out.iter().any(|l| l.sure) {
+        out.push(cx.note(login, "may have access to repositories this token could not see").unsure());
+    }
     (out, repos)
 }
 
@@ -1166,6 +1260,11 @@ fn fork_of_private(cx: &Cx, out: &mut Out) {
     // With write access a member needs no fork.
     if matches!(base, Some("write" | "admin")) {
         return;
+    }
+    // A private repository this token could not see may let a fork's pull request have its secrets.
+    let org_runs_forks = cx.snap.org_fork_pr_private.as_ref().and_then(|v| b(v, "run_workflows_from_fork_pull_requests"));
+    if let Some(why) = cx.hidden.as_ref().filter(|_| !checks::org_actions_off(cx.snap) && org_runs_forks != Some(false)) {
+        out.unread(why, "");
     }
     for r in cx.live().filter(|r| !r.is_public()) {
         let on = cx.actions_on(r);
@@ -1200,8 +1299,10 @@ fn fork_of_private(cx: &Cx, out: &mut Out) {
             third.push(cx.note(&r.name, "whether GitHub Actions is on could not be read").unsure());
         }
         let fourth = secrets(cx, r);
-        out.routes
-            .push(Route { through: vec!["any member".into(), plain_name(&r.name)], steps: vec![vec![first], vec![second], third, fourth] });
+        out.routes.push(Route {
+            through: vec!["any member".into(), plain_name(&r.name)],
+            steps: vec![Rc::new(vec![first]), Rc::new(vec![second]), third.into(), fourth.into()],
+        });
     }
 }
 
@@ -1270,32 +1371,30 @@ fn secrets(cx: &Cx, r: &Repo) -> Vec<Link> {
     if plan != Some("free") || r.is_public() {
         match cx.snap.org_secrets.as_deref() {
             None => out.push(cx.note(&r.name, "the organization's secrets could not be read").unsure()),
+            // One link per repository for each kind, not one per secret: thousands of private
+            // repositories times dozens of secrets would fill findings.json. No fix closes these.
             Some(list) => {
-                for x in list {
-                    let name = plain_name(&x.name);
-                    match x.visibility.as_str() {
-                        "all" | "private" if plan.is_none() && !r.is_public() => out.push(
-                            cx.link(
-                                "ACT-010",
-                                "",
-                                &x.name,
-                                &r.name,
-                                format!("can use the organization secret `{name}` unless the organization is on the Free plan; the plan could not be read"),
-                                &[],
-                            )
-                            .unsure(),
-                        ),
-                        "all" | "private" => {
-                            out.push(cx.link("ACT-010", "", &x.name, &r.name, format!("can use the organization secret `{name}`"), &[]))
-                        }
-                        _ => out.push(
-                            cx.note(
-                                &r.name,
-                                format!("may be given the organization secret `{name}`; which repositories are selected is not collected"),
-                            )
-                            .unsure(),
-                        ),
+                let (reach, selected): (Vec<_>, Vec<_>) = list.iter().partition(|x| matches!(x.visibility.as_str(), "all" | "private"));
+                let what = |n: usize| if n == 1 { "organization secret" } else { "organization secrets" };
+                if !reach.is_empty() {
+                    let shown = names(reach.iter().map(|x| x.name.as_str()));
+                    // Cites the first secret ACT-010 lists, if any; the finding lists every one.
+                    let cited = reach.iter().map(|x| x.name.as_str()).find(|n| cx.fails("ACT-010", "", n)).unwrap_or("");
+                    if plan.is_none() && !r.is_public() {
+                        let detail = format!(
+                            "can use the {} {shown} unless the organization is on the Free plan; the plan could not be read",
+                            what(reach.len())
+                        );
+                        out.push(cx.link("ACT-010", "", cited, &r.name, detail, &[]).unsure());
+                    } else {
+                        out.push(cx.link("ACT-010", "", cited, &r.name, format!("can use the {} {shown}", what(reach.len())), &[]));
                     }
+                }
+                if !selected.is_empty() {
+                    let shown = names(selected.iter().map(|x| x.name.as_str()));
+                    let detail =
+                        format!("may be given the {} {shown}; which repositories are selected is not collected", what(selected.len()));
+                    out.push(cx.note(&r.name, detail).unsure());
                 }
             }
         }

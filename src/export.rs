@@ -5,7 +5,8 @@
 //! person, app, alert title or note. Those stay in the report and findings.json.
 //!
 //! findings.csv is for spreadsheets and trackers: one row per failing item. Its cells come
-//! from GitHub, so a cell a spreadsheet would run as a formula is neutralised.
+//! from GitHub, so control and bidirectional characters (which a terminal showing the file
+//! would act on) are replaced, and a cell a spreadsheet would run as a formula is neutralised.
 
 use std::fmt::Write as _;
 
@@ -206,11 +207,16 @@ pub fn findings_csv(audit: &Audit, delta: Option<&Delta>, acceptance: Option<&Ac
     out
 }
 
-/// One CSV field: neutralised so a spreadsheet shows it as text rather than running it
-/// as a formula (a leading `=`, `+`, `-`, `@`, tab or carriage return gets a `'` in front),
-/// then quoted, with embedded quotes doubled. Line breaks stay inside the quotes.
+/// One CSV field. Every control or bidirectional character but a line feed becomes U+FFFD,
+/// as on the terminal, so `cat` or `less -R` on the file cannot be steered by escape
+/// sequences in GitHub data (a CRLF becomes a line feed first). Then it is neutralised so a
+/// spreadsheet shows it as text rather than running it as a formula (a leading `=`, `+`,
+/// `-` or `@`, after any spaces or replaced characters, gets a `'` in front), and quoted, with embedded quotes
+/// doubled. Line breaks stay inside the quotes.
 fn cell(s: &str) -> String {
-    let risky = s.starts_with(['=', '+', '-', '@', '\t', '\r']);
+    let s: String = s.replace("\r\n", "\n").chars().map(|c| if c == '\n' || crate::terminal_safe(&c) { c } else { '\u{FFFD}' }).collect();
+    // What a control character was replaced with counts as space, so `\t=` is still caught.
+    let risky = s.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{FFFD}').starts_with(['=', '+', '-', '@']);
     let mut out = String::with_capacity(s.len() + 3);
     out.push('"');
     if risky {
@@ -541,13 +547,34 @@ mod tests {
         assert_eq!(cell("-1+1"), "\"'-1+1\"");
         assert_eq!(cell("+cmd"), "\"'+cmd\"");
         assert_eq!(cell("@SUM(A1)"), "\"'@SUM(A1)\"");
-        assert_eq!(cell("\tx"), "\"'\tx\"");
-        assert_eq!(cell("\rx"), "\"'\rx\"");
+        // A tab or carriage return is replaced, and a formula behind it or behind spaces is still caught.
+        assert_eq!(cell("\tx"), "\"\u{FFFD}x\"");
+        assert_eq!(cell("\rx"), "\"\u{FFFD}x\"");
+        assert_eq!(cell("\t=1+1"), "\"'\u{FFFD}=1+1\"");
+        assert_eq!(cell(" =1+1"), "\"' =1+1\"");
+        assert_eq!(cell("a\r\nb"), "\"a\nb\"");
         assert_eq!(cell("plain"), "\"plain\"");
         assert_eq!(cell("a\nb"), "\"a\nb\"");
         assert_eq!(cell(""), "\"\"");
         // Only the first character counts.
         assert_eq!(cell("a=b"), "\"a=b\"");
+    }
+
+    #[test]
+    fn csv_cells_carry_no_terminal_escapes() {
+        let (_, mut audit) = demo_audit();
+        let hostile = "\u{1b}]52;c;x\u{7} \u{1b}[8m \u{9b}31m \u{202e}lmth.exe";
+        let f = audit.findings.iter_mut().find(|f| f.status == Status::Fail && !f.items.is_empty()).unwrap();
+        f.items[0].name = format!("preview{hostile}.yml");
+        f.items[0].detail = format!("=1+1 {hostile}\nsecond line");
+        f.items[0].repo = format!("\t={hostile}");
+        let csv = findings_csv(&audit, None, None);
+        for bad in ['\u{1b}', '\u{7}', '\u{9b}', '\u{202e}'] {
+            assert!(!csv.contains(bad), "{bad:?} in the CSV");
+        }
+        assert!(csv.contains("\"preview\u{FFFD}]52;c;x\u{FFFD} \u{FFFD}[8m \u{FFFD}31m \u{FFFD}lmth.exe.yml\""));
+        assert!(csv.contains("\"'\u{FFFD}=\u{FFFD}]52;"), "a formula behind a replaced tab is still neutralised");
+        assert!(csv.contains("\nsecond line\""), "line breaks stay");
     }
 
     #[test]
@@ -597,7 +624,8 @@ mod tests {
         f.items[0].name = "+name".into();
         let rows = parse_csv(&findings_csv(&audit, None, None));
         let row = rows.iter().find(|r| r[0] == "BP-001" && r[5] == "'+name").expect("the hostile row");
-        assert_eq!(row[6], format!("'{hostile}"));
+        // The line break inside the cell is kept as a line feed.
+        assert_eq!(row[6], format!("'{}", hostile.replace("\r\n", "\n")));
         assert_eq!(row.len(), 12);
         assert_eq!(rows.len() - 1, audit.failed().map(|f| f.items.len().max(1)).sum::<usize>());
     }

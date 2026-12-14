@@ -313,7 +313,7 @@ fn protected(c: &Ctx, test: impl Fn(&Effective) -> V) -> Outcome {
             None => V::Unknown,
             Some(e) if !e.protected => V::Skip,
             Some(e) => match test(&e) {
-                V::Fail(detail) => V::Fail(format!("`{}`: {detail}", r.default_branch)),
+                V::Fail(detail) => V::Fail(format!("`{}`: {detail}", plain_name(&r.default_branch))),
                 v => v,
             },
         }
@@ -338,7 +338,7 @@ pub fn checks() -> Vec<Check> {
                     match effective(r) {
                         None => V::Unknown,
                         Some(e) if e.protected => V::Pass,
-                        Some(_) => V::Fail(format!("`{}` has no branch protection rule and no ruleset", r.default_branch)),
+                        Some(_) => V::Fail(format!("`{}` has no branch protection rule and no ruleset", plain_name(&r.default_branch))),
                     }
                 })
             },
@@ -466,7 +466,7 @@ pub fn checks() -> Vec<Check> {
                     }
                     // Evidence of a bypass is a failure even when another part is unread.
                     if !reasons.is_empty() {
-                        V::Fail(format!("`{}`: {}", r.default_branch, reasons.join("; ")))
+                        V::Fail(format!("`{}`: {}", plain_name(&r.default_branch), reasons.join("; ")))
                     } else if unread {
                         V::Unknown
                     } else {
@@ -607,7 +607,7 @@ pub fn checks() -> Vec<Check> {
                     match e {
                         None => V::Unknown,
                         Some(e) if e.code_owner_review => V::Pass,
-                        Some(_) => V::Fail(format!("`{}`: code owner review is not required", r.default_branch)),
+                        Some(_) => V::Fail(format!("`{}`: code owner review is not required", plain_name(&r.default_branch))),
                     }
                 })
             },
@@ -621,10 +621,13 @@ pub fn checks() -> Vec<Check> {
             fix: "Archive repositories that are finished (it makes them read-only and is reversible), or delete them if the code has no value.",
             refs: &[DOC_ARCHIVE],
             run: |c| {
-                c.each_repo("No repositories to inspect.", |r| match c.age(&r.pushed_at) {
+                // A repository GitHub gives no push date for (null) has had none since it was
+                // created; a date that does not parse is not a recent one.
+                let last_push = |r: &Repo| if r.pushed_at.trim().is_empty() { c.age(&r.created_at) } else { c.age(&r.pushed_at) };
+                c.each_repo("No repositories to inspect.", |r| match last_push(r) {
                     // Already archived: nothing left to do.
                     _ if r.archived => V::Skip,
-                    None => V::Skip,
+                    None => V::Unknown,
                     Some(age) if age > 365 => V::Fail(format!("last push {} ago", human_age(age))),
                     Some(_) => V::Pass,
                 })
@@ -1168,5 +1171,55 @@ mod tests {
             ["billing"],
             "billing's ruleset requires a pull request but not code owner review; infra requires no pull request"
         );
+    }
+}
+
+#[cfg(test)]
+mod name_and_date_tests {
+    use crate::checks::{self, Finding, Status};
+    use crate::demo::snapshot;
+    use crate::model::Snapshot;
+
+    fn finding(snap: &Snapshot, id: &str) -> Finding {
+        checks::run(snap).findings.into_iter().find(|f| f.id == id).unwrap()
+    }
+
+    #[test]
+    fn a_backtick_in_the_default_branch_cannot_leave_the_code_span() {
+        let mut snap = snapshot();
+        for r in &mut snap.repos {
+            r.default_branch = "main`<b>x</b>`".into();
+        }
+        for (id, repo) in [("BP-001", "api"), ("BP-002", "infra"), ("BP-004", "web-app"), ("BP-005", "web-app"), ("BP-010", "billing")] {
+            let f = finding(&snap, id);
+            let item = f.items.iter().find(|i| i.repo == repo).unwrap_or_else(|| panic!("{id} lists {repo}"));
+            assert!(item.detail.starts_with("`main <b>x</b>`"), "{id}: {}", item.detail);
+            assert_eq!(item.detail.matches('`').count() % 2, 0, "{id}: {}", item.detail);
+            assert!(!item.detail.contains("main`"), "{id}: {}", item.detail);
+        }
+    }
+
+    #[test]
+    fn no_push_date_falls_back_to_the_creation_date_and_never_skips() {
+        let hyg = |snap: &Snapshot| finding(snap, "HYG-001");
+        let before = hyg(&snapshot());
+        // No push date: created in 2023 and never pushed, so dormant.
+        let mut snap = snapshot();
+        snap.repos.iter_mut().find(|r| r.name == "api").unwrap().pushed_at = String::new();
+        let f = hyg(&snap);
+        assert_eq!(f.assessed, before.assessed);
+        assert!(f.items.iter().any(|i| i.repo == "api"), "{:?}", f.items);
+        // Neither date readable: unknown, not left out of the count.
+        let api = snap.repos.iter_mut().find(|r| r.name == "api").unwrap();
+        api.created_at = String::new();
+        let f = hyg(&snap);
+        assert_eq!((f.assessed, f.unknown), (before.assessed - 1, 1));
+        // A push date that does not parse is unknown too.
+        let mut snap = snapshot();
+        snap.repos.iter_mut().find(|r| r.name == "api").unwrap().pushed_at = "yesterday".into();
+        assert_eq!(hyg(&snap).unknown, 1);
+        let mut alone = snap.clone();
+        alone.repos.retain(|r| r.name == "api");
+        assert_eq!(hyg(&alone).status, Status::Unknown);
     }
 }

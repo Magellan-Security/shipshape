@@ -155,6 +155,41 @@ fn failing_keys(f: &Finding) -> Vec<(Key, &str, &str)> {
     f.items.iter().map(|i| (key(f.id, &i.repo, &i.name), i.repo.as_str(), i.name.as_str())).filter(|k| seen.insert(k.0.clone())).collect()
 }
 
+/// A finding's failing keys, with indexes by lowercased repository and item, so what an
+/// entry names is looked up instead of compared with every item. Built once per finding.
+struct Indexed<'a> {
+    keys: Vec<(Key, &'a str, &'a str)>,
+    /// Positions in `keys`, in order. A key is lowercased already, and unique.
+    by_pair: HashMap<(String, String), usize>,
+    by_repo: HashMap<String, Vec<usize>>,
+    by_item: HashMap<String, Vec<usize>>,
+}
+
+impl<'a> Indexed<'a> {
+    fn new(f: &'a Finding) -> Indexed<'a> {
+        let keys = failing_keys(f);
+        let (mut by_pair, mut by_repo, mut by_item) =
+            (HashMap::new(), HashMap::<String, Vec<usize>>::new(), HashMap::<String, Vec<usize>>::new());
+        for (n, ((_, repo, item), _, _)) in keys.iter().enumerate() {
+            by_pair.insert((repo.clone(), item.clone()), n);
+            by_repo.entry(repo.clone()).or_default().push(n);
+            by_item.entry(item.clone()).or_default().push(n);
+        }
+        Indexed { keys, by_pair, by_repo, by_item }
+    }
+
+    /// The keys an entry scoped to this repository and item covers (None: any), in order.
+    fn matching(&self, repo: Option<&str>, item: Option<&str>) -> Vec<(Key, &'a str, &'a str)> {
+        let positions: Vec<usize> = match (repo.map(str::to_lowercase), item.map(str::to_lowercase)) {
+            (None, None) => (0..self.keys.len()).collect(),
+            (Some(r), Some(i)) => self.by_pair.get(&(r, i)).copied().into_iter().collect(),
+            (Some(r), None) => self.by_repo.get(&r).cloned().unwrap_or_default(),
+            (None, Some(i)) => self.by_item.get(&i).cloned().unwrap_or_default(),
+        };
+        positions.into_iter().map(|n| self.keys[n].clone()).collect()
+    }
+}
+
 /// Text from the file, safe for a terminal.
 fn clean(s: &str) -> String {
     s.chars().filter(crate::terminal_safe).collect()
@@ -167,30 +202,32 @@ pub fn apply(audit: &Audit, file: &AcceptFile, today: i64) -> Acceptance {
     // Expired entries: where their warning goes, and what they matched. Whether
     // anything counts again is known only once every entry has been applied.
     let mut expired_entries: Vec<(usize, String, Vec<Key>)> = Vec::new();
+    // Each finding's failing keys, indexed the first time an entry names it.
+    let mut indexed: HashMap<usize, Indexed> = HashMap::new();
     for (i, entry) in file.accepted.iter().enumerate() {
         let n = i + 1;
-        let Some(f) = audit.findings.iter().find(|f| f.id.eq_ignore_ascii_case(&entry.check)) else {
+        let Some(at) = audit.findings.iter().position(|f| f.id.eq_ignore_ascii_case(&entry.check)) else {
             out.warnings.push(format!("entry {n}: there is no check {}", clean(&entry.check)));
             continue;
         };
+        let f = &audit.findings[at];
         // Unknown is not a pass, and not something to accept either.
         if f.status == Status::Unknown {
             out.warnings.push(format!("entry {n}: {} could not be assessed this time, so there is nothing to accept", f.id));
             continue;
         }
-        let same = |wanted: &Option<String>, have: &str| wanted.as_deref().is_none_or(|w| w.to_lowercase() == have.to_lowercase());
         let unscoped = entry.repo.is_none() && entry.item.is_none();
-        let matched: Vec<(Key, &str, &str)> = failing_keys(f)
-            .into_iter()
-            .filter(|(_, repo, name)| {
-                // An organization setting has no repository or item to narrow to.
-                if f.items.is_empty() {
-                    unscoped
-                } else {
-                    same(&entry.repo, repo) && same(&entry.item, name)
-                }
-            })
-            .collect();
+        let keys = indexed.entry(at).or_insert_with(|| Indexed::new(f));
+        let matched: Vec<(Key, &str, &str)> = if f.items.is_empty() {
+            // An organization setting has no repository or item to narrow to.
+            if unscoped {
+                keys.keys.clone()
+            } else {
+                vec![]
+            }
+        } else {
+            keys.matching(entry.repo.as_deref(), entry.item.as_deref())
+        };
         if matched.is_empty() {
             let mut scope = String::new();
             if let Some(r) = &entry.repo {
@@ -662,5 +699,68 @@ mod tests {
         let missing = std::env::temp_dir().join("shipshape-no-such-dir").join("accept.json");
         let err = crate::parse_accept(missing.to_str().unwrap()).unwrap_err();
         assert!(err.starts_with(&format!("{}: ", missing.display())), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::*;
+    use crate::checks::{self, Item};
+
+    /// The demo audit with BP-001 failing on `n` repositories named `Repo-<i>`.
+    fn wide_audit(n: usize) -> Audit {
+        let mut audit = checks::run(&crate::demo::snapshot());
+        let f = audit.findings.iter_mut().find(|f| f.id == "BP-001").unwrap();
+        f.items = (0..n).map(|i| Item { name: format!("Repo-{i}"), repo: format!("Repo-{i}"), ..Default::default() }).collect();
+        audit
+    }
+
+    fn entry(check: &str, repo: Option<&str>, item: Option<&str>) -> Entry {
+        Entry {
+            check: check.into(),
+            repo: repo.map(String::from),
+            item: item.map(String::from),
+            reason: "r".into(),
+            expires: None,
+            by: None,
+        }
+    }
+
+    #[test]
+    fn many_entries_on_many_items_stay_fast() {
+        let audit = wide_audit(3_000);
+        let mut accepted: Vec<Entry> =
+            (0..12_500).map(|i| entry("BP-001", Some(&format!("repo-{}", i % 3_000)), Some(&format!("REPO-{}", i % 3_000)))).collect();
+        accepted.push(entry("BP-001", Some("repo-7"), None));
+        accepted.push(entry("BP-001", None, Some("repo-8")));
+        let start = std::time::Instant::now();
+        let a = apply(&audit, &AcceptFile { accepted }, 0);
+        assert!(start.elapsed().as_secs() < 3, "{:?}", start.elapsed());
+        assert_eq!(a.accepted.len(), 3_000);
+        // The first entry that covers an item is the one that counts, matched without regard to case.
+        assert_eq!(a.decision("BP-001", "REPO-7", "repo-7").map(|d| d.entry), Some(8));
+        assert!(a.warnings.is_empty(), "{:?}", a.warnings);
+    }
+
+    #[test]
+    fn scoped_entries_match_as_before() {
+        let audit = wide_audit(3);
+        let entries = vec![
+            entry("BP-001", Some("REPO-1"), None),
+            entry("BP-001", None, Some("repo-2")),
+            entry("BP-001", Some("repo-0"), Some("repo-1")),
+            entry("BP-001", None, None),
+            // An organization-wide check with nothing to narrow to.
+            entry("ORG-001", Some("x"), None),
+        ];
+        let mut audit = audit;
+        let org = audit.findings.iter_mut().find(|f| f.id == "ORG-001").unwrap();
+        (org.status, org.items) = (Status::Fail, vec![]);
+        let a = apply(&audit, &AcceptFile { accepted: entries }, 0);
+        let by = |repo: &str| a.decision("BP-001", repo, repo).map(|d| d.entry);
+        assert_eq!((by("Repo-0"), by("Repo-1"), by("Repo-2")), (Some(4), Some(1), Some(2)));
+        assert_eq!(a.warnings.len(), 2, "{:?}", a.warnings);
+        assert!(a.warnings[0].starts_with("entry 3 (BP-001, repo repo-0, item repo-1)"), "{:?}", a.warnings);
+        assert!(a.warnings[1].starts_with("entry 5 (ORG-001, repo x)"), "{:?}", a.warnings);
     }
 }

@@ -53,6 +53,50 @@ pub fn in_range(range: &str, v: Version) -> Option<bool> {
     }))
 }
 
+/// The versions a range's parts compare against, such as 6.0.0 and 8.3.1 for `>= 6.0.0, < 8.3.1`.
+/// None when a part cannot be read.
+fn range_bounds(range: &str) -> Option<Vec<Version>> {
+    range
+        .split(',')
+        .map(|part| {
+            let part = part.trim();
+            let rest = ["<=", ">=", "<", ">", "="].iter().find_map(|op| part.strip_prefix(op))?;
+            parse_version(rest.trim())
+        })
+        .collect()
+}
+
+/// The releases a moving short tag can point at: `v1` at any 1.x.y, from 1.0.0 up to but not
+/// including 2.0.0, and `v1.2` at any 1.2.y. None for a full version or anything else.
+pub fn span(tag: &str) -> Option<(Version, Version)> {
+    let (a, b, _) = parse_version(tag)?;
+    match tag.split('.').count() {
+        1 => Some(((a, 0, 0), (a.checked_add(1)?, 0, 0))),
+        2 => Some(((a, b, 0), (a, b.checked_add(1)?, 0))),
+        _ => None,
+    }
+}
+
+/// Whether some release a short tag can point at is in an advisory's range, although the
+/// version GitHub reads it as (the start of the span) is not. The range is one interval, so if
+/// it meets the span, the lowest release they share is the span's start, a lower bound of the
+/// range, or the patch release after a bound. None when the range cannot be read.
+fn span_meets(range: &str, (start, end): (Version, Version)) -> Option<bool> {
+    let mut candidates = vec![start];
+    for b in range_bounds(range)? {
+        candidates.push(b);
+        if let Some(next) = b.2.checked_add(1) {
+            candidates.push((b.0, b.1, next));
+        }
+    }
+    for v in candidates.into_iter().filter(|v| *v >= start && *v < end) {
+        if in_range(range, v)? {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// The release tag a pinned commit stands for: of the tags pointing at it, the longest name
 /// that reads as a version (`v4.2.2` over `v4`). A `# v4.2.2` comment beside the pin is never
 /// used: anyone can write it.
@@ -180,19 +224,38 @@ impl<'a> Supply<'a> {
                 None => return Verdict::Unknown("not a release version (a branch or a pre-release tag)".into()),
             }
         };
+        // A short tag such as `@v1` is read as 1.0.0, as GitHub does, but it moves: it can point
+        // at any later 1.x release, so a range that starts above 1.0.0 is not cleared by it.
+        let moving = if pinned { None } else { span(reference) };
         let mut unreadable = None;
+        let mut later = None;
         let mut advisories = Vec::new();
         for a in named {
             match in_range(&a.range, version) {
                 Some(true) => advisories.push(a),
-                Some(false) => {}
+                Some(false) => match moving.map(|s| span_meets(&a.range, s)) {
+                    Some(Some(true)) => later = later.or(Some(a)),
+                    Some(None) => unreadable = Some(a),
+                    _ => {}
+                },
                 None => unreadable = Some(a),
             }
         }
-        match (advisories.is_empty(), unreadable) {
-            (false, _) => Verdict::Affected { advisories, tag },
-            (true, Some(a)) => Verdict::Unknown(format!("the range of {} could not be read", plain(&a.ghsa_id))),
-            (true, None) => Verdict::Clear,
+        match (advisories.is_empty(), unreadable, later) {
+            (false, ..) => Verdict::Affected { advisories, tag },
+            (true, Some(a), _) => Verdict::Unknown(format!("the range of {} could not be read", plain(&a.ghsa_id))),
+            (true, None, Some(a)) => {
+                let shown = plain(reference);
+                let series = match version {
+                    (major, _, _) if !shown.contains('.') => format!("{major}.x"),
+                    (major, minor, _) => format!("{major}.{minor}.x"),
+                };
+                Verdict::Unknown(format!(
+                    "`@{shown}` moves to later {series} releases, some of which {} lists as affected",
+                    plain(&a.ghsa_id)
+                ))
+            }
+            (true, None, None) => Verdict::Clear,
         }
     }
 }
@@ -436,5 +499,24 @@ mod tests {
         assert!(unknown(judge(&snap, "x/y", "v2", false)), "a range that cannot be read");
         snap.action_advisories = None;
         assert!(unknown(judge(&snap, "x/y", "v2", false)), "an older snapshot");
+    }
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::*;
+
+    #[test]
+    fn short_tags_span_their_series() {
+        assert_eq!(span("v1"), Some(((1, 0, 0), (2, 0, 0))));
+        assert_eq!(span("1.2"), Some(((1, 2, 0), (1, 3, 0))));
+        assert_eq!((span("v1.2.3"), span("main")), (None, None));
+        let v1 = span("v1").unwrap();
+        assert_eq!(span_meets(">= 1.1.0", v1), Some(true));
+        assert_eq!(span_meets("> 1.4.0, < 1.4.2", v1), Some(true), "only 1.4.1, the patch after a bound");
+        assert_eq!(span_meets("> 1.4.0, < 1.4.1", v1), Some(false), "nothing between");
+        assert_eq!(span_meets(">= 2.0.0", v1), Some(false));
+        assert_eq!(span_meets("= 1.4.0", span("v1.3").unwrap()), Some(false));
+        assert_eq!(span_meets("~ 1", v1), None);
     }
 }
