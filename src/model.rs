@@ -398,6 +398,17 @@ pub struct BypassActor {
     pub bypass_mode: String,
 }
 
+/// Someone a classic branch protection rule exempts from its force-push block: the actor's kind
+/// and name only.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ForcePushActor {
+    /// `User`, `Team` or `App`; empty when GitHub did not say who it is.
+    pub kind: String,
+    /// The login (user) or slug (team, app); empty when GitHub did not say.
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Repo {
@@ -427,6 +438,9 @@ pub struct Repo {
     pub rules: Option<Vec<Value>>,
     /// The rulesets behind `rules`, with their bypass lists. None when not read.
     pub ruleset_bypass: Option<Vec<RulesetBypass>>,
+    /// Who the classic protection rule exempts from its force-push block. Read only when that
+    /// rule blocks force pushes; None when not read.
+    pub force_push_exempt: Option<Vec<ForcePushActor>>,
     pub deploy_keys: Option<Vec<DeployKey>>,
     pub hooks: Option<Vec<Hook>>,
     pub outside_collaborators: Option<Vec<Collaborator>>,

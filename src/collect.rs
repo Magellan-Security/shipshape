@@ -52,6 +52,21 @@ const FILES_QUERY: &str = r#"query($owner: String!, $name: String!) {
   }
 }"#;
 
+/// Who the classic protection rule on a branch exempts from its force-push block. GitHub's REST
+/// answer has only `allow_force_pushes`, which stays false when the rule names exceptions.
+const FORCE_PUSH_QUERY: &str = r#"query($owner: String!, $name: String!, $ref: String!) {
+  repository(owner: $owner, name: $name) {
+    ref(qualifiedName: $ref) {
+      branchProtectionRule {
+        allowsForcePushes
+        bypassForcePushAllowances(first: 100) {
+          nodes { actor { __typename ... on User { login } ... on Team { slug } ... on App { slug } } }
+        }
+      }
+    }
+  }
+}"#;
+
 struct Collector<'a> {
     gh: &'a GitHub,
     org: &'a str,
@@ -733,6 +748,29 @@ impl Collector<'_> {
             let p = self.gh.get(&format!("{base}/branches/{branch}/protection"));
             if p.ok() {
                 r.protection_state = Protection::Protected;
+                // The exemptions matter only where the rule blocks force pushes.
+                if p.data["allow_force_pushes"]["enabled"].as_bool() == Some(false) {
+                    let vars = json!({ "owner": owner, "name": short, "ref": format!("refs/heads/{}", r.default_branch) });
+                    let resp = self.gh.graphql(FORCE_PUSH_QUERY, vars);
+                    r.force_push_exempt = if resp.ok() {
+                        match force_push_exempt(&resp.data) {
+                            Ok(list) => Some(list),
+                            Err(why) => {
+                                self.gaps.lock().unwrap().push(Gap {
+                                    area: crate::checks::AREA_FORCE_PUSH_EXEMPT.into(),
+                                    repo: name.clone(),
+                                    status: 200,
+                                    message: why.into(),
+                                    ..Default::default()
+                                });
+                                None
+                            }
+                        }
+                    } else {
+                        self.gap(&name, crate::checks::AREA_FORCE_PUSH_EXEMPT, &resp);
+                        None
+                    };
+                }
                 r.protection = Some(p.data);
             } else if p.status == 404 && p.message.contains("not protected") {
                 r.protection_state = Protection::Unprotected;
@@ -1108,6 +1146,37 @@ fn hook(v: &Value) -> Hook {
     }
 }
 
+/// The actors exempt from the force-push block, from a `FORCE_PUSH_QUERY` answer: kind and name
+/// only. An error says why the answer does not settle it.
+fn force_push_exempt(data: &Value) -> Result<Vec<ForcePushActor>, &'static str> {
+    let rule = &data["data"]["repository"]["ref"]["branchProtectionRule"];
+    if !rule.is_object() {
+        return Err("GitHub returned no branch protection rule for the default branch over GraphQL, so who is exempt from its force-push block is not known.");
+    }
+    // The REST answer said force pushes are blocked; a rule that allows them is a different answer.
+    if rule["allowsForcePushes"].as_bool() != Some(false) {
+        return Err(
+            "GitHub's two answers about force pushes on the default branch disagree, so who is exempt from the block is not known.",
+        );
+    }
+    let nodes = rule["bypassForcePushAllowances"]["nodes"]
+        .as_array()
+        .ok_or("GitHub returned the branch protection rule without its list of who may force push.")?;
+    Ok(nodes
+        .iter()
+        .map(|n| {
+            let a = &n["actor"];
+            let kind = s(a, "__typename");
+            let name = if kind == "User" { s(a, "login") } else { s(a, "slug") };
+            match kind.as_str() {
+                "User" | "Team" | "App" => ForcePushActor { kind, name },
+                // An actor GitHub would not show: someone is exempt, but not who.
+                _ => ForcePushActor::default(),
+            }
+        })
+        .collect())
+}
+
 /// A ruleset's id, name, source and bypass list. Only actor types, ids and modes are kept.
 pub(crate) fn parse_ruleset(v: &Value) -> RulesetBypass {
     RulesetBypass {
@@ -1456,6 +1525,29 @@ mod tests {
         assert_eq!((r.name.as_str(), r.base_role.as_str(), r.source.as_str()), ("all_repo_admin", "admin", "Predefined"));
         assert!(r.users.is_none() && r.teams.is_none(), "holders are unread until listed");
         assert_eq!(org_role(&json!({"name": "x", "base_role": null})).base_role, "");
+    }
+
+    #[test]
+    fn force_push_exemptions_keep_kind_and_name_only() {
+        let answer = |rule: Value| json!({"data": {"repository": {"ref": {"branchProtectionRule": rule}}}});
+        let list = force_push_exempt(&answer(json!({"allowsForcePushes": false, "bypassForcePushAllowances": {"nodes": [
+            {"actor": {"__typename": "User", "login": "kai_fictional", "email": "kai@example.com", "id": "U_1"}},
+            {"actor": {"__typename": "Team", "slug": "release", "name": "Release"}},
+            {"actor": {"__typename": "App", "slug": "deployer", "name": "Deployer"}},
+            {"actor": null}
+        ]}})))
+        .unwrap();
+        let pairs: Vec<(&str, &str)> = list.iter().map(|a| (a.kind.as_str(), a.name.as_str())).collect();
+        assert_eq!(pairs, [("User", "kai_fictional"), ("Team", "release"), ("App", "deployer"), ("", "")]);
+        assert!(!serde_json::to_string(&list).unwrap().contains("example.com"));
+
+        let empty = answer(json!({"allowsForcePushes": false, "bypassForcePushAllowances": {"nodes": []}}));
+        assert_eq!(force_push_exempt(&empty), Ok(vec![]));
+        // No rule, answers that disagree, or no list: not read, never an empty list.
+        assert!(force_push_exempt(&answer(Value::Null)).is_err());
+        assert!(force_push_exempt(&json!({"data": {"repository": {"ref": null}}})).is_err());
+        assert!(force_push_exempt(&answer(json!({"allowsForcePushes": true, "bypassForcePushAllowances": {"nodes": []}}))).is_err());
+        assert!(force_push_exempt(&answer(json!({"allowsForcePushes": false}))).is_err());
     }
 
     #[test]

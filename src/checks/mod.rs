@@ -474,6 +474,8 @@ pub(crate) const AREA_RENOVATE: &str = "Renovate configuration";
 pub(crate) const AREA_FORK_PRIVATE: &str = "Fork pull request settings";
 pub(crate) const AREA_FORK_APPROVAL: &str = "Fork pull request approval policy";
 pub(crate) const AREA_BYPASS: &str = "Ruleset bypass lists";
+/// Who a classic branch protection rule exempts from its force-push block (BP-004).
+pub(crate) const AREA_FORCE_PUSH_EXEMPT: &str = "Force-push exemptions";
 pub(crate) const AREA_ORG_FORK_PRIVATE: &str = "Organization fork pull request settings (private repositories)";
 pub(crate) const AREA_ORG_FORK_APPROVAL: &str = "Organization fork pull request approval policy";
 pub(crate) const AREA_ORG_RUNNERS: &str = "Organization self-hosted runners";
@@ -564,12 +566,15 @@ pub(crate) fn not_in_snapshot(snap: &Snapshot, r: &Repo) -> Vec<&'static str> {
     let actions = actions::actions_enabled(r);
     // SEC-011 only needs Renovate where there is no Dependabot configuration.
     let renovate = !(r.empty || r.fork || r.archived) && r.files.as_ref().is_some_and(|f| !f.dependabot_yml && f.renovate.is_none());
-    let bypass = r.ruleset_bypass.is_none() && repos::effective(r).is_some_and(|e| e.ruleset_bypass_unread);
+    let effective = repos::effective(r);
+    let bypass = r.ruleset_bypass.is_none() && effective.as_ref().is_some_and(|e| e.ruleset_bypass_unread);
+    let force_push = r.force_push_exempt.is_none() && effective.as_ref().is_some_and(|e| e.classic_exempt_unread);
     for (area, missing) in [
         (AREA_RENOVATE, renovate),
         (AREA_FORK_PRIVATE, actions && !r.is_public() && r.fork_pr_private.is_none()),
         (AREA_FORK_APPROVAL, actions && r.is_public() && r.fork_pr_approval.is_none()),
         (AREA_BYPASS, bypass),
+        (AREA_FORCE_PUSH_EXEMPT, force_push),
         (AREA_SELECTED_ACTIONS, actions && actions::allows_selected(r.actions_permissions.as_ref()) && r.selected_actions.is_none()),
     ] {
         if missing && recorded_gap(snap, area, &r.name).is_none() {

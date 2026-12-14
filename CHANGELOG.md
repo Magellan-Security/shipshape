@@ -99,6 +99,11 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   README links the same template, and the report's Coverage section links one when something
   could not be read for lack of a read permission. Only read permissions from a fixed list
   reach a link. Shipshape never sees or stores the token.
+- BP-004 also fails when force pushes are blocked but someone is exempt: the people, teams
+  and apps a classic branch protection rule lets force push (read over GraphQL, kind and name
+  only), or teams, apps and deploy keys a blocking ruleset lets bypass it at any time. Role-wide
+  bypass stays with BP-005. A list that could not be read leaves the repository unknown, with
+  a Coverage row.
 
 ### Security
 
