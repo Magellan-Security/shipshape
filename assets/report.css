@@ -335,6 +335,23 @@ footer details summary { cursor: pointer; }
   .top .when, .top .btn { order: 2; }
 }
 
+/* Phones, on screen only: five columns do not fit, so the table scrolled sideways with the
+   advisories out of view. Each action becomes a stacked row instead: the name across the top,
+   the short values two to a line with their column names above them (data-label; three to a
+   line would wrap "Pinned to a commit"), and the advisories across the bottom. The header stays as a row of sort buttons. The PDF keeps the
+   table. */
+@media screen and (max-width: 720px) {
+  #actions-inventory table, #actions-inventory tbody { display: block; }
+  #actions-inventory thead tr { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; padding: 10px 14px; }
+  #actions-inventory thead tr::before { content: "Sort by"; font-size: 12px; color: var(--muted); }
+  #actions-inventory thead th { padding: 0; border: 0; background: none; }
+  #actions-inventory tbody tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 16px; padding: 12px 14px; border-top: 1px solid var(--border); }
+  #actions-inventory td { display: block; padding: 0; border: 0; min-width: 0; }
+  #actions-inventory td.name, #actions-inventory td.detail { grid-column: 1 / -1; min-width: 0; max-width: none; }
+  #actions-inventory td[data-label]::before { content: attr(data-label); display: block; margin-bottom: 2px; font-size: 11px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); }
+  #actions-inventory td.detail > div + div { margin-top: 8px; }
+}
+
 /* Forced colours (Windows High Contrast) replace backgrounds and borders with system colours. */
 @media (forced-colors: active) {
   .dot { border: 1px solid CanvasText; }
@@ -374,6 +391,13 @@ footer details summary { cursor: pointer; }
   .finding .body > .wide:first-child + div, .finding .body > .wide:first-child + .wide { break-before: avoid; }
   .body > div { break-inside: avoid; }
   .incidents > li { break-inside: avoid; padding: 8px 0; }
+  /* The panel is as long as half a page, so keeping it whole (.card) moved it to the next page
+     and left a gap. It breaks between incidents instead; its title and note stay with the first
+     one, and each page's part keeps the card's border and padding. */
+  #incidents { break-inside: auto; box-decoration-break: clone; }
+  #incidents > h3, #incidents > p { break-after: avoid; }
+  .incidents summary { list-style: none; }
+  .incidents summary::-webkit-details-marker { display: none; }
   :root, :root[data-theme], :root:not([data-theme="light"]) {
     --bg: #fff; --surface: #fff; --surface-2: #f0f3f9; --ink: #0f1730; --ink-2: #414b68; --muted: #5d6783;
     --border: #dfe4ef; --accent: #2f4be0; --accent-ink: #2440c8; --accent-soft: #e8ecff;
