@@ -441,6 +441,9 @@ pub struct Repo {
     /// Who the classic protection rule exempts from its force-push block. Read only when that
     /// rule blocks force pushes; None when not read.
     pub force_push_exempt: Option<Vec<ForcePushActor>>,
+    /// How many more exemptions GitHub reported than `force_push_exempt` lists (it is read up
+    /// to 100).
+    pub force_push_exempt_more: u64,
     pub deploy_keys: Option<Vec<DeployKey>>,
     pub hooks: Option<Vec<Hook>>,
     pub outside_collaborators: Option<Vec<Collaborator>>,

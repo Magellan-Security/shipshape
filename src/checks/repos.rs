@@ -112,13 +112,17 @@ fn force_push_exempt(r: &Repo, classic_blocks: Option<bool>, rules: &[Value]) ->
         Some(false) => {}
         None => blocks.push(None),
         Some(true) => blocks.push(r.force_push_exempt.as_deref().map(|list| {
-            let names: Vec<String> = list
+            let mut names: Vec<String> = list
                 .iter()
                 .map(|a| match (a.kind.as_str(), plain_name(&a.name)) {
                     ("User" | "Team" | "App", name) if !name.is_empty() => format!("{} `{name}`", a.kind.to_lowercase()),
-                    _ => "an account GitHub did not name".into(),
+                    _ => "an exemption whose account GitHub did not return".into(),
                 })
                 .collect();
+            // GitHub's list is read up to 100; the rest are counted, not named.
+            if !names.is_empty() && r.force_push_exempt_more > 0 {
+                names.push(format!("{} more", r.force_push_exempt_more));
+            }
             (!names.is_empty()).then(|| format!("the branch protection rule exempts {}", and_list(&names)))
         })),
     }
@@ -147,7 +151,10 @@ fn force_push_exempt(r: &Repo, classic_blocks: Option<bool>, rules: &[Value]) ->
                 "Team" => format!("the team{id}"),
                 "Integration" => format!("the GitHub App{id}"),
                 "DeployKey" => "deploy keys".into(),
-                "RepositoryRole" => format!("the repository role{id}"),
+                // The base roles that can push (2, 4 and 5) are BP-005's. GitHub lists no other base
+                // role for bypass lists, so another ID is a custom role; one built on read or triage
+                // cannot push at all, so the detail names it as custom for the reader to check.
+                "RepositoryRole" => format!("the custom repository role{id}"),
                 "EnterpriseOwner" => "enterprise owners".into(),
                 other => format!("`{}`{id}", plain_name(other)),
             };
@@ -386,12 +393,37 @@ pub fn checks() -> Vec<Check> {
                 });
                 // Not in the snapshot and no gap recorded, for the classic rule's list or a blocking
                 // ruleset's bypass list: an older Shipshape wrote it.
-                let mut old = 0;
+                let (mut old, mut incomplete) = (0, 0);
                 for r in c.snap.repos.iter().filter(|r| r.active() && !r.empty && effective(r).is_some_and(|e| e.force_push_exempt_unread)) {
                     let missing = super::not_in_snapshot(c.snap, r);
                     if missing.contains(&super::AREA_FORCE_PUSH_EXEMPT) || missing.contains(&super::AREA_BYPASS) {
                         old += 1;
+                        continue;
                     }
+                    // GitHub answered, but incompletely (200) or with GraphQL errors (422): the
+                    // Coverage hint says to check by hand, so the note must not blame the token.
+                    let mut gaps = c
+                        .snap
+                        .gaps
+                        .iter()
+                        .filter(|g| g.repo == r.name && [super::AREA_FORCE_PUSH_EXEMPT, super::AREA_BYPASS].contains(&g.area.as_str()))
+                        .peekable();
+                    if gaps.peek().is_some()
+                        && gaps.all(|g| g.status == 200 || (g.status == 422 && g.area == super::AREA_FORCE_PUSH_EXEMPT))
+                    {
+                        incomplete += 1;
+                    }
+                }
+                if incomplete > 0 {
+                    let text = format!(
+                        "{} force pushes, but who is exempt was not read because GitHub's answer was incomplete or had errors. Check them by hand (see Coverage).",
+                        super::plural(incomplete, "default branch blocks", "default branches block")
+                    );
+                    out.note = if out.status == super::Status::Unknown && out.assessed == 0 && out.unknown == incomplete + old {
+                        text
+                    } else {
+                        format!("{} {text}", out.note).trim().to_string()
+                    };
                 }
                 super::add_not_in_snapshot_note(&mut out, old, "list of who is exempt from the force-push block");
                 out
@@ -779,9 +811,12 @@ mod tests {
             bp004(classic_blocking(Some(exempt), vec![])),
             (
                 Status::Fail,
-                "`main`: force pushes are blocked, but the branch protection rule exempts user `kai`, team `release`, app `deployer` and an account GitHub did not name".into()
+                "`main`: force pushes are blocked, but the branch protection rule exempts user `kai`, team `release`, app `deployer` and an exemption whose account GitHub did not return".into()
             )
         );
+        // A list cut at GitHub's first page says how many more there are.
+        let cut = Repo { force_push_exempt_more: 129, ..classic_blocking(Some(vec![actor("User", "kai")]), vec![]) };
+        assert_eq!(bp004(cut).1, "`main`: force pushes are blocked, but the branch protection rule exempts user `kai` and 129 more");
         // Not read: unknown, never a pass.
         assert_eq!(bp004(classic_blocking(None, vec![])).0, Status::Unknown);
         // Classic protection that allows force pushes to everyone needs no list.
@@ -808,6 +843,11 @@ mod tests {
             )
         );
         // Role-wide bypass is BP-005's, and a pull-request-only bypass is not a force push.
+        let custom = json!([{"actor_type": "RepositoryRole", "actor_id": 9001, "bypass_mode": "always"}]);
+        assert_eq!(
+            bp004(with(Some(vec![ruleset(7, Some(custom))]))).1,
+            "`main`: force pushes are blocked, but ruleset `protect-main` lets the custom repository role with ID 9001 bypass it at any time"
+        );
         let roles = json!([{"actor_type": "RepositoryRole", "actor_id": 5, "bypass_mode": "always"}, {"actor_type": "OrganizationAdmin", "actor_id": 1},
             {"actor_type": "Team", "actor_id": 12, "bypass_mode": "pull_request"}]);
         assert_eq!(bp004(with(Some(vec![ruleset(7, Some(roles))]))).0, Status::Pass);
@@ -867,6 +907,26 @@ mod tests {
         assert_eq!(f.status, Status::Unknown);
         assert!(!f.note.contains("in this snapshot"), "{}", f.note);
         assert!(!crate::checks::derived_gaps(&snap).iter().any(|g| g.area == crate::checks::AREA_FORCE_PUSH_EXEMPT));
+        assert!(f.note.contains("could not be read with this token"), "a refusal keeps the generic note: {}", f.note);
+    }
+
+    #[test]
+    fn bp004_unknown_from_an_incomplete_answer_does_not_blame_the_token() {
+        use crate::checks::Status;
+        let gap = |area: &str, status: u16| crate::model::Gap { area: area.into(), repo: "r".into(), status, ..Default::default() };
+        let bp4 = |gaps: Vec<crate::model::Gap>| {
+            let snap = crate::model::Snapshot { repos: vec![classic_blocking(None, vec![])], gaps, ..Default::default() };
+            crate::checks::run(&snap).findings.into_iter().find(|f| f.id == "BP-004").unwrap()
+        };
+        for status in [200, 422] {
+            let f = bp4(vec![gap(crate::checks::AREA_FORCE_PUSH_EXEMPT, status)]);
+            assert_eq!(f.status, Status::Unknown);
+            assert!(!f.note.contains("with this token"), "{status}: {}", f.note);
+            assert!(f.note.contains("1 default branch blocks force pushes, but who is exempt was not read"), "{status}: {}", f.note);
+        }
+        // A refused ruleset bypass list beside it: the token may be the cause after all.
+        let f = bp4(vec![gap(crate::checks::AREA_FORCE_PUSH_EXEMPT, 200), gap(crate::checks::AREA_BYPASS, 403)]);
+        assert!(!f.note.contains("who is exempt was not read"), "{}", f.note);
     }
 
     #[test]

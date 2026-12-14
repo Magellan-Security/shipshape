@@ -60,6 +60,7 @@ const FORCE_PUSH_QUERY: &str = r#"query($owner: String!, $name: String!, $ref: S
       branchProtectionRule {
         allowsForcePushes
         bypassForcePushAllowances(first: 100) {
+          totalCount
           nodes { actor { __typename ... on User { login } ... on Team { slug } ... on App { slug } } }
         }
       }
@@ -754,7 +755,10 @@ impl Collector<'_> {
                     let resp = self.gh.graphql(FORCE_PUSH_QUERY, vars);
                     r.force_push_exempt = if resp.ok() {
                         match force_push_exempt(&resp.data) {
-                            Ok(list) => Some(list),
+                            Ok((list, more)) => {
+                                r.force_push_exempt_more = more;
+                                Some(list)
+                            }
                             Err(why) => {
                                 self.gaps.lock().unwrap().push(Gap {
                                     area: crate::checks::AREA_FORCE_PUSH_EXEMPT.into(),
@@ -1147,8 +1151,9 @@ fn hook(v: &Value) -> Hook {
 }
 
 /// The actors exempt from the force-push block, from a `FORCE_PUSH_QUERY` answer: kind and name
-/// only. An error says why the answer does not settle it.
-fn force_push_exempt(data: &Value) -> Result<Vec<ForcePushActor>, &'static str> {
+/// only, and how many more GitHub has than the first page holds. An error says why the answer
+/// does not settle it.
+fn force_push_exempt(data: &Value) -> Result<(Vec<ForcePushActor>, u64), &'static str> {
     let rule = &data["data"]["repository"]["ref"]["branchProtectionRule"];
     if !rule.is_object() {
         return Err("GitHub returned no branch protection rule for the default branch over GraphQL, so who is exempt from its force-push block is not known.");
@@ -1159,10 +1164,10 @@ fn force_push_exempt(data: &Value) -> Result<Vec<ForcePushActor>, &'static str> 
             "GitHub's two answers about force pushes on the default branch disagree, so who is exempt from the block is not known.",
         );
     }
-    let nodes = rule["bypassForcePushAllowances"]["nodes"]
-        .as_array()
-        .ok_or("GitHub returned the branch protection rule without its list of who may force push.")?;
-    Ok(nodes
+    let allowances = &rule["bypassForcePushAllowances"];
+    let nodes =
+        allowances["nodes"].as_array().ok_or("GitHub returned the branch protection rule without its list of who may force push.")?;
+    let list: Vec<ForcePushActor> = nodes
         .iter()
         .map(|n| {
             let a = &n["actor"];
@@ -1170,11 +1175,17 @@ fn force_push_exempt(data: &Value) -> Result<Vec<ForcePushActor>, &'static str> 
             let name = if kind == "User" { s(a, "login") } else { s(a, "slug") };
             match kind.as_str() {
                 "User" | "Team" | "App" => ForcePushActor { kind, name },
-                // An actor GitHub would not show: someone is exempt, but not who.
+                // An exemption without its account: hidden from this token, or perhaps deleted.
                 _ => ForcePushActor::default(),
             }
         })
-        .collect())
+        .collect();
+    // Only exemptions without an account may be stale ones that let nobody push: not known.
+    if !list.is_empty() && list.iter().all(|a| a.kind.is_empty()) {
+        return Err("GitHub listed exemptions from the force-push block on the default branch without the accounts they belong to, so whether anyone is exempt is not known.");
+    }
+    let more = allowances["totalCount"].as_u64().unwrap_or(0).saturating_sub(list.len() as u64);
+    Ok((list, more))
 }
 
 /// A ruleset's id, name, source and bypass list. Only actor types, ids and modes are kept.
@@ -1530,19 +1541,29 @@ mod tests {
     #[test]
     fn force_push_exemptions_keep_kind_and_name_only() {
         let answer = |rule: Value| json!({"data": {"repository": {"ref": {"branchProtectionRule": rule}}}});
-        let list = force_push_exempt(&answer(json!({"allowsForcePushes": false, "bypassForcePushAllowances": {"nodes": [
-            {"actor": {"__typename": "User", "login": "kai_fictional", "email": "kai@example.com", "id": "U_1"}},
-            {"actor": {"__typename": "Team", "slug": "release", "name": "Release"}},
-            {"actor": {"__typename": "App", "slug": "deployer", "name": "Deployer"}},
-            {"actor": null}
-        ]}})))
-        .unwrap();
+        let (list, more) =
+            force_push_exempt(&answer(json!({"allowsForcePushes": false, "bypassForcePushAllowances": {"totalCount": 4, "nodes": [
+                {"actor": {"__typename": "User", "login": "kai_fictional", "email": "kai@example.com", "id": "U_1"}},
+                {"actor": {"__typename": "Team", "slug": "release", "name": "Release"}},
+                {"actor": {"__typename": "App", "slug": "deployer", "name": "Deployer"}},
+                {"actor": null}
+            ]}})))
+            .unwrap();
         let pairs: Vec<(&str, &str)> = list.iter().map(|a| (a.kind.as_str(), a.name.as_str())).collect();
         assert_eq!(pairs, [("User", "kai_fictional"), ("Team", "release"), ("App", "deployer"), ("", "")]);
+        assert_eq!(more, 0);
         assert!(!serde_json::to_string(&list).unwrap().contains("example.com"));
 
-        let empty = answer(json!({"allowsForcePushes": false, "bypassForcePushAllowances": {"nodes": []}}));
-        assert_eq!(force_push_exempt(&empty), Ok(vec![]));
+        let empty = answer(json!({"allowsForcePushes": false, "bypassForcePushAllowances": {"totalCount": 0, "nodes": []}}));
+        assert_eq!(force_push_exempt(&empty), Ok((vec![], 0)));
+        // More than the first page holds: how many more is kept.
+        let cut = answer(json!({"allowsForcePushes": false, "bypassForcePushAllowances": {"totalCount": 130, "nodes": [
+            {"actor": {"__typename": "User", "login": "kai_fictional"}}
+        ]}}));
+        assert_eq!(force_push_exempt(&cut).map(|(l, more)| (l.len(), more)), Ok((1, 129)));
+        // Only exemptions without an account (perhaps deleted ones): not known, never a failure.
+        let ghosts = answer(json!({"allowsForcePushes": false, "bypassForcePushAllowances": {"nodes": [{"actor": null}, {"actor": {}}]}}));
+        assert!(force_push_exempt(&ghosts).is_err());
         // No rule, answers that disagree, or no list: not read, never an empty list.
         assert!(force_push_exempt(&answer(Value::Null)).is_err());
         assert!(force_push_exempt(&json!({"data": {"repository": {"ref": null}}})).is_err());
