@@ -4,7 +4,7 @@
 
 mod access;
 mod actions;
-mod code;
+pub mod code;
 pub(crate) mod integrations;
 pub mod repos;
 
@@ -465,6 +465,10 @@ pub(crate) const AREA_ORG_ROLES: &str = "Organization roles";
 pub(crate) const AREA_ORG_ROLE_ASSIGNMENTS: &str = "Organization role assignments";
 pub(crate) const AREA_SELECTED_ACTIONS: &str = "Allowed actions list";
 pub(crate) const AREA_ORG_SELECTED_ACTIONS: &str = "Organization allowed actions list";
+/// Closed secret alerts from a push protection bypass (SEC-013).
+pub(crate) const AREA_BYPASSED_CLOSED: &str = "Secret scanning alerts (bypassed and closed)";
+/// Repositories whose security settings came back without the delegated bypass key (SEC-012).
+pub(crate) const AREA_DELEGATED_BYPASS: &str = "Delegated bypass setting";
 /// GitHub's advisory database for actions (ACT-017). No token permission reads it.
 pub(crate) const AREA_ACTION_ADVISORIES: &str = "Actions advisory database";
 /// Whether each action's repository is archived (ACT-018). One gap per action, named in the message.
@@ -571,6 +575,8 @@ pub(crate) fn org_not_in_snapshot(snap: &Snapshot) -> Vec<&'static str> {
         ),
         (AREA_RUNNER_GROUPS, groups),
         (AREA_ORG_ROLES, snap.org_roles.is_none()),
+        // The open alerts were read and this list was not: an older snapshot.
+        (AREA_BYPASSED_CLOSED, snap.bypassed_closed.is_none() && snap.secret_alerts.is_some()),
         (AREA_ACTION_ADVISORIES, supply && snap.action_advisories.is_none()),
         (AREA_ACTION_REPOS, supply && snap.action_repos.is_none()),
     ]
@@ -727,6 +733,23 @@ pub fn derived_gaps(snap: &Snapshot) -> Vec<Gap> {
                 ..Default::default()
             });
         }
+    }
+    // SEC-012 is unknown where push protection is on and GitHub left the setting out. No call
+    // failed, so the collector recorded nothing; without this row Coverage would not say why.
+    let unread = snap.repos.iter().filter(|r| code::delegated_bypass_unread(r)).count();
+    if unread > 0 && !has_gap(AREA_DELEGATED_BYPASS, "") {
+        out.push(Gap {
+            area: AREA_DELEGATED_BYPASS.into(),
+            repo: String::new(),
+            status: 200,
+            message: format!(
+                "GitHub returned the security settings of {} with push protection on, but without the delegated bypass setting, so SEC-012 could not assess {}. GitHub shows the setting to repository admins, organization owners and security managers; older GitHub Enterprise Server versions do not return it.",
+                plural(unread, "repository", "repositories"),
+                if unread == 1 { "it" } else { "them" }
+            ),
+            needed_scopes: String::new(),
+            ..Default::default()
+        });
     }
     if let Some((total, seen)) = private_repos_hidden(snap) {
         if !has_gap(AREA_PRIVATE, "") {

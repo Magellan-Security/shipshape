@@ -12,7 +12,7 @@ Shipshape has not had a release yet. This section describes what is on `main` to
 ### Added
 
 - `shipshape scan <org>`: a read-only audit of a GitHub organization through the GitHub API
-  (`GET` requests and GraphQL queries only), with 64 checks in seven areas:
+  (`GET` requests and GraphQL queries only), with 66 checks in seven areas:
   - Identity & access: two-factor requirement and members without it, base permission, owner
     count, outside collaborators with admin, stale invitations, people and teams who are admins
     of every repository or CI/CD admins through organization roles.
@@ -72,6 +72,11 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   through the release tag on that commit), and ACT-018 lists actions whose repository is
   archived. The report gains an Actions inventory: each action, where it is used, how it is
   pinned, whether it is archived and the advisories that name it.
+- Leaked secrets ranked by urgency: SEC-001 orders repositories by what GitHub reports about
+  their open secret alerts (active, publicly leaked, pushed past push protection, found in
+  several repositories) and shows it as tags. SEC-012 lists push protection that anyone with
+  write access can bypass, and SEC-013 lists secrets pushed past push protection and closed as
+  test values or false positives.
 
 ### Security
 

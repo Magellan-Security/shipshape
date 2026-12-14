@@ -718,7 +718,7 @@ fn findings(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta) {
                 write!(h, r###"<div class="group"><h3>{label} <span class="gcount num">{}</span></h3><div class="list">"###, list.len());
         }
         for f in list {
-            finding(h, f, for_pdf && matches!(f.status, Status::Fail | Status::Unknown), marks.as_ref(), meta.acceptance);
+            finding(h, f, snap, for_pdf && matches!(f.status, Status::Fail | Status::Unknown), marks.as_ref(), meta.acceptance);
         }
         h.push_str(if collapsed { "</div></details>\n" } else { "</div></div>\n" });
     }
@@ -726,7 +726,7 @@ fn findings(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta) {
     h.push('\n');
 }
 
-fn finding(h: &mut String, f: &Finding, open: bool, marks: Option<&Marks>, acceptance: Option<&Acceptance>) {
+fn finding(h: &mut String, f: &Finding, snap: &Snapshot, open: bool, marks: Option<&Marks>, acceptance: Option<&Acceptance>) {
     // New or worse since the baseline: the organization setting itself, or any affected item.
     let marked = marks.is_some_and(|m| {
         f.status == Status::Fail && (m.get(f.id, "", "").is_some() || f.items.iter().any(|i| m.get(f.id, &i.repo, &i.name).is_some()))
@@ -827,6 +827,13 @@ fn finding(h: &mut String, f: &Finding, open: bool, marks: Option<&Marks>, accep
                 note = accepted_note(d);
             } else if let Some(d) = acceptance.and_then(|a| a.expired_for(f.id, &i.repo, &i.name)) {
                 let _ = write!(tag, r###" <span class="tag expired">expired {}</span>"###, esc(d.expires.as_deref().unwrap_or_default()));
+            }
+            // SEC-001: what GitHub reports about the repository's open secrets, most urgent first.
+            if f.id == "SEC-001" {
+                let alerts = snap.secret_alerts.iter().flatten().filter(|a| a.repo == i.repo);
+                for (label, class) in crate::checks::code::Triage::of(alerts).tags() {
+                    let _ = write!(tag, r###" <span class="tag triage {}">{}</span>"###, esc(class), esc(label));
+                }
             }
             let _ = write!(
                 h,
@@ -1700,6 +1707,25 @@ mod tests {
             detail: String::new(),
             reason: String::new(),
         }
+    }
+
+    #[test]
+    fn secret_alert_triage_tags_only_what_github_reports() {
+        let mut snap = crate::demo::snapshot();
+        let html = render(&snap, &crate::checks::run(&snap), &Meta::default());
+        for (class, label) in
+            [("hot", "GitHub reports an active secret"), ("hot", "publicly leaked secret"), ("warn", "pushed past push protection")]
+        {
+            assert_eq!(html.matches(&format!(r#"<span class="tag triage {class}">{label}</span>"#)).count(), 1, "{label}");
+        }
+        assert!(!html.contains("found in several repositories</span>"));
+        // Unknown and inactive validity, or an older snapshot with none of the fields: no tags.
+        for a in snap.secret_alerts.iter_mut().flatten() {
+            a.validity = Some(if a.title.starts_with("Stripe") { "unknown" } else { "inactive" }.into());
+            (a.publicly_leaked, a.bypassed) = (None, None);
+        }
+        let html = render(&snap, &crate::checks::run(&snap), &Meta::default());
+        assert!(!html.contains("tag triage"));
     }
 
     #[test]

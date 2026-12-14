@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
-use crate::checks::{AREA_ORG_RUNNERS, AREA_RUNNER_GROUPS, AREA_RUNNER_GROUP_REPOS};
+use crate::checks::{AREA_BYPASSED_CLOSED, AREA_ORG_RUNNERS, AREA_RUNNER_GROUPS, AREA_RUNNER_GROUP_REPOS};
 use crate::dates;
 use crate::github::{GitHub, Resp};
 use crate::model::*;
@@ -362,6 +362,7 @@ pub fn collect(gh: &GitHub, org: &str, opts: &Options) -> Result<Snapshot> {
                     title: format!("{pkg}: {}", s(adv, "summary")),
                     created_at: s(a, "created_at"),
                     html_url: s(a, "html_url"),
+                    ..Default::default()
                 }
             })
             .collect()
@@ -370,13 +371,6 @@ pub fn collect(gh: &GitHub, org: &str, opts: &Options) -> Result<Snapshot> {
     // list leaves out generic patterns (private keys, connection strings,
     // passwords) unless they are asked for by name, so ask a second time.
     const GENERIC: &str = "http_basic_authentication_header,http_bearer_authentication_header,mongodb_connection_string,mysql_connection_url,openssh_private_key,pgp_private_key,postgres_connection_string,rsa_private_key,ec_private_key,generic_private_key,password";
-    let secret_alert = |a: &Value| Alert {
-        repo: s(&a["repository"], "name"),
-        severity: String::new(),
-        title: s(a, "secret_type_display_name"),
-        created_at: s(a, "created_at"),
-        html_url: s(a, "html_url"),
-    };
     let provider = c.list("", "Secret scanning alerts", &c.org_path("secret-scanning/alerts?state=open&hide_secret=true"), None);
     snap.secret_alerts = provider.and_then(|first| {
         let generic = c.list(
@@ -393,6 +387,16 @@ pub fn collect(gh: &GitHub, org: &str, opts: &Options) -> Result<Snapshot> {
         }
         Some(all)
     });
+    // Bypassing push protection as "used in tests" or "a false positive" opens no alert: GitHub
+    // records one already closed, which state=open does not list.
+    snap.bypassed_closed = c
+        .list(
+            "",
+            AREA_BYPASSED_CLOSED,
+            &c.org_path("secret-scanning/alerts?state=resolved&is_bypassed=true&resolution=used_in_tests,false_positive&hide_secret=true"),
+            None,
+        )
+        .map(|v| v.iter().filter_map(bypassed_closed).collect());
     snap.code_alerts = c.list("", "Code scanning alerts", &c.org_path("code-scanning/alerts?state=open"), None).map(|v| {
         v.iter()
             .map(|a| {
@@ -409,6 +413,7 @@ pub fn collect(gh: &GitHub, org: &str, opts: &Options) -> Result<Snapshot> {
                     title: if s(rule, "description").is_empty() { s(rule, "id") } else { s(rule, "description") },
                     created_at: s(a, "created_at"),
                     html_url: s(a, "html_url"),
+                    ..Default::default()
                 }
             })
             .collect()
@@ -426,6 +431,9 @@ pub fn collect(gh: &GitHub, org: &str, opts: &Options) -> Result<Snapshot> {
     let wanted = |name: &str| opts.only.is_empty() || opts.only.iter().any(|o| o.eq_ignore_ascii_case(name));
     // With --repo, organization-wide alert lists are narrowed to the same repositories.
     for list in [&mut snap.dependabot_alerts, &mut snap.secret_alerts, &mut snap.code_alerts].into_iter().flatten() {
+        list.retain(|a| wanted(&a.repo));
+    }
+    if let Some(list) = &mut snap.bypassed_closed {
         list.retain(|a| wanted(&a.repo));
     }
     for name in &opts.only {
@@ -1057,6 +1065,31 @@ fn installation(v: &Value) -> Installation {
     }
 }
 
+/// One open secret scanning alert. Fields are copied one by one, so nothing else GitHub sends
+/// is kept: not the secret, not who pushed or reviewed it, not any comment or location.
+fn secret_alert(a: &Value) -> Alert {
+    Alert {
+        repo: s(&a["repository"], "name"),
+        severity: String::new(),
+        title: s(a, "secret_type_display_name"),
+        created_at: s(a, "created_at"),
+        html_url: s(a, "html_url"),
+        bypassed: b(a, "push_protection_bypassed"),
+        validity: a["validity"].as_str().map(str::to_string),
+        publicly_leaked: b(a, "publicly_leaked"),
+        multi_repo: b(a, "multi_repo"),
+    }
+}
+
+/// A closed alert from a push protection bypass: where, how it was closed and when. Nothing else.
+/// The request filters with `is_bypassed=true`, but GitHub Enterprise Server 3.21 and earlier do
+/// not document that parameter, so the alert's own `push_protection_bypassed` decides.
+fn bypassed_closed(a: &Value) -> Option<BypassedClosed> {
+    let resolution = s(a, "resolution");
+    let kept = matches!(resolution.as_str(), "used_in_tests" | "false_positive") && b(a, "push_protection_bypassed") == Some(true);
+    kept.then(|| BypassedClosed { repo: s(&a["repository"], "name"), resolution, resolved_at: s(a, "resolved_at") })
+}
+
 fn hook(v: &Value) -> Hook {
     let config = &v["config"];
     let insecure = match &config["insecure_ssl"] {
@@ -1227,6 +1260,45 @@ mod tests {
         assert_eq!(h.target, "https://x.example");
         assert!(h.insecure_ssl && h.has_secret);
         assert_eq!(h.last_status, Some(500));
+    }
+
+    #[test]
+    fn secret_alert_never_keeps_the_secret_names_or_comments() {
+        let user = json!({"login": "pusher-login"});
+        let raw = json!({"repository": {"name": "web"}, "secret_type_display_name": "Stripe API Key",
+            "created_at": "2026-01-01T00:00:00Z", "html_url": "https://github.com/o/web/security/secret-scanning/1",
+            "secret": "sk_live_SECRETVALUE", "validity": "active", "publicly_leaked": true, "multi_repo": false,
+            "push_protection_bypassed": true, "push_protection_bypassed_at": "2026-01-01T00:00:00Z",
+            "push_protection_bypassed_by": user, "push_protection_bypass_request_reviewer": {"login": "reviewer-login"},
+            "push_protection_bypass_request_comment": "COMMENT-ONE", "push_protection_bypass_request_reviewer_comment": "COMMENT-TWO",
+            "resolution_comment": "COMMENT-THREE", "closure_request_comment": "COMMENT-FOUR", "resolved_by": user,
+            "first_location_detected": {"path": "config/LOCATION.env"}});
+        let a = secret_alert(&raw);
+        assert_eq!(
+            (a.validity.as_deref(), a.publicly_leaked, a.multi_repo, a.bypassed),
+            (Some("active"), Some(true), Some(false), Some(true))
+        );
+        let closed =
+            bypassed_closed(&json!({"resolution": "used_in_tests", "resolved_at": "2026-02-01T00:00:00Z", "repository": {"name": "web"},
+            "push_protection_bypassed": true, "secret": "sk_live_SECRETVALUE", "resolution_comment": "COMMENT-THREE", "push_protection_bypassed_by": user}))
+            .unwrap();
+        let snap = Snapshot { secret_alerts: Some(vec![a]), bypassed_closed: Some(vec![closed]), ..Default::default() };
+        let text = serde_json::to_string(&snap).unwrap();
+        for never in ["SECRETVALUE", "pusher-login", "reviewer-login", "COMMENT", "LOCATION"] {
+            assert!(!text.contains(never), "{never} kept: {text}");
+        }
+        // Unknown validity is kept as GitHub said it, and a missing field stays unknown.
+        assert_eq!(secret_alert(&json!({"validity": "unknown"})).validity.as_deref(), Some("unknown"));
+        assert_eq!(secret_alert(&json!({})).publicly_leaked, None);
+        // Only the two resolutions the check is about are kept.
+        assert!(bypassed_closed(&json!({"resolution": "revoked", "push_protection_bypassed": true})).is_none());
+        // A server that ignores `is_bypassed` (GitHub Enterprise Server 3.21 and earlier) returns
+        // alerts a reviewer closed that were never bypassed. They are not kept.
+        for bypassed in [json!(false), Value::Null] {
+            let a = json!({"resolution": "false_positive", "resolved_at": "2026-02-01T00:00:00Z",
+                "repository": {"name": "web"}, "push_protection_bypassed": bypassed});
+            assert!(bypassed_closed(&a).is_none(), "{a}");
+        }
     }
 
     #[test]

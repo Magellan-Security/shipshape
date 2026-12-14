@@ -66,6 +66,9 @@ pub struct Snapshot {
     pub code_security: Option<ProductUse>,
     pub dependabot_alerts: Option<Vec<Alert>>,
     pub secret_alerts: Option<Vec<Alert>>,
+    /// Closed secret alerts from a push protection bypass, resolved as used in tests or a false
+    /// positive. None when not read, and in snapshots written before this was read.
+    pub bypassed_closed: Option<Vec<BypassedClosed>>,
     pub code_alerts: Option<Vec<Alert>>,
     pub repos: Vec<Repo>,
     pub gaps: Vec<Gap>,
@@ -308,7 +311,8 @@ pub struct Environment {
     pub admins_can_bypass: bool,
 }
 
-/// One open alert. Secret values are never requested or stored.
+/// One open alert. Secret values are never requested or stored, and neither is who pushed
+/// a secret, who reviewed it or any comment.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Alert {
@@ -318,6 +322,26 @@ pub struct Alert {
     pub title: String,
     pub created_at: String,
     pub html_url: String,
+    /// Secret alerts only, from here down. None when GitHub did not say, and in older snapshots.
+    /// True when the secret was pushed past push protection.
+    pub bypassed: Option<bool>,
+    /// `active`, `inactive` or `unknown`, as GitHub reports it. GitHub checks validity
+    /// only for some token types, so `inactive` and `unknown` do not mean safe.
+    pub validity: Option<String>,
+    pub publicly_leaked: Option<bool>,
+    /// The same secret was also found in other repositories.
+    pub multi_repo: Option<bool>,
+}
+
+/// A secret pushed past push protection whose alert is now closed as used in tests or a false
+/// positive. Only these three fields are kept: no secret, no names, no comments.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BypassedClosed {
+    pub repo: String,
+    /// `used_in_tests` or `false_positive`.
+    pub resolution: String,
+    pub resolved_at: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
