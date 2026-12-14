@@ -1824,7 +1824,7 @@ mod tests {
         // A --sarif or --summary-md file inside the --out directory that the run creates.
         let sarif = out.join("shipshape.sarif");
         let summary = out.join("summary.md");
-        report(&["--sarif", sarif.to_str().unwrap(), "--summary-md", summary.to_str().unwrap()]).unwrap();
+        let _code = report(&["--sarif", sarif.to_str().unwrap(), "--summary-md", summary.to_str().unwrap()]).unwrap();
         assert!(sarif.is_file() && summary.is_file() && out.join("report.html").is_file());
     }
 
