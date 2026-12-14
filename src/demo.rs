@@ -49,6 +49,53 @@ jobs:
       - run: pnpm install && pnpm test
 "#;
 
+/// ACT-019: a pull request's artifact is unpacked over the checkout, then a script from it runs.
+const WF_PUBLISH_PREVIEW: &str = r#"name: Publish preview
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+permissions:
+  contents: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: preview
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - run: ./scripts/deploy.sh
+        env:
+          DEPLOY_TOKEN: ${{ secrets.PREVIEW_DEPLOY_TOKEN }}
+"#;
+
+/// The same handover done safely: unpacked under runner.temp and read as data.
+const WF_PREVIEW_REPORT: &str = r#"name: Preview report
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+permissions:
+  contents: read
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: preview
+          path: ${{ runner.temp }}/artifacts
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - run: |
+          number=$(cat "$RUNNER_TEMP/artifacts/pr-number")
+          [[ "$number" =~ ^[0-9]+$ ]] || exit 1
+          echo "Preview built for pull request $number"
+"#;
+
 fn wf_pinned() -> String {
     format!(
         "name: CI\non: [push, pull_request]\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{SHA} # v4.2.2\n      - run: make test\n"
@@ -178,7 +225,7 @@ pub fn snapshot() -> Snapshot {
                 ],
                 "runners": [{"name": "preview-runner", "os": "linux", "status": "online"}],
                 "environments": [{"name": "production", "required_reviewers": false, "wait_timer": false, "branch_policy": false, "admins_can_bypass": true}],
-                "workflows": [{"path": ".github/workflows/preview.yml", "text": WF_PR_TARGET}, {"path": ".github/workflows/ci.yml", "text": WF_CI_UNPINNED}],
+                "workflows": [{"path": ".github/workflows/preview.yml", "text": WF_PR_TARGET}, {"path": ".github/workflows/ci.yml", "text": WF_CI_UNPINNED}, {"path": ".github/workflows/publish-preview.yml", "text": WF_PUBLISH_PREVIEW}],
                 "files": {"codeowners": false, "security_md": false, "dependabot_yml": false, "renovate": false}, "fork_pr_approval": {"approval_policy": "first_time_contributors_new_to_github"}
             },
             {
@@ -208,7 +255,7 @@ pub fn snapshot() -> Snapshot {
                 "selected_actions": {"github_owned_allowed": true, "verified_allowed": false, "patterns_allowed": ["example-vendor/*"]},
                 "secrets": [], "runners": [],
                 "environments": [{"name": "production", "required_reviewers": true, "wait_timer": false, "branch_policy": true, "admins_can_bypass": false}],
-                "workflows": [{"path": ".github/workflows/ci.yml", "text": wf_pinned()}],
+                "workflows": [{"path": ".github/workflows/ci.yml", "text": wf_pinned()}, {"path": ".github/workflows/preview-report.yml", "text": WF_PREVIEW_REPORT}],
                 "files": {"codeowners": true, "security_md": false, "dependabot_yml": true, "renovate": false}, "fork_pr_private": {"run_workflows_from_fork_pull_requests": false, "send_write_tokens_to_workflows": false, "send_secrets_and_variables": false, "require_approval_for_fork_pr_workflows": false}
             },
             {
@@ -548,9 +595,17 @@ mod tests {
 
     /// Hosts the demo may name besides reserved ones: the API it says it read, the reference
     /// pages checks cite, and Magellan's site.
-    const LINK_HOSTS: &[&str] =
-        &["api.github.com", "docs.github.com", "securitylab.github.com", "docs.renovatebot.com", "www.magellansec.com"];
+    const LINK_HOSTS: &[&str] = &[
+        "api.github.com",
+        "docs.github.com",
+        "securitylab.github.com",
+        "codeql.github.com",
+        "docs.renovatebot.com",
+        "www.magellansec.com",
+    ];
     const REPOSITORY: &str = "https://github.com/Magellan-Security/shipshape";
+    /// GitHub's advisory database, which check references cite. `advisories` is not an account.
+    const ADVISORIES: &str = "https://github.com/advisories/GHSA-";
 
     /// Whether `host` is under a name reserved for examples by RFC 2606.
     fn reserved_host(host: &str) -> bool {
@@ -565,6 +620,10 @@ mod tests {
         // The repository itself, not a look-alike such as `.../shipshape-fork` or `.../shipshapeX`.
         if let Some(rest) = url.strip_prefix(REPOSITORY) {
             return !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        }
+        // As a link, or as the link text the report shows without the scheme.
+        if url.starts_with(ADVISORIES) || url.starts_with(ADVISORIES.trim_start_matches("https://")) {
+            return true;
         }
         let (secure, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
             (Some(rest), _) => (true, rest),
@@ -582,6 +641,8 @@ mod tests {
             "https://github.com/Magellan-Security/shipshape/blob/main/README.md",
             "https://github.example/acme_fictional",
             "http://jenkins.internal.example:8080",
+            "https://github.com/advisories/GHSA-cxww-7g56-2vh6",
+            "github.com/advisories/GHSA-cxww-7g56-2vh6",
         ] {
             assert!(allowed_link(ok), "{ok}");
         }
@@ -592,6 +653,7 @@ mod tests {
             "http://docs.github.com/x",
             "https://example.com.evil.net/",
             "github.com/someone",
+            "https://github.com/advisories-fork/x",
         ] {
             assert!(!allowed_link(bad), "{bad}");
         }
