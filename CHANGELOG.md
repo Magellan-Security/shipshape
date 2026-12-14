@@ -130,6 +130,36 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   repositories and the release tags of at most 100 pinned actions, listing the rest under
   Coverage.
 
+- Repositories the token could not see are no longer a pass. When the organization's count
+  says private or internal repositories are missing, or a classic token without `repo` may
+  have missed some, every per-repository check that covers them and the alert and webhook
+  checks (SEC-001, SEC-002, SEC-003, SEC-013, INT-005, INT-006) count them as not assessed
+  and say so. A pass on a small visible part becomes "could not be assessed", and a check with
+  nothing visible to look at is no longer "does not apply". ACT-014 counts hidden ones when
+  some private repositories are visible.
+- ACT-017: a moving short tag such as `@v1` or `@v1.2` is no longer cleared when an advisory
+  covers only later releases in its series (`>= 1.1.0`, `= 1.4.0`). Such a use is listed under
+  Coverage as not matched instead.
+- ACT-016: a runner group inherited from the enterprise that public repositories may use is
+  "could not be assessed" instead of a pass or "does not apply", as its runners are not in the
+  organization's list. The fix text says that limiting a group to selected workflows needs
+  GitHub Enterprise Cloud.
+- ORG-005: GitHub no longer returns the older per-feature switches for new repositories. With
+  the default security configurations read and none applying, the check fails as it should
+  instead of saying only owners can read the setting.
+- SEC-012 is tagged with what delegated bypass needs (GitHub Team or Enterprise Cloud with
+  GitHub Secret Protection), on public repositories of a Free organization too; SEC-012 and
+  SEC-013 say so in their fix text.
+- ACT-004 says on a repository with a workflow dependency lockfile that actions locked there
+  run the locked commit (Shipshape does not read the lockfile yet), and its fix mentions
+  `gh actions-lock`.
+- A collaborator without a role (IAM-007), a repository without a readable push or creation
+  date (HYG-001), code scanning alerts without a severity (SEC-003) and a webhook URL without a
+  scheme (INT-005) are counted as not assessed instead of passing or being left out.
+- Branch, deploy key, environment, secret and action names with a backtick can no longer end a
+  code span in a finding's detail. ACT-001 dates the `actions/checkout` refusal to June 2026
+  (v7, backported to v2 to v6 in July 2026).
+
 ### Security
 
 - Report files are written owner-only (`0700` directory, `0600` files).
