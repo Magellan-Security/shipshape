@@ -128,8 +128,8 @@ Keep a pull request to one change, explain what it does and why, and say how you
 change to the report is easier to review with a screenshot of the demo report.
 
 The [pull request template](.github/pull_request_template.md) lists what to confirm before you
-open one: the gate above, `docs/checks.md` regenerated if a check changed, nothing from a real
-organization, and a reason for any new crate.
+open one: the gate above, `docs/checks.md` and `docs/incidents.md` regenerated if a check or
+incident changed, nothing from a real organization, and a reason for any new crate.
 
 ## Licence
 
