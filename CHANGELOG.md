@@ -94,6 +94,9 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   token only the scan step sees, and with `baseline: last-passing` fails only on what is new or
   worse than in the last passing run. Uploads nothing in a public repository unless
   `allow-public` is set. Example in `examples/workflows/shipshape-weekly.yml`.
+- The action's `sarif` input writes a SARIF file and gives its path as the `sarif-file` output,
+  for a `github/codeql-action/upload-sarif` step in the workflow. The action uploads nothing
+  itself, and in a public repository writes no SARIF file unless `allow-public` is set.
 - Prefilled read-only token links: `shipshape token <org>` (offline) prints GitHub's link for a
   new fine-grained token with every read permission Shipshape uses and a 7-day expiry, the
   README links the same template, and the report's Coverage section links one when something
