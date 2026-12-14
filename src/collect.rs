@@ -582,6 +582,21 @@ fn files_from(node: &Value) -> Files {
         dependabot_yml: has(&["dep1", "dep2"]),
         renovate: Some(has(&["ren1", "ren2", "ren3", "ren4", "ren5", "ren6", "ren7", "ren8", "ren9", "ren10"])),
         actions_lock: Some(workflows.is_some_and(|w| w.iter().any(|e| s(e, "name").eq_ignore_ascii_case("actions.lock")))),
+        lockfile: None,
+    }
+}
+
+/// The workflow dependency lockfile in a `FILES_QUERY` answer: None when there is none, and why
+/// not when it could not be read. Only what [`crate::lockfile::parse`] keeps is kept.
+fn lockfile_from(node: &Value) -> Option<Result<ActionsLock, &'static str>> {
+    let entries = node["workflows"]["entries"].as_array()?;
+    let found: Vec<&Value> = entries.iter().filter(|e| s(e, "name").eq_ignore_ascii_case("actions.lock")).collect();
+    let file = found.iter().find(|e| s(e, "name") == "actions.lock" && s(e, "type") == "blob");
+    match file {
+        _ if found.is_empty() => None,
+        None => Some(Err("what is there is not a file named exactly `actions.lock`")),
+        Some(e) if e["object"]["isTruncated"].as_bool() != Some(false) => Some(Err("GitHub did not return it whole")),
+        Some(e) => Some(e["object"]["text"].as_str().ok_or("GitHub did not return it as text").and_then(crate::lockfile::parse)),
     }
 }
 
@@ -719,7 +734,19 @@ impl Collector<'_> {
         let node = &files.data["data"]["repository"];
         if files.ok() && node.is_object() {
             r.empty = node["isEmpty"].as_bool().unwrap_or(false);
-            r.files = Some(files_from(node));
+            let mut found = files_from(node);
+            match lockfile_from(node) {
+                Some(Ok(lock)) => found.lockfile = Some(lock),
+                Some(Err(why)) => self.gaps.lock().unwrap().push(Gap {
+                    area: crate::checks::AREA_LOCKFILE.into(),
+                    repo: name.clone(),
+                    status: 200,
+                    message: crate::checks::lockfile_unread(why),
+                    ..Default::default()
+                }),
+                None => {}
+            }
+            r.files = Some(found);
             let entries = node["workflows"]["entries"].as_array().cloned().unwrap_or_default();
             let files: Vec<&Value> = entries
                 .iter()
@@ -1594,6 +1621,30 @@ mod tests {
         assert_eq!(files_from(&json!({"workflows": null})).actions_lock, Some(false), "no workflows directory");
         let old: Files = serde_json::from_str(r#"{"codeowners": true}"#).unwrap();
         assert_eq!(old.actions_lock, None, "not looked for");
+    }
+
+    #[test]
+    fn lockfile_from_reads_the_lockfile_out_of_the_workflows_tree() {
+        let sha = "cccccccccccccccccccccccccccccccccccccccc";
+        let text = format!("version: v0.0.3\nworkflows:\n  .github/workflows/ci.yml:\n    - vendor_fictional/x@v1\ndependencies:\n  vendor_fictional/x@v1:\n    ref: v1\n    commit: sha1-{sha}\n    owner_id: 1\n    repo_id: 2\n");
+        let node = |entries: Value| json!({"workflows": {"entries": entries}});
+        let blob = |name: &str, object: Value| json!({"name": name, "type": "blob", "object": object});
+        let whole = blob("actions.lock", json!({"text": text, "isTruncated": false}));
+        let lock = lockfile_from(&node(json!([whole]))).unwrap().unwrap();
+        assert_eq!(lock.lookup(".github/workflows/ci.yml", "vendor_fictional/x", "v1"), crate::lockfile::Locked::Commit(sha));
+        assert!(lockfile_from(&node(json!([blob("ci.yml", json!({"text": "on: push"}))]))).is_none());
+        assert!(lockfile_from(&json!({"workflows": null})).is_none());
+        // Found, but not read: unknown, with a reason for Coverage.
+        for (name, entries) in [
+            ("cut short", json!([blob("actions.lock", json!({"text": text, "isTruncated": true}))])),
+            ("not text", json!([blob("actions.lock", json!({"text": null, "isTruncated": false}))])),
+            ("another letter case", json!([blob("Actions.lock", json!({"text": text, "isTruncated": false}))])),
+            ("a directory", json!([{"name": "actions.lock", "type": "tree", "object": {}}])),
+            ("not a lockfile", json!([blob("actions.lock", json!({"text": "<html>", "isTruncated": false}))])),
+        ] {
+            let why = lockfile_from(&node(entries)).unwrap().unwrap_err();
+            assert!(!why.is_empty() && !why.contains('<'), "{name}: {why}");
+        }
     }
 
     // Q5, Q22: a refused read becomes a Coverage gap with advice to widen the

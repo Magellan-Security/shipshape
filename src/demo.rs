@@ -17,6 +17,8 @@ use serde_json::json;
 use crate::model::Snapshot;
 
 const SHA: &str = "11bd71901bbe5b1630ceea73d27597364c9af683";
+/// The commit a fictional action's `v4` tag was locked to.
+const PNPM_SHA: &str = "8e2f4a6c0b1d3e5f7a9c2b4d6e8f0a1c3e5b7d9f";
 
 const WF_PR_TARGET: &str = r#"name: Preview
 on:
@@ -255,7 +257,11 @@ pub fn snapshot() -> Snapshot {
                 "actions_permissions": loose_actions, "actions_workflow": write_token,
                 "secrets": [], "runners": [], "environments": [],
                 "workflows": [{"path": ".github/workflows/ci.yml", "text": WF_CI_UNPINNED}],
-                "files": {"codeowners": false, "security_md": false, "dependabot_yml": true, "renovate": false}, "fork_pr_private": {"run_workflows_from_fork_pull_requests": true, "send_write_tokens_to_workflows": true, "send_secrets_and_variables": true, "require_approval_for_fork_pr_workflows": false}
+                // A workflow dependency lockfile locks the CI workflow's actions (ACT-004 lists only its image).
+                "files": {"codeowners": false, "security_md": false, "dependabot_yml": true, "renovate": false, "actions_lock": true, "lockfile": {
+                    "workflows": {".github/workflows/ci.yml": ["actions/checkout@v4", "some-vendor_fictional/setup-pnpm@v4"]},
+                    "commits": {"actions/checkout@v4": SHA, "some-vendor_fictional/setup-pnpm@v4": PNPM_SHA}
+                }}, "fork_pr_private": {"run_workflows_from_fork_pull_requests": true, "send_write_tokens_to_workflows": true, "send_secrets_and_variables": true, "require_approval_for_fork_pr_workflows": false}
             },
             {
                 "name": "infra", "full_name": "acme_fictional/infra", "html_url": format!("{hub}/infra"), "visibility": "private",
