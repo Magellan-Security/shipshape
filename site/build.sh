@@ -23,7 +23,11 @@ cp "$here/index.html" "$here/site.css" "$here/preview.png" "$out/"
 # of the report's own <title> line, so a shared link shows a card. Reports that
 # Shipshape writes for an organization are left as they are.
 awk -v head="$here/demo-head.html" '
-  !done && /^<title>/ { while ((getline line < head) > 0) print line; done = 1; next }
+  !done && /^<title>/ {
+    while ((r = (getline line < head)) > 0) print line
+    if (r < 0) { print "site/build.sh: cannot read " head > "/dev/stderr"; done = 1; exit 1 }
+    done = 1; next
+  }
   { print }
   END { if (!done) { print "site/build.sh: no <title> line in the demo report" > "/dev/stderr"; exit 1 } }
 ' "$render/report.html" > "$out/demo/index.html"
