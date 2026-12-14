@@ -355,6 +355,7 @@ steps:
 | `retention-days` | `30` | How long to keep both artifacts. |
 | `allow-public` | `false` | In a public repository, upload and summarise anyway. |
 | `summary` | `true` | Write the job summary. |
+| `sarif` | `false` | Also write a SARIF file for [GitHub code scanning](#github-code-scanning); the action never uploads it. |
 | `demo` | `false` | Use the fictional demo organization; needs no token. |
 | `github-token` | `github.token` | Used only to check visibility and to find and download the baseline. |
 
@@ -364,7 +365,8 @@ steps:
 | `new`, `worse`, `fixed` | Counts since the baseline; empty when there was no baseline. |
 | `exit-code`, `exit-reason` | Shipshape's exit status and `ok`, `error`, `fail-on`, `fail-on-unknown` or `usage`. |
 | `baseline-status` | `none`, `used` or `skipped:<reason>`. |
-| `report-dir` | The directory with `report.html`, `findings.json` and `findings.csv`. |
+| `report-dir` | The directory with `report.html`, `findings.json` and `findings.csv` (and `shipshape.sarif` with `sarif: true`). |
+| `sarif-file` | The path of the SARIF file; empty when `sarif` is false or no file was written. |
 
 The action fails the step with Shipshape's exit status after the summary and uploads.
 
@@ -393,34 +395,45 @@ access**:
   public repositories, but there the workflow logs, artifacts and alerts shown on pull requests
   are public (the list of alerts still needs write access).
 
+With `sarif: true`, the action writes the file and gives its path as the `sarif-file` output.
+Neither Shipshape nor the action uploads it: you add GitHub's upload step to your workflow, and
+the job that runs it needs `security-events: write` in your repository. Give that permission to
+that job only. The permissions set on a job are all its token gets, so list the others too:
+
 ```yaml
-permissions:
-  contents: read
-  security-events: write  # upload code scanning results
-  actions: read           # only needed in a private repository
-steps:
-  - name: Install Shipshape
-    run: >
-      cargo install --locked
-      --git https://github.com/Magellan-Security/shipshape --rev FULL_COMMIT_SHA
-  - name: Shipshape
-    env:
-      SHIPSHAPE_TOKEN: ${{ secrets.SHIPSHAPE_TOKEN }}
-    run: >
-      shipshape scan your-org --out shipshape-reports/latest
-      --baseline baseline/findings.json --fail-on high
-      --sarif shipshape.sarif
-  - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
-    if: always()  # --fail-on exits non-zero, which would skip the upload
-    with:
-      sarif_file: shipshape.sarif
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read           # the baseline; also needed by the upload in a private repository
+      security-events: write  # the upload step below, to this repository's code scanning
+    steps:
+      - uses: Magellan-Security/shipshape@FULL_COMMIT_SHA
+        id: shipshape
+        with:
+          organization: your-org
+          token: ${{ secrets.SHIPSHAPE_TOKEN }}
+          fail-on-new: high
+          sarif: true
+      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        # always(): a failing gate fails the Shipshape step, which would skip the upload.
+        if: always() && steps.shipshape.outputs.sarif-file != ''
+        with:
+          sarif_file: ${{ steps.shipshape.outputs.sarif-file }}
 ```
 
-The action above does not write SARIF yet, so these steps run the `shipshape` command
-directly: `FULL_COMMIT_SHA` is the commit to build, and `baseline/findings.json` is the
-`findings.json` of an earlier run, for example downloaded from that run's artifact. Shipshape
-stops with a usage error, and writes no SARIF, when a `--baseline` file does not exist, so leave
-`--baseline` out of the first run, or add it only when the file is there.
+In a public repository the action writes no SARIF file unless `allow-public` is true, so the
+output is empty and the upload is skipped. When the action finds a baseline, it passes it to
+Shipshape, which then keeps the results it could not confirm in the file. The same file is also
+in the report artifact. Read how the results appear, below, before the first upload: every
+result points at the workflow file that runs the action, and GitHub ignores the suppressions on
+accepted risks, so dismiss those alerts in GitHub as well.
+
+Outside the action, `shipshape scan your-org --sarif shipshape.sarif` writes the file, and the
+same upload step sends it. Shipshape stops with a usage error, and writes no SARIF, when a
+`--baseline` file does not exist, so leave `--baseline` out of the first run, or add it only
+when the file is there.
 
 How the results appear:
 
