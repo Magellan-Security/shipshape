@@ -28,7 +28,8 @@ In `findings.json`, `attack_paths` has `found` (each with `id`, `steps` and thei
 `assumes` and `breaks`), `not_assessed`, `limits`, `fix_first`, `rules` and `note`. A link has
 `sure: false` when it is not settled, and `fixes` lists the failing checks whose fix takes it away.
 Each entry in `breaks` is a set of checks that closes the path when all are fixed; a set of one is a
-fix credited on its own.
+fix credited on its own. The report shows the first few links and routes of each path;
+`findings.json` lists them all, which in a large organization can run to thousands of entries.
 
 ## PATH-001: A stranger's pull request reaches private repositories through a shared runner
 
@@ -47,7 +48,8 @@ run on the same machine.
 A job counts as GitHub-hosted only when `runs-on` is one standard label such as `ubuntu-latest`; a
 custom label, group, matrix or expression is not settled. Nor are a group shared by the enterprise
 (its runners are not listed), a group limited to selected workflows, or the private repositories a
-`selected` group allows. **Assumes:** the jobs go to the same machine (labels are not compared) and
+`selected` group allows. A runner that is in no runner group Shipshape read, and not ephemeral,
+is a way through step 2 that no fix closes. **Assumes:** the jobs go to the same machine (labels are not compared) and
 nothing outside GitHub wipes it.
 
 ## PATH-002: A stranger's comment or pull request changes the default branch
@@ -58,15 +60,18 @@ From anyone with a GitHub account to their own code on the default branch of a p
    in a workflow started by an issue, comment or discussion. Since 2 December 2026 GitHub blocks
    `pull_request_target` in public repositories unless an Actions policy allows it, and Shipshape
    does not read those policies, so a line reached only through it is not settled; nor is one behind
-   `workflow_run`, a condition, a label or a job that could not be told apart. ACT-001 already leaves
-   out checkouts that `actions/checkout` refuses.
+   `workflow_run`, a condition, a label or a job that could not be told apart, or an expression
+   Shipshape does not tie to an event (such as a wiki page name on `gollum`). ACT-001 already
+   leaves out checkouts that `actions/checkout` refuses.
 2. That job's token can change code: `write-all` (ACT-008), `contents: write`, or no `permissions:`
    where the default token can write (ACT-005). If the job also uses a secret, that may be a token
    that can push, so no token fix is credited.
 3. The default branch takes it without a review: no protection (BP-001), direct pushes (BP-002) or no
    approval required (BP-003), with nothing else that may stop a token, such as required checks,
    signatures or a rule type Shipshape does not know. An approval a workflow may give (ACT-006) or
-   that outlives new commits (BP-007) is not settled. GitHub Actions on a bypass list gets past all.
+   that outlives new commits (BP-007) is not settled. Code owners' review counts as one more
+   approval, not a guard: CODEOWNERS may leave files without an owner, and Shipshape reads only
+   whether the file exists. GitHub Actions on a bypass list gets past all.
 
 Branch protection is not credited as a fix: requiring one approval opens the ways round in step 3.
 **Assumes:** nothing else in the workflow keeps outsiders out, and where a pull request's code is
@@ -83,7 +88,8 @@ can read.
    admin through the base permission (IAM-006), or is an outside collaborator with write, maintain or
    admin (IAM-007).
 
-Requiring two-factor authentication, or each person turning it on, closes the path. Lowering the base
+Requiring two-factor authentication, or each person turning it on, closes the path. If members or
+outside collaborators without it could not be listed, only requiring it is credited. Lowering the base
 permission or a collaborator's role is not credited: write can still come through a team, which is
 not collected, and a collaborator lowered from admin to write can still push. A member with none of
 the access above is not assessed. **Assumes:** the password leaks, is reused or is phished; the
@@ -98,10 +104,13 @@ repositories listed. Looked for only where the base permission is below write.
 1. Every member can read the repository: the base permission is read, or it is internal.
 2. Members can fork private repositories (ORG-004).
 3. A pull request from a fork gets its secrets with no approval (ACT-014), and the organization's
-   setting does not override that. A privileged workflow that ACT-001 or ACT-002 lists is a way
-   round that is not settled.
+   setting does not override that. Not settled: a pull request from a fork that gets a write token
+   with no approval (it may push a branch that starts a workflow with secrets), and a privileged
+   workflow that ACT-001 or ACT-002 lists.
 4. There are secrets: repository secrets, or organization secrets that reach it (not on the Free
-   plan, where they do not reach private repositories).
+   plan, where they do not reach private repositories; if the plan could not be read, they are not
+   settled).
 
-Turning forking off is not credited: whether that removes existing forks is not settled.
+Turning forking off is not credited: whether forks made before that remain is not settled, so with
+forking off a route that ACT-014 still opens is listed as not fully assessed.
 **Assumes:** forking is not turned off in the repository itself.

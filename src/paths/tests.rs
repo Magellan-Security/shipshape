@@ -86,6 +86,75 @@ fn variants() -> Vec<(&'static str, Snapshot)> {
                 w.text = w.text.replace("runs-on: [self-hosted, linux]", "runs-on: build-farm");
             }),
         ),
+        (
+            "on a comment, read base",
+            demo_with(|s| {
+                on_comment(s);
+                read_base(s);
+            }),
+        ),
+        (
+            "a second public repository asks approval of first-time contributors",
+            demo_with(|s| {
+                let mut r = repo(s, "web-app").clone();
+                r.name = "docs-site".into();
+                r.workflows = Some(vec![]);
+                r.fork_pr_approval = Some(json!({"approval_policy": "first_time_contributors"}));
+                s.repos.push(r);
+            }),
+        ),
+        (
+            "a second open group whose runner may be kept",
+            demo_with(|s| {
+                s.runner_groups.as_mut().unwrap().push(RunnerGroup {
+                    id: 3,
+                    name: "gpu".into(),
+                    visibility: "all".into(),
+                    allows_public_repositories: Some(true),
+                    ..Default::default()
+                });
+                let mut r = s.org_runners.as_ref().unwrap()[0].clone();
+                (r.name, r.runner_group_id, r.ephemeral) = ("gpu-01".into(), Some(3), None);
+                s.org_runners.as_mut().unwrap().push(r);
+            }),
+        ),
+        (
+            "on a comment, the default token",
+            demo_with(|s| {
+                on_comment(s);
+                let w = &mut repo(s, "web-app").workflows.as_mut().unwrap()[0];
+                w.text = w.text.replace("permissions: write-all\n", "");
+            }),
+        ),
+        (
+            "on a comment, rulesets only",
+            demo_with(|s| {
+                on_comment(s);
+                let r = repo(s, "web-app");
+                r.protection_state = crate::model::Protection::Unprotected;
+                r.protection = None;
+                r.rules =
+                    Some(vec![json!({"type": "pull_request", "ruleset_id": 7, "parameters": {"required_approving_review_count": 0}})]);
+                r.ruleset_bypass = Some(vec![crate::model::RulesetBypass { id: 7, actors: Some(vec![]), ..Default::default() }]);
+            }),
+        ),
+        (
+            "internal, base none",
+            demo_with(|s| {
+                read_base(s);
+                s.org["default_repository_permission"] = json!("none");
+                repo(s, "api").visibility = "internal".into();
+            }),
+        ),
+        (
+            "read base, a repository secret only",
+            demo_with(|s| {
+                read_base(s);
+                s.org_secrets = Some(vec![]);
+                repo(s, "api").secrets = Some(vec![Secret { name: "DB".into(), ..Default::default() }]);
+            }),
+        ),
+        ("outside collaborators not listed", demo_with(|s| s.outside_two_factor_disabled = None)),
     ]
 }
 
@@ -113,9 +182,10 @@ fn remove_hits(snap: &mut Snapshot, audit: &Audit, id: &str) {
 fn apply_fix(snap: &mut Snapshot, audit: &Audit, check: &str) {
     match check {
         "IAM-001" => snap.org["two_factor_requirement_enabled"] = json!(true),
+        // Each person listed turns it on; people who could not be listed are not reached.
         "IAM-002" => {
-            snap.two_factor_disabled = Some(vec![]);
-            snap.outside_two_factor_disabled = Some(vec![]);
+            snap.two_factor_disabled.iter_mut().for_each(Vec::clear);
+            snap.outside_two_factor_disabled.iter_mut().for_each(Vec::clear);
         }
         "ACT-015" => {
             let all = json!({"approval_policy": "all_external_contributors"});
@@ -157,12 +227,63 @@ fn apply_fix(snap: &mut Snapshot, audit: &Audit, check: &str) {
     }
 }
 
+/// The changes someone may make for a check a path cites but does not offer as a fix: none is
+/// credited, so none may make the path go without a trace. Several where there is more than one
+/// way to make the check pass.
+fn cited_changes(snap: &Snapshot, check: &str, repo_name: &str) -> Vec<Snapshot> {
+    let with = |change: &dyn Fn(&mut Snapshot)| {
+        let mut s = snap.clone();
+        change(&mut s);
+        s
+    };
+    let protect = |approvals: u64, owners: bool| {
+        move |s: &mut Snapshot| {
+            let r = repo(s, repo_name);
+            r.protection_state = crate::model::Protection::Protected;
+            r.protection = Some(json!({"required_pull_request_reviews": {
+                "required_approving_review_count": approvals,
+                "dismiss_stale_reviews": false,
+                "require_code_owner_reviews": owners,
+            }}));
+            if owners {
+                r.files.get_or_insert_with(Default::default).codeowners = true;
+            }
+        }
+    };
+    match check {
+        "ORG-004" => vec![with(&|s| s.org["members_can_fork_private_repositories"] = json!(false))],
+        "IAM-006" => vec![with(&|s| s.org["default_repository_permission"] = json!("read"))],
+        "IAM-007" => vec![with(&|s| {
+            for c in s.repos.iter_mut().flat_map(|r| r.outside_collaborators.iter_mut().flatten()).filter(|c| c.role == "admin") {
+                c.role = "write".into();
+            }
+        })],
+        "IAM-010" => vec![with(&|s| s.org_roles.iter_mut().flatten().for_each(|r| r.users.iter_mut().for_each(Vec::clear)))],
+        "ACT-010" => vec![with(&|s| s.org_secrets.iter_mut().flatten().for_each(|x| x.visibility = "selected".into()))],
+        "ACT-006" => vec![with(&|s| {
+            repo(s, repo_name).actions_workflow.get_or_insert_with(|| json!({}))["can_approve_pull_request_reviews"] = json!(false)
+        })],
+        "BP-007" => vec![with(&|s| {
+            let r = repo(s, repo_name);
+            if let Some(p) = r.protection.as_mut() {
+                p["required_pull_request_reviews"]["dismiss_stale_reviews"] = json!(true);
+            }
+            for rule in r.rules.iter_mut().flatten().filter(|x| x["type"] == "pull_request") {
+                rule["parameters"]["dismiss_stale_reviews_on_push"] = json!(true);
+            }
+        })],
+        "BP-001" | "BP-002" | "BP-003" => vec![with(&protect(1, false)), with(&protect(0, true)), with(&protect(1, true))],
+        other => panic!("no change is modelled for {other}, which a path cites: add one here"),
+    }
+}
+
 /// The automated check of fix credit. For every path in every variant: applying a fix the path
 /// credits on its own (or a set it lists) makes it go, with nothing new left unsettled; applying
-/// any other single fix it offers leaves it found or moves it to not assessed, never away.
+/// any other single fix it offers, or a change for any check it cites, leaves it found or moves
+/// it to not assessed, never away.
 #[test]
 fn credited_fixes_close_their_paths_and_others_never_hide_them() {
-    let mut credited = 0;
+    let (mut credited, mut uncredited) = (0, 0);
     for (name, snap) in variants() {
         let audit = checks::run(&snap);
         let before = find(&snap, &audit);
@@ -202,9 +323,26 @@ fn credited_fixes_close_their_paths_and_others_never_hide_them() {
                     assert!(found || !left.is_empty(), "{name}: {} vanished after {set:?}, which it does not credit", p.id);
                 }
             }
+            let cited: BTreeSet<(&str, &str)> = p
+                .steps
+                .iter()
+                .flat_map(|s| &s.links)
+                .filter_map(|l| l.check.map(|c| (c, if l.repo.is_empty() { l.subject.as_str() } else { l.repo.as_str() })))
+                .filter(|(c, _)| !offered.contains(c))
+                .collect();
+            for (c, on) in cited {
+                for changed in cited_changes(&snap, c, on) {
+                    let after = run(&changed);
+                    let found = after.found.iter().any(|x| x.id == p.id);
+                    let left = after.not_assessed.iter().any(|x| x.id == p.id);
+                    assert!(found || left, "{name}: {} vanished after a change for {c} on {on}, which it cites but does not credit", p.id);
+                    uncredited += 1;
+                }
+            }
         }
     }
     assert!(credited >= 8, "the variants exercise too few credited fixes: {credited}");
+    assert!(uncredited >= 8, "the variants exercise too few cited checks: {uncredited}");
 }
 
 #[test]
@@ -309,6 +447,40 @@ fn a_stranger_can_change_the_default_branch() {
     });
     assert!(!ids(&approved).contains(&"PATH-002"));
     assert!(unread(&approved, "PATH-002").contains("still counts after new commits"));
+    // Code owners' review is an approval like any other, and covers only the files CODEOWNERS
+    // gives an owner, which Shipshape does not read: never a guard that makes the route go.
+    let owners = |approvals: u64, ruleset: bool| {
+        demo_with(|s| {
+            on_comment(s);
+            let r = repo(s, "web-app");
+            r.files.as_mut().unwrap().codeowners = true;
+            if ruleset {
+                r.protection_state = crate::model::Protection::Unprotected;
+                r.protection = None;
+                r.rules = Some(vec![json!({"type": "pull_request", "ruleset_id": 7, "parameters":
+                    {"required_approving_review_count": approvals, "require_code_owner_review": true}})]);
+                r.ruleset_bypass = Some(vec![crate::model::RulesetBypass { id: 7, actors: Some(vec![]), ..Default::default() }]);
+            } else {
+                let reviews = &mut r.protection.as_mut().unwrap()["required_pull_request_reviews"];
+                reviews["required_approving_review_count"] = json!(approvals);
+                reviews["require_code_owner_reviews"] = json!(true);
+            }
+        })
+    };
+    for ruleset in [false, true] {
+        let one = owners(1, ruleset);
+        assert!(!ids(&one).contains(&"PATH-002"));
+        assert!(unread(&one, "PATH-002").contains("still counts after new commits"), "{ruleset}: {}", unread(&one, "PATH-002"));
+        let none = owners(0, ruleset);
+        assert!(!ids(&none).contains(&"PATH-002"));
+        assert!(unread(&none, "PATH-002").contains("CODEOWNERS may not cover every file"), "{ruleset}: {}", unread(&none, "PATH-002"));
+    }
+    // Without a CODEOWNERS file the requirement asks for nothing.
+    let no_file = demo_with(|s| {
+        on_comment(s);
+        repo(s, "web-app").protection.as_mut().unwrap()["required_pull_request_reviews"]["require_code_owner_reviews"] = json!(true);
+    });
+    assert_eq!(fixes(&get(&no_file, "PATH-002")), ["ACT-001", "ACT-008"]);
     // GitHub Actions on a bypass list gets past everything.
     let bypass = demo_with(|s| {
         on_comment(s);
@@ -341,6 +513,15 @@ fn a_shared_runner_must_really_be_shared() {
     let first_time = demo_with(|s| repo(s, "web-app").fork_pr_approval = Some(json!({"approval_policy": "first_time_contributors"})));
     assert!(ids(&first_time).contains(&"PATH-001"));
     assert!(get(&first_time, "PATH-001").assumes.iter().any(|a| a.contains("one change merged")));
+    // A runner in a group Shipshape could not match may take jobs from public repositories, so
+    // closing the groups it read is not enough on its own.
+    let unmatched = demo_with(|s| {
+        let mut r = s.org_runners.as_ref().unwrap()[0].clone();
+        (r.name, r.runner_group_id) = ("mystery".into(), Some(77));
+        s.org_runners.as_mut().unwrap().push(r);
+    });
+    assert!(!fixes(&get(&unmatched, "PATH-001")).contains(&"ACT-016".to_string()));
+    assert!(unread(&unmatched, "PATH-001").contains("`mystery` could not be matched to a runner group"));
     // Ephemeral runners, a private-only group or no private repository on a self-hosted runner: no path.
     for change in [
         |s: &mut Snapshot| s.org_runners.as_mut().unwrap()[0].ephemeral = Some(true),
@@ -370,6 +551,10 @@ fn an_account_without_a_second_factor() {
     assert!(!ids(&demo_with(|s| s.org["two_factor_requirement_enabled"] = json!(true))).contains(&"PATH-003"));
     let unknown = demo_with(|s| s.two_factor_disabled = None);
     assert!(unread(&unknown, "PATH-003").contains("could not be listed"));
+    // Outside collaborators not listed: having each person listed turn it on does not reach them.
+    let outside = demo_with(|s| s.outside_two_factor_disabled = None);
+    assert_eq!(fixes(&get(&outside, "PATH-003")), ["IAM-001"]);
+    assert!(unread(&outside, "PATH-003").contains("Outside collaborators without a second factor could not be listed"));
     // An outside collaborator who can only read is no route; lowering an admin to write still is one.
     let reader = demo_with(|s| repo(s, "web-app").outside_collaborators.as_mut().unwrap()[0].role = "read".into());
     assert!(get(&reader, "PATH-003").routes.iter().all(|r| r[0] != "contractor_fictional"));
@@ -395,13 +580,36 @@ fn read_access_and_forks_of_private_repositories() {
         s.org_secrets = None;
     });
     assert!(!ids(&unknown).contains(&"PATH-004") && unread(&unknown, "PATH-004").contains("organization's secrets could not be read"));
-    // With write access a member needs no fork, and with forking off there is none.
+    // With write access a member needs no fork.
     assert!(!ids(&demo::snapshot()).contains(&"PATH-004"));
-    assert!(!ids(&demo_with(|s| {
+    // Forking turned off: forks made before may remain, so the route is not settled, never gone.
+    let no_forks = demo_with(|s| {
         read_base(s);
         s.org["members_can_fork_private_repositories"] = json!(false);
-    }))
-    .contains(&"PATH-004"));
+    });
+    assert!(!ids(&no_forks).contains(&"PATH-004"));
+    assert!(unread(&no_forks, "PATH-004").contains("whether forks made before that remain"), "{}", unread(&no_forks, "PATH-004"));
+    // The plan not read: an organization secret may not reach a private repository.
+    let no_plan = demo_with(|s| {
+        read_base(s);
+        s.org.as_object_mut().unwrap().remove("plan");
+    });
+    assert!(!ids(&no_plan).contains(&"PATH-004"));
+    assert!(unread(&no_plan, "PATH-004").contains("the plan could not be read"), "{}", unread(&no_plan, "PATH-004"));
+    // Secrets not sent, but a write token is, with no approval: it can push a branch that starts a
+    // workflow with secrets. Not settled, and closed by the change ACT-014 asks for.
+    let write = demo_with(|s| {
+        read_base(s);
+        repo(s, "api").fork_pr_private = Some(json!({"run_workflows_from_fork_pull_requests": true,
+            "send_write_tokens_to_workflows": true, "send_secrets_and_variables": false, "require_approval_for_fork_pr_workflows": false}));
+        s.org_fork_pr_private.as_mut().unwrap()["send_write_tokens_to_workflows"] = json!(true);
+    });
+    assert!(!ids(&write).contains(&"PATH-004"));
+    assert!(unread(&write, "PATH-004").contains("gets a token that can write"), "{}", unread(&write, "PATH-004"));
+    // The organization's setting caps the repository's.
+    let mut capped = write.clone();
+    capped.org_fork_pr_private.as_mut().unwrap()["send_write_tokens_to_workflows"] = json!(false);
+    assert!(unread(&capped, "PATH-004").is_empty());
 }
 
 #[test]
@@ -442,6 +650,114 @@ fn a_large_workflow_takes_linear_time() {
     let (small, large) = (timed(5_000), timed(20_000));
     assert!(large < small * 10 + std::time::Duration::from_secs(1), "250 KB took {small:?}, 1 MB took {large:?}");
     assert!(large.as_secs() < 60, "attack paths took {large:?} on a 1 MB workflow");
+}
+
+/// Unknown is neither a path nor its absence, field by field: a value nulled or left out, as an
+/// older Shipshape or a failed request leaves it, never makes a path or a not-assessed rule go
+/// without a trace. A repository that was not inspected is listed under limits instead.
+#[test]
+fn every_unread_field_leaves_a_trace() {
+    let bases = [
+        ("demo", demo::snapshot()),
+        ("on a comment", demo_with(on_comment)),
+        (
+            "on a comment, read base",
+            demo_with(|s| {
+                on_comment(s);
+                read_base(s);
+            }),
+        ),
+    ];
+    let (mut tried, mut gone) = (0, Vec::new());
+    for (name, snap) in bases {
+        let before = run(&snap);
+        let shown: BTreeSet<&str> = before.found.iter().map(|p| p.id).chain(before.not_assessed.iter().map(|x| x.id)).collect();
+        let value = serde_json::to_value(&snap).unwrap();
+        // The fields of the snapshot, the organization, and each repository, runner group and runner.
+        let mut fields: Vec<(String, String)> = Vec::new();
+        let mut members = |at: &str, v: &Value| {
+            for k in v.as_object().into_iter().flat_map(|m| m.keys()) {
+                fields.push((at.to_string(), k.clone()));
+            }
+        };
+        members("", &value);
+        members("/org", &value["org"]);
+        for list in ["repos", "runner_groups", "org_runners"] {
+            for (i, item) in value[list].as_array().into_iter().flatten().enumerate() {
+                members(&format!("/{list}/{i}"), item);
+            }
+        }
+        for (at, key) in fields {
+            // GitHub always gives a repository's visibility, and without it a public repository
+            // reads as private. A snapshot without its list of repositories has none to look at.
+            if (key == "visibility" && at.starts_with("/repos/")) || (at.is_empty() && key == "repos") {
+                continue;
+            }
+            for remove in [false, true] {
+                let mut v = value.clone();
+                let Some(m) = v.pointer_mut(&at).and_then(Value::as_object_mut) else { continue };
+                if remove {
+                    m.remove(&key);
+                } else {
+                    m.insert(key.clone(), Value::Null);
+                }
+                let Ok(changed) = serde_json::from_value::<Snapshot>(v) else { continue };
+                tried += 1;
+                let after = run(&changed);
+                let traced = |id: &str| {
+                    after.found.iter().any(|p| p.id == id)
+                        || after.not_assessed.iter().any(|x| x.id == id)
+                        || after.limits.len() > before.limits.len()
+                };
+                for id in shown.iter().filter(|id| !traced(id)) {
+                    gone.push(format!("{name}: {id} when {at}/{key} was {}", if remove { "left out" } else { "null" }));
+                }
+            }
+        }
+    }
+    assert!(gone.is_empty(), "went without a trace:\n{}", gone.join("\n"));
+    assert!(tried > 300, "too few fields tried: {tried}");
+}
+
+/// An expression this does not place on an event, in a workflow an outsider may be able to start,
+/// is not settled rather than left out.
+#[test]
+fn an_unplaced_expression_is_not_settled() {
+    let wiki = |on: &str| {
+        demo_with(|s| {
+            let w = &mut repo(s, "web-app").workflows.as_mut().unwrap()[0];
+            w.text = format!("name: Wiki\non: {on}\npermissions: write-all\njobs:\n  w:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo \"${{{{ github.event.pages[0].page_name }}}}\"\n");
+        })
+    };
+    let gollum = wiki("gollum");
+    assert_eq!(checks::run(&gollum).findings.iter().find(|f| f.id == "ACT-002").unwrap().status, Status::Fail);
+    assert!(!ids(&gollum).contains(&"PATH-002"));
+    assert!(unread(&gollum, "PATH-002").contains("does not know which events fill this expression"), "{}", unread(&gollum, "PATH-002"));
+    // On an event that gives an outsider no write token, it is no way in.
+    assert!(unread(&wiki("pull_request"), "PATH-002").is_empty());
+}
+
+/// Thousands of expressions on one line: every hit on it gives the same entry, so it is read once.
+#[test]
+fn a_long_workflow_line_takes_linear_time() {
+    let timed = |n: usize| {
+        let line = " \"${{ github.event.comment.body }}\"".repeat(n);
+        let text = format!("name: Big\non: issue_comment\npermissions: write-all\njobs:\n  big:\n    runs-on: [self-hosted, linux]\n    steps:\n      - run: echo{line}\n");
+        let snap = demo_with(|s| {
+            repo(s, "web-app")
+                .workflows
+                .as_mut()
+                .unwrap()
+                .push(crate::model::WorkflowFile { path: ".github/workflows/big.yml".into(), text })
+        });
+        let audit = checks::run(&snap);
+        let start = std::time::Instant::now();
+        let p = find(&snap, &audit);
+        assert!(p.found.iter().any(|p| p.id == "PATH-002"));
+        start.elapsed()
+    };
+    let (small, large) = (timed(2_000), timed(8_000));
+    assert!(large < small * 10 + std::time::Duration::from_secs(1), "{small:?} for 2,000 expressions, {large:?} for 8,000");
 }
 
 #[test]

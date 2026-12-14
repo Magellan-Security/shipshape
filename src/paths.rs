@@ -453,11 +453,18 @@ impl<'a> Cx<'a> {
         let index: HashMap<&str, usize> = analyses.iter().enumerate().map(|(n, (p, _))| (p.as_str(), n)).collect();
         // The expressions on each line, per file, built once: a file can have thousands.
         let mut exprs_at: HashMap<usize, HashMap<usize, Vec<&str>>> = HashMap::new();
+        // Every hit on a line gives the same entry, and one line can hold thousands of them.
+        let mut done: HashSet<(&str, usize, usize)> = HashSet::new();
         for check in ["ACT-001", "ACT-002"] {
             for hit in self.hits.get(&(check, r.name.as_str())).into_iter().flatten() {
                 let Some(&n) = index.get(hit.path.as_str()) else { continue };
+                if !done.insert((check, n, hit.line)) {
+                    continue;
+                }
                 let (path, a) = &analyses[n];
                 let file = files.get(n).and_then(Option::as_ref);
+                // An expression Shipshape does not place on an event, on a workflow it may start.
+                let mut unplaced = false;
                 let events: Vec<&str> = if check == "ACT-001" {
                     a.privileged_triggers.clone()
                 } else {
@@ -468,14 +475,27 @@ impl<'a> Cx<'a> {
                         }
                         m
                     });
-                    let exprs = at.get(&hit.line).into_iter().flatten();
-                    let mut ev: Vec<&str> = exprs.flat_map(|e| events_behind(e)).copied().collect();
+                    let mut ev: Vec<&str> = Vec::new();
+                    for e in at.get(&hit.line).into_iter().flatten() {
+                        match events_behind(e) {
+                            Some(list) => ev.extend(list),
+                            None => unplaced = true,
+                        }
+                    }
                     ev.sort_unstable();
                     ev.dedup();
                     ev.retain(|e| file.is_none_or(|f| f.has(e)));
+                    if !ev.is_empty() {
+                        unplaced = false;
+                    } else if unplaced {
+                        ev = file
+                            .map(|f| f.triggers.iter().map(String::as_str).filter(|t| !QUIET.contains(t)).collect())
+                            .unwrap_or_default();
+                        unplaced = !ev.is_empty() || file.is_none();
+                    }
                     ev
                 };
-                if events.is_empty() {
+                if events.is_empty() && !unplaced {
                     continue;
                 }
                 let job = file.and_then(|f| f.job_at(hit.line));
@@ -483,7 +503,9 @@ impl<'a> Cx<'a> {
                 let direct = events.iter().any(|e| matches!(*e, "issue_comment" | "issues" | "discussion" | "discussion_comment"));
                 let target = events.contains(&"pull_request_target");
                 let blocked = target && self.dotcom && r.is_public();
-                let why_not = if !direct && blocked {
+                let why_not = if unplaced {
+                    Some("Shipshape does not know which events fill this expression, or who can start them")
+                } else if !direct && blocked {
                     Some("GitHub blocks `pull_request_target` in public repositories unless an Actions policy allows it, and Shipshape does not read those policies")
                 } else if !direct && !target {
                     Some("whether an outsider can start it depends on the workflow run it follows")
@@ -497,8 +519,9 @@ impl<'a> Cx<'a> {
                 let short = plain_name(path.rsplit('/').next().unwrap_or(path));
                 let what =
                     if check == "ACT-001" { "checks out the pull request's code" } else { "puts text an outsider wrote into a script" };
-                let on: Vec<String> = events.iter().map(|e| format!("`{e}`")).collect();
-                let mut detail = format!("`{short}` line {} {what}, on {}", hit.line, on.join(", "));
+                let on: Vec<String> = events.iter().map(|e| format!("`{}`", plain_name(e))).collect();
+                let on = if on.is_empty() { "events that could not be read".to_string() } else { on.join(", ") };
+                let mut detail = format!("`{short}` line {} {what}, on {on}", hit.line);
                 if let Some(why) = why_not {
                     detail = format!("{detail}; {why}");
                 }
@@ -528,10 +551,11 @@ impl Link {
 }
 
 /// The events whose payload fills an expression with text an outsider wrote, in a run that has
-/// the repository's own access. An `env.` value could hold any of them.
-fn events_behind(expr: &str) -> &'static [&'static str] {
+/// the repository's own access. An `env.` value could hold any of them. None for an expression
+/// this does not place.
+fn events_behind(expr: &str) -> Option<&'static [&'static str]> {
     const ANY: &[&str] = &["discussion", "discussion_comment", "issue_comment", "issues", "pull_request_target", "workflow_run"];
-    if !expr.contains("github.") {
+    Some(if !expr.contains("github.") {
         ANY
     } else if expr.contains("workflow_run.") {
         &["workflow_run"]
@@ -543,11 +567,24 @@ fn events_behind(expr: &str) -> &'static [&'static str] {
         &["issue_comment", "issues"]
     } else if expr.contains("event.discussion.") {
         &["discussion", "discussion_comment"]
-    } else {
+    } else if expr.contains("event.changes.") {
+        // The old title or body of an edited issue, comment, discussion or pull request.
+        &["discussion", "discussion_comment", "issue_comment", "issues", "pull_request_target"]
+    } else if expr.contains("head_commit.") || expr.contains("event.commits") {
         // Commit messages and the like take a push, which takes write access.
         &[]
-    }
+    } else if expr.contains("event.review.") || expr.contains("event.review_comment.") {
+        // A review of a pull request from a fork runs with a read-only token and no secrets.
+        &[]
+    } else {
+        return None;
+    })
 }
+
+/// Events whose runs give an outsider no write token and no secrets, or that only someone with
+/// write access can start.
+const QUIET: &[&str] =
+    &["pull_request", "pull_request_review", "pull_request_review_comment", "push", "schedule", "workflow_dispatch", "merge_group"];
 
 const DOC_HARDEN: &str =
     "https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions";
@@ -648,7 +685,7 @@ pub fn rules() -> Vec<Rule> {
             ],
             assumes: &["Forking is not turned off in the repository itself. Shipshape reads only the organization's setting.", POLICIES],
             how: &[
-                ("ACT-014", "Untick Send secrets and variables to workflows from pull requests and keep Require approval for fork pull request workflows ticked, in the repositories listed and in the organization's settings."),
+                ("ACT-014", "Untick Send write tokens to workflows from pull requests and Send secrets and variables to workflows from pull requests, and keep Require approval for fork pull request workflows ticked, in the repositories listed and in the organization's settings."),
                 ("ACT-001", FIX_CHECKOUT),
                 ("ACT-002", FIX_INJECTION),
             ],
@@ -675,11 +712,34 @@ fn shared_runner(cx: &Cx, out: &mut Out) {
         out.unread("The organization's runner groups could not be read", "");
         return;
     };
-    if runners.iter().any(|r| r.runner_group_id.is_none_or(|id| !groups.iter().any(|g| g.id == id))) {
-        out.unread("Some organization runners could not be matched to a runner group", "");
-    }
     let victim_names: Vec<String> = victims.iter().map(|l| l.subject.clone()).collect();
     let victim_names = names(&victim_names).replace('`', "");
+    // The first step depends only on the public repository: work it out once, when a group needs it.
+    let mut firsts: Vec<Option<Vec<Link>>> = vec![None; public.len()];
+    let mut first = |i: usize, out: &mut Out| firsts[i].get_or_insert_with(|| stranger_runs(cx, public[i], out)).clone();
+    // A runner in no group Shipshape read may be in one open to public repositories and every
+    // private one. No fix it checks for closes that.
+    let unmatched: Vec<String> = runners
+        .iter()
+        .filter(|r| r.runner_group_id.is_none_or(|id| !groups.iter().any(|g| g.id == id)) && r.ephemeral != Some(true))
+        .map(|r| plain_name(&r.name))
+        .collect();
+    if !unmatched.is_empty() {
+        let second = cx
+            .note(
+                "Runners",
+                format!(
+                    "{} could not be matched to a runner group, which may take jobs from public repositories, and may be kept between jobs",
+                    names(&unmatched)
+                ),
+            )
+            .unsure();
+        for (i, p) in public.iter().enumerate() {
+            let through = vec![plain_name(&p.name), "a runner group that could not be matched".into(), victim_names.clone()];
+            let steps = vec![first(i, out), vec![second.clone()], victims.clone()];
+            out.routes.push(Route { through, steps });
+        }
+    }
     for g in groups.iter().filter(|g| g.visibility != "private" && g.allows_public() != Some(false)) {
         let name = plain_name(&g.name);
         let subject = format!("Runner group {name}");
@@ -718,7 +778,7 @@ fn shared_runner(cx: &Cx, out: &mut Out) {
         } else {
             vec![cx.note(&subject, "which private repositories may use it is not collected").unsure()]
         };
-        for &p in &public {
+        for (i, &p) in public.iter().enumerate() {
             let open = match (g.visibility.as_str(), &g.public_repositories) {
                 ("all", _) => Tri::Yes,
                 ("selected", Some(list)) if list.iter().any(|n| n.eq_ignore_ascii_case(&p.name)) => Tri::Yes,
@@ -728,7 +788,7 @@ fn shared_runner(cx: &Cx, out: &mut Out) {
             if open == Tri::No {
                 continue;
             }
-            let first = stranger_runs(cx, p, out);
+            let first = first(i, out);
             let second = second.iter().cloned().map(|l| if open == Tri::Yes { l } else { l.unsure() }).collect();
             let through = vec![plain_name(&p.name), format!("runner group {name}"), victim_names.clone()];
             out.routes.push(Route { through, steps: vec![first, second, third.clone()] });
@@ -896,19 +956,19 @@ fn branch_takes(cx: &Cx, r: &Repo) -> Vec<Link> {
     let p = r.protection.as_ref().unwrap_or(&Value::Null);
     let kinds: Vec<&str> = rules.iter().map(|x| x["type"].as_str().unwrap_or("")).collect();
     let has = |k: &str| kinds.contains(&k);
-    let codeowners = r.files.as_ref().map(|f| f.codeowners);
+    // Code owners must review only the files CODEOWNERS gives an owner, and Shipshape reads only
+    // whether the file exists. Without the file the requirement asks for nothing.
+    let owners = e.code_owner_review && r.files.as_ref().is_none_or(|f| f.codeowners);
     // A workflow's token gets past none of these; a bypass list is judged below.
     let hard = has("update")
         || p["lock_branch"]["enabled"].as_bool() == Some(true)
-        || (p["restrictions"].is_object() && p["restrictions"]["apps"].as_array().is_none_or(Vec::is_empty))
-        || (e.code_owner_review && codeowners == Some(true));
+        || (p["restrictions"].is_object() && p["restrictions"]["apps"].as_array().is_none_or(Vec::is_empty));
     // These may stop it or not: a token can often meet a required check or sign a commit.
     const KNOWN: &[&str] = &["pull_request", "non_fast_forward", "deletion", "creation", "required_linear_history", "update"];
     let soft = e.status_checks
         || kinds.iter().any(|k| !KNOWN.contains(k))
         || p["required_signatures"]["enabled"].as_bool() == Some(true)
-        || p["restrictions"].is_object()
-        || (e.code_owner_review && codeowners.is_none());
+        || p["restrictions"].is_object();
     let mut out = Vec::new();
     let open = |check: &'static str, detail: String, sure: bool| {
         if sure {
@@ -924,18 +984,25 @@ fn branch_takes(cx: &Cx, r: &Repo) -> Vec<Link> {
         // Nothing but a bypass gets past.
     } else if !e.pull_request {
         out.push(open("BP-002", format!("`{branch}` takes direct pushes, so the token can push to it"), !soft));
-    } else if e.approvals == 0 {
+    } else if e.approvals == 0 && !owners {
         out.push(open(
             "BP-003",
             format!("`{branch}` takes pull requests nobody approved, so the token can merge the stranger's own"),
             !soft,
         ));
     } else {
-        let can_approve = r.actions_workflow.as_ref().and_then(|w| b(w, "can_approve_pull_request_reviews"));
-        if can_approve != Some(false) {
-            let detail = "a workflow may be able to approve the pull request itself; whether GitHub counts that approval is not settled";
-            out.push(cx.repo_link("ACT-006", r, detail, &[]).unsure());
+        if e.approvals == 0 {
+            let detail = format!("`{branch}` asks only for code owners' review; CODEOWNERS may not cover every file, and Shipshape does not read its contents");
+            out.push(cx.repo_link("BP-003", r, detail, &[]).unsure());
+        } else {
+            let can_approve = r.actions_workflow.as_ref().and_then(|w| b(w, "can_approve_pull_request_reviews"));
+            if can_approve != Some(false) {
+                let detail =
+                    "a workflow may be able to approve the pull request itself; whether GitHub counts that approval is not settled";
+                out.push(cx.repo_link("ACT-006", r, detail, &[]).unsure());
+            }
         }
+        // A code owner's approval goes stale the same way.
         if !e.dismiss_stale && !e.last_push_approval {
             out.push(cx.repo_link("BP-007", r, "an approval given to an earlier version still counts after new commits", &[]).unsure());
         }
@@ -986,8 +1053,15 @@ fn no_second_factor(cx: &Cx, out: &mut Out) {
             &["IAM-001", "IAM-002"],
         )]
     };
+    // People who could not be listed: only requiring a second factor reaches them.
+    let unlisted = |who: &str| {
+        let detail = format!("{who} without a second factor could not be listed, and the organization does not require one");
+        let first = cx.link("IAM-001", "", "", who, detail, &["IAM-001"]).unsure();
+        let second = cx.note(who, "may have write access").unsure();
+        Route { through: vec![who.to_lowercase(), "repositories they may write to".into()], steps: vec![vec![first], vec![second]] }
+    };
     match cx.snap.two_factor_disabled.as_deref() {
-        None => out.unread("Members without two-factor authentication could not be listed", ""),
+        None => out.routes.push(unlisted("Members")),
         Some(list) => {
             for login in list {
                 let (access, what) = member_access(cx, login);
@@ -996,7 +1070,7 @@ fn no_second_factor(cx: &Cx, out: &mut Out) {
         }
     }
     match cx.snap.outside_two_factor_disabled.as_deref() {
-        None => out.unread("Outside collaborators without two-factor authentication could not be listed", ""),
+        None => out.routes.push(unlisted("Outside collaborators")),
         Some(list) => {
             for login in list {
                 let (access, repos) = collaborator_access(cx, login);
@@ -1090,7 +1164,7 @@ fn fork_of_private(cx: &Cx, out: &mut Out) {
     let base = cx.base();
     let forking = cx.ctx.org_bool("members_can_fork_private_repositories");
     // With write access a member needs no fork.
-    if matches!(base, Some("write" | "admin")) || forking == Some(false) {
+    if matches!(base, Some("write" | "admin")) {
         return;
     }
     for r in cx.live().filter(|r| !r.is_public()) {
@@ -1106,7 +1180,11 @@ fn fork_of_private(cx: &Cx, out: &mut Out) {
         };
         let second = match forking {
             Some(true) => cx.link("ORG-004", "", "", "Forking", "members can fork private repositories", &[]),
-            _ => cx.note("Forking", "whether members can fork private repositories could not be read").unsure(),
+            // Not credited as a fix: GitHub does not say what happens to forks made before.
+            Some(false) => cx
+                .note("Forking", "is turned off for the organization; whether forks made before that remain and can still open pull requests is not settled")
+                .unsure(),
+            None => cx.note("Forking", "whether members can fork private repositories could not be read").unsure(),
         };
         let mut third = fork_gets_secrets(cx, r);
         // A privileged workflow may run a fork's code with the secrets too, whatever the settings.
@@ -1132,28 +1210,48 @@ fn fork_of_private(cx: &Cx, out: &mut Out) {
 fn fork_gets_secrets(cx: &Cx, r: &Repo) -> Vec<Link> {
     const RUN: &str = "run_workflows_from_fork_pull_requests";
     const SECRETS: &str = "send_secrets_and_variables";
+    const WRITE: &str = "send_write_tokens_to_workflows";
     const APPROVAL: &str = "require_approval_for_fork_pr_workflows";
     let org = |k: &str| cx.snap.org_fork_pr_private.as_ref().and_then(|v| b(v, k));
-    if org(RUN) == Some(false) || org(SECRETS) == Some(false) {
+    if org(RUN) == Some(false) {
         return vec![];
     }
     let unread = || vec![cx.note(&r.name, "what workflows from fork pull requests are given could not be read").unsure()];
     let Some(v) = r.fork_pr_private.as_ref() else { return unread() };
-    match (b(v, RUN), b(v, SECRETS), b(v, APPROVAL)) {
-        (Some(false), _, _) | (_, Some(false), _) | (_, _, Some(true)) => vec![],
-        (Some(true), Some(true), Some(false)) => {
+    let (run, approval) = (b(v, RUN), b(v, APPROVAL));
+    if run == Some(false) || approval == Some(true) {
+        return vec![];
+    }
+    if run.is_none() || approval.is_none() {
+        return unread();
+    }
+    // Whether the organization asking for approval binds a repository that does not is not documented.
+    let settled = org(RUN) == Some(true) && org(APPROVAL) == Some(false);
+    let mut out = Vec::new();
+    match (b(v, SECRETS), org(SECRETS)) {
+        (Some(false), _) | (_, Some(false)) => {}
+        (Some(true), org_secrets) => {
             let detail = "a pull request from a fork gets the repository's secrets, and no approval is required";
             let l = cx.repo_link("ACT-014", r, detail, &["ACT-014"]);
-            // Whether the organization asking for approval binds a repository that does not is not documented.
-            if org(RUN) == Some(true) && org(SECRETS) == Some(true) && org(APPROVAL) == Some(false) {
-                vec![l]
+            out.push(if settled && org_secrets == Some(true) {
+                l
             } else {
-                vec![Link { detail: format!("{detail}; the organization's setting, which can override it, could not be settled"), ..l }
-                    .unsure()]
-            }
+                Link { detail: format!("{detail}; the organization's setting, which can override it, could not be settled"), ..l }.unsure()
+            });
         }
-        _ => unread(),
+        (None, _) => return unread(),
     }
+    // A write token can push a branch, and a push can start a workflow that uses secrets.
+    match (b(v, WRITE), org(WRITE)) {
+        (Some(false), _) | (_, Some(false)) => {}
+        (Some(true), _) => {
+            let detail = "a pull request from a fork gets a token that can write, and no approval is required; it may push a branch that starts a workflow with secrets, which Shipshape does not follow";
+            out.push(cx.repo_link("ACT-014", r, detail, &["ACT-014"]).unsure());
+        }
+        _ if out.is_empty() => return unread(),
+        _ => {}
+    }
+    out
 }
 
 /// The secrets a workflow in this repository can read. Empty when it surely has none.
@@ -1168,13 +1266,25 @@ fn secrets(cx: &Cx, r: &Repo) -> Vec<Link> {
         }
     }
     // On the Free plan organization secrets do not reach private repositories.
-    if cx.ctx.plan() != Some("free") || r.is_public() {
+    let plan = cx.ctx.plan();
+    if plan != Some("free") || r.is_public() {
         match cx.snap.org_secrets.as_deref() {
             None => out.push(cx.note(&r.name, "the organization's secrets could not be read").unsure()),
             Some(list) => {
                 for x in list {
                     let name = plain_name(&x.name);
                     match x.visibility.as_str() {
+                        "all" | "private" if plan.is_none() && !r.is_public() => out.push(
+                            cx.link(
+                                "ACT-010",
+                                "",
+                                &x.name,
+                                &r.name,
+                                format!("can use the organization secret `{name}` unless the organization is on the Free plan; the plan could not be read"),
+                                &[],
+                            )
+                            .unsure(),
+                        ),
                         "all" | "private" => {
                             out.push(cx.link("ACT-010", "", &x.name, &r.name, format!("can use the organization secret `{name}`"), &[]))
                         }

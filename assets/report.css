@@ -168,6 +168,9 @@ a.tile:hover { border-color: var(--accent); text-decoration: none; }
 .first .n { font-size: 13px; color: var(--muted); white-space: nowrap; }
 .first li.more { display: block; padding-top: 10px; }
 .first li.more a { font-weight: 600; color: var(--accent-ink); }
+.first .n a { color: var(--accent-ink); font-weight: 600; }
+.first .what { min-width: 0; overflow-wrap: anywhere; }
+.stack > .card.paths-first > h3 { padding: 0; }
 .areas { display: flex; flex-direction: column; gap: 12px; }
 .area { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; align-items: center; color: var(--ink); }
 .area:hover { text-decoration: none; }
@@ -330,7 +333,7 @@ footer details summary { cursor: pointer; }
   .body { grid-template-columns: minmax(0, 1fr); }
   .first li { grid-template-columns: auto minmax(0, 1fr); row-gap: 4px; }
   .first .pill { min-width: 0; }
-  .first a { grid-column: 1 / -1; grid-row: 2; }
+  .first a, .first .what { grid-column: 1 / -1; grid-row: 2; }
   .first .n { grid-column: 2; grid-row: 1; text-align: right; white-space: normal; }
   #since .pill { min-width: 0; }
   .finding .title .tag.plan { white-space: normal; display: inline; }

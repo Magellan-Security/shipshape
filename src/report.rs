@@ -713,12 +713,12 @@ fn attack_paths(h: &mut String, paths: &Paths, meta: &Meta) {
         note = esc(paths.note),
     );
     if !paths.fix_first.is_empty() {
-        h.push_str(r###"<div class="card panel"><h3>Fix first for paths</h3><ol class="first">"###);
+        h.push_str(r###"<div class="card panel paths-first"><h3>Fix first for paths</h3><ol class="first">"###);
         for f in &paths.fix_first {
             let closes: Vec<String> = f.closes.iter().map(|p| path_link(p)).collect();
             let _ = write!(
                 h,
-                r###"<li>{pill}<span><a href="#f-{id}" data-open="f-{id}">{title}</a><span class="under">{how}</span></span><span class="n">closes {closes}</span></li>"###,
+                r###"<li>{pill}<span class="what"><a href="#f-{id}" data-open="f-{id}">{title}</a><span class="under">{how}</span></span><span class="n">closes {closes}</span></li>"###,
                 pill = pill(f.severity),
                 id = f.check,
                 title = rich(f.title),
@@ -792,7 +792,7 @@ fn attack_path(h: &mut String, p: &Path, meta: &Meta) {
     if any_accepted {
         h.push_str(r###"<p class="note accepted">An accepted risk is part of this route. Accepting a risk does not close the route, so the path is still listed.</p>"###);
     }
-    h.push_str(r###"<p class="under">A way through marked “not settled” may be open; Shipshape could not tell. It is never a path on its own, but no fix that leaves it open is called enough.</p></div><div class="wide"><h4>How to break it</h4>"###);
+    h.push_str(r###"<p class="under">A way through marked “not settled” may be open; Shipshape could not tell. Shipshape does not count it as a path, and does not call a fix enough while it may still be open.</p></div><div class="wide"><h4>How to close it</h4>"###);
     if p.breaks.is_empty() {
         h.push_str(
             "<p>No fix that Shipshape checks for, alone or with up to two others, closes every route. Work through the steps above.</p>",
