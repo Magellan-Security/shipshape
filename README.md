@@ -81,7 +81,7 @@ startups whose GitHub organization grew faster than anyone had time to configure
 | Organization settings | Who can create public repositories, change visibility, delete or fork; security defaults for new repositories |
 | Branch protection | Unprotected default branches, missing reviews, force pushes (and who is exempt from the block), admin bypass (classic rules and ruleset bypass lists), code owner review not required (classic protection and rulesets together) |
 | Code security | Open secret, Dependabot and code scanning alerts, with leaked secrets ranked by what GitHub reports (still active, publicly leaked, pushed past push protection, found in several repositories); scanners that are switched off; push protection and who can bypass it; bypassed secrets closed as test values or false positives; security policy; no automated dependency updates (Dependabot or Renovate) |
-| Actions & CI/CD | Permissive organization-wide Actions defaults, `pull_request_target` checkouts, artifacts from another run unpacked where privileged steps run, script injection, unpinned third-party actions, action versions a published GitHub advisory lists as affected (commit pins included), actions from archived repositories, writable default tokens, self-hosted runners on public repositories, runner groups that let public repositories use organization runners, secrets or write tokens sent to fork pull requests, workflows from first-time contributors running without approval, old secrets, unprotected production environments |
+| Actions & CI/CD | Permissive organization-wide Actions defaults, `pull_request_target` checkouts, artifacts from another run unpacked where privileged steps run, script injection, unpinned third-party actions (a workflow dependency lockfile counts as a pin for the workflows it covers), action versions a published GitHub advisory lists as affected (commit pins included), actions from archived repositories, writable default tokens, self-hosted runners on public repositories, runner groups that let public repositories use organization runners, secrets or write tokens sent to fork pull requests, workflows from first-time contributors running without approval, old secrets, unprotected production environments |
 | Apps, keys & webhooks | Apps with administrative write access, write deploy keys, unused keys, webhooks without TLS verification or a secret |
 | Repository hygiene | Dormant repositories, public repositories to confirm |
 
@@ -393,7 +393,7 @@ cap how long tokens may live or block personal access tokens altogether.
 | Secrets (organization): read | Organization Actions secret names |
 | Self-hosted runners (organization): read | Organization self-hosted runners and runner groups |
 | Metadata (repository): read | Repository settings, rulesets, collaborators, private vulnerability reporting |
-| Contents (repository): read | Workflow files, CODEOWNERS, SECURITY.md, Dependabot and Renovate configuration |
+| Contents (repository): read | Workflow files and their dependency lockfile, CODEOWNERS, SECURITY.md, Dependabot and Renovate configuration |
 | Administration (repository): read | Branch protection and who is exempt from its force-push block, deploy keys, Dependabot alert and code scanning setup, Actions policy and its list of allowed actions, workflow token and fork pull request settings, self-hosted runners |
 | Secrets (repository): read | Repository Actions secret names |
 | Webhooks (repository): read | Repository webhooks |

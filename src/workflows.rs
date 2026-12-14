@@ -52,8 +52,8 @@ pub struct Analysis {
     /// Lines where a privileged workflow checks out a pull request's code.
     pub pr_head_checkouts: Vec<usize>,
     /// Those of them that cannot bring in a fork's code, because of the release
-    /// of actions/checkout they use. That holds on github.com, and where no
-    /// lockfile makes another commit of it run.
+    /// of actions/checkout they use: as `uses:` names it, or as a lockfile locks
+    /// it (see [`analyze_with`]). That holds on github.com.
     pub refused_checkouts: Vec<usize>,
     /// Those of them that have a fork guard, but one a deleted fork gets past.
     pub deleted_fork_checkouts: Vec<usize>,
@@ -686,6 +686,13 @@ pub fn dedent_root(text: &str) -> String {
 }
 
 pub fn analyze(text: &str) -> Analysis {
+    analyze_with(text, &|reference| Some(reference.to_string()))
+}
+
+/// [`analyze`] where what runs for `actions/checkout@{ref}` may not be what `uses:` names:
+/// `checkout` maps the ref as written to the ref or commit that runs, or to None when that is not
+/// known (a workflow dependency lockfile decides it). Only `refused_checkouts` depends on it.
+pub fn analyze_with(text: &str, checkout: &dyn Fn(&str) -> Option<String>) -> Analysis {
     let mut a = Analysis::default();
     let mut st = State::default();
     // (indentation of the key that owns the block, what the block is)
@@ -1034,7 +1041,7 @@ pub fn analyze(text: &str) -> Analysis {
         let refusing: HashSet<usize> = if opts_out(&lines) || (a.pull_request_target && other_types(&lines, FORK_EXISTS_TYPES)) {
             HashSet::new()
         } else {
-            let refuses = |inputs: &[(&str, String)]| a.privileged_triggers.iter().all(|t| refuses_fork(inputs, t));
+            let refuses = |inputs: &[(&str, String)]| a.privileged_triggers.iter().all(|t| refuses_fork(inputs, t, checkout));
             st.inputs.iter().filter(|(_, inputs)| refuses(inputs)).map(|(step, _)| *step).collect()
         };
         let reported = |deleted_forks: bool, refusing: &HashSet<usize>| -> Vec<usize> {
@@ -1107,7 +1114,7 @@ fn opts_out(lines: &[&str]) -> bool {
 /// True when a step is an actions/checkout that cannot bring a fork's code
 /// into a run started by `trigger`: it refuses to, or looks in the base
 /// repository. See https://github.com/actions/checkout/blob/v7.0.1/src/unsafe-pr-checkout-helper.ts
-fn refuses_fork(inputs: &[(&str, String)], trigger: &str) -> bool {
+fn refuses_fork(inputs: &[(&str, String)], trigger: &str, checkout: &dyn Fn(&str) -> Option<String>) -> bool {
     // It refuses nothing on issue_comment.
     let head_repository = match trigger {
         "pull_request_target" => PR_NAME,
@@ -1121,7 +1128,10 @@ fn refuses_fork(inputs: &[(&str, String)], trigger: &str) -> bool {
         return false;
     }
     let reference = match parse_uses(uses[0]) {
-        Some(Uses::Action { name, reference, .. }) if name.eq_ignore_ascii_case("actions/checkout") => reference.to_ascii_lowercase(),
+        Some(Uses::Action { name, reference, .. }) if name.eq_ignore_ascii_case("actions/checkout") => match checkout(&reference) {
+            Some(runs) => runs.to_ascii_lowercase(),
+            None => return false,
+        },
         _ => return false,
     };
     if !refusing_release(&reference) {
@@ -1537,6 +1547,18 @@ fn strip_comment(value: &str) -> &str {
 /// True when `word` appears whole (not as part of a longer name).
 fn mentions(value: &str, word: &str) -> bool {
     value.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).any(|w| w == word)
+}
+
+/// True when a workflow calls the reusable workflow at `path` (`.github/workflows/build.yml`) in
+/// its own repository: `uses: ./.github/workflows/build.yml`. Line by line, so it may also match
+/// such a line where it does not run, which only ever makes a caller of more workflows.
+pub fn calls_local_workflow(text: &str, path: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        let line = line.strip_prefix("- ").map_or(line, str::trim_start);
+        line.strip_prefix("uses:")
+            .is_some_and(|v| unquote(strip_comment(v.trim()).trim_end().trim_end_matches(',')).strip_prefix("./") == Some(path))
+    })
 }
 
 fn parse_uses(value: &str) -> Option<Uses> {
@@ -2439,6 +2461,17 @@ fn scan_expressions(content: &str, line_no: usize, a: &mut Analysis, st: &mut St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_calls_to_a_reusable_workflow_in_the_same_repository() {
+        let caller =
+            "jobs:\n  a:\n    uses: ./.github/workflows/build.yml\n  b:\n    steps:\n      - uses: \"./.github/workflows/lint.yml\" # x\n";
+        assert!(calls_local_workflow(caller, ".github/workflows/build.yml"));
+        assert!(calls_local_workflow(caller, ".github/workflows/lint.yml"));
+        assert!(!calls_local_workflow(caller, ".github/workflows/Build.yml"), "paths keep their case");
+        assert!(!calls_local_workflow(caller, ".github/workflows/build"));
+        assert!(!calls_local_workflow("uses: octo/x/.github/workflows/build.yml@v1\n", ".github/workflows/build.yml"));
+    }
 
     #[test]
     fn json_style_detects_flow_documents() {
