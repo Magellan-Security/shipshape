@@ -100,6 +100,15 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   could not be read for lack of a read permission. Only read permissions from a fixed list
   reach a link. Shipshape never sees or stores the token.
 
+### Fixed
+
+- ACT-019 also lists a `gh run download` into the workspace followed by a command in the same
+  step, and a `dawidd6/action-download-artifact` whose `allow_forks` is an expression (not
+  worked out, so listed rather than passed). The advisory and action-repository lookups behind
+  ACT-017, ACT-018 and the Actions inventory are indexed by name instead of scanned per use, and
+  a scan looks up at most 1000 action repositories and the release tags of at most 100 pinned
+  actions, listing the rest under Coverage.
+
 ### Security
 
 - Report files are written owner-only (`0700` directory, `0600` files).
