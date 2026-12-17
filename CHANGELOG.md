@@ -12,12 +12,12 @@ Shipshape has not had a release yet. This section describes what is on `main` to
 ### Added
 
 - `shipshape scan <org>`: a read-only audit of a GitHub organization through the GitHub API
-  (`GET` requests and GraphQL queries only), with 68 checks in seven areas:
+  (`GET` requests and GraphQL queries only), with 71 checks in seven areas:
   - Identity & access: two-factor requirement and members without it, base permission, owner
     count, outside collaborators with admin, stale invitations, people and teams who are admins
-    of every repository or CI/CD admins through organization roles, and, in organizations that
-    use SAML single sign-on, authorized tokens with no expiry date and authorized tokens and SSH
-    keys not accessed recently.
+    of every repository or CI/CD admins through organization roles, members without a linked
+    single sign-on identity, and, in organizations that use SAML single sign-on, authorized
+    tokens with no expiry date and authorized tokens and SSH keys not accessed recently.
   - Organization settings: who can create public repositories, change visibility, delete,
     transfer or fork; security defaults for new repositories; public Pages.
   - Branch protection: unprotected default branches, reviews, force pushes, administrator
@@ -152,15 +152,38 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   (`cargo install --git`, the Homebrew formula, a clone); the Docker image, the GitHub Action and
   a build without `git` print plain `shipshape 0.1.0` and write `"commit": null`. The bug report
   form and `SECURITY.md` ask for the whole `--version` line.
+- IAM-011 lists owners and members without a linked identity on the organization's own SAML
+  identity provider (github.com, read over GraphQL with the `read:org` scope or Members read
+  that scans already have; only logins are kept, nothing about the provider or the identities).
+  GitHub's API does not show whether single sign-on is required, so the check says what the list
+  most likely means, and notes when the organization belongs to an enterprise account, whose
+  SAML would override it. It is not applicable on Free and Team, on GHE.com and on GitHub
+  Enterprise Server, and could not be assessed when no organization-level provider is shown on
+  Enterprise Cloud. Coverage gains single sign-on, IP allow list and enterprise account lines.
+  "Not covered by Shipshape" now says why the OAuth app policy, the single sign-on requirement
+  and enterprise policies are not read. A 403 from the IP allow list no longer suggests adding
+  permissions, and only GitHub's SAML enforcement message gets the single sign-on advice, ahead of
+  any other advice for the area.
+- ORG-007 (Info): security-relevant changes in the last 30 days to confirm, read from the
+  organization's audit log on GitHub Enterprise Cloud: the two-factor requirement, single sign-on
+  or the IP allow list turned off, repositories made public or transferred out, branch protection
+  or rulesets deleted, secret scanning or push protection turned off, new owners, deploy keys,
+  webhooks, GitHub Apps and OAuth apps, and Actions policy changes. One `GET /orgs/{org}/audit-log`
+  per kind of change (at most 25), only as an owner, and none on Free and Team, where the check
+  is not applicable and tagged "Needs GitHub Enterprise Cloud". Only the action, who, the day and
+  the target are kept. A classic token needs `read:audit_log`; the fine-grained template already
+  has Administration (organization): read. IAM-012 (Info), from the same API: owners with no
+  recorded action in the audit log for 90 days, one lookup of one event per owner (at most 25),
+  worded as a list to confirm: it is not GitHub's dormant-user report, which has no organization
+  API.
 - IAM-013 and IAM-014: in organizations that use SAML single sign-on (GitHub Enterprise Cloud),
   Shipshape reads the personal access tokens and SSH keys members have authorized for the
   organization (`GET /orgs/{org}/credential-authorizations`, organization owners, `read:org` or
-  Administration (organization): read) and which members have a linked SAML identity (one
-  GraphQL query, sent for classic, OAuth (GitHub CLI) and GitHub App installation tokens, not
-  for fine-grained ones). IAM-013 lists tokens with no expiry date; IAM-014 lists tokens and
-  keys GitHub last recorded as accessed more than 180 days ago, or with no access recorded 90
-  days after they were authorized. Only ids, logins, scopes, dates and SSH fingerprints are kept, never a
-  token's last characters, note or a key's title. On Free and Team, and on GitHub Enterprise
+  Administration (organization): read), and uses the linked SAML identities IAM-011 reads to
+  say which members the list cannot cover. IAM-013 lists tokens with no expiry date; IAM-014
+  lists tokens and keys GitHub last recorded as accessed more than 180 days ago, or with no
+  access recorded 90 days after they were authorized. Only ids, logins, scopes, dates and SSH
+  fingerprints are kept, never a token's last characters, note or a key's title. On Free and Team, and on GitHub Enterprise
   Server, nothing is asked for and both checks are not applicable. A pass is marked partly
   assessed when some members have no linked identity, since GitHub does not list their tokens.
   When GitHub lists nothing and the organization's own identity provider could not be

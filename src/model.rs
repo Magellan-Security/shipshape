@@ -73,6 +73,22 @@ pub struct Snapshot {
     /// The tokens and SSH keys members have authorized for SAML single sign-on, which GitHub
     /// lists only on Enterprise Cloud. None in snapshots written before this was read.
     pub sso: Option<SsoAccess>,
+    /// Single sign-on at organization level, read on github.com only. None when not read, on
+    /// other hosts, and in snapshots written before it was read.
+    pub saml: Option<Saml>,
+    /// The organization's own IP allow list. None when not read, on GitHub Enterprise Server,
+    /// and in older snapshots.
+    pub ip_allow_list: Option<IpAllowList>,
+    /// How many owners GitHub showed for the organization's enterprise account: a count only,
+    /// no logins. None when not read. Above 0 means the organization belongs to an enterprise;
+    /// 0 means none was shown, not that there is none.
+    pub enterprise_owners: Option<u64>,
+    /// Security-relevant changes from the organization's audit log (ORG-007). GitHub offers
+    /// the audit log API on GitHub Enterprise Cloud only, to organization owners. None when not
+    /// read (see `gaps`), on a plan without it, and in snapshots written before it was read.
+    pub audit_log: Option<AuditLog>,
+    /// Owners with no event in the audit log (IAM-012). None when not read, as for `audit_log`.
+    pub owner_activity: Option<OwnerActivity>,
     pub repos: Vec<Repo>,
     pub gaps: Vec<Gap>,
 }
@@ -93,11 +109,6 @@ pub enum SsoSkip {
 pub struct SsoAccess {
     /// Set when nothing was asked for, and why.
     pub skipped: Option<SsoSkip>,
-    /// Whether the organization has its own SAML identity provider. False only when an owner's
-    /// classic token was told there is none; None when not read or not sure.
-    pub org_idp: Option<bool>,
-    /// Logins of members with a linked SAML identity. None when not read.
-    pub linked: Option<Vec<String>>,
     /// Authorized personal access tokens and SSH keys. None when not read (see `gaps`).
     pub credentials: Option<Vec<SsoCredential>>,
     /// Entries GitHub listed that could not be read: a credential type Shipshape does not
@@ -129,6 +140,58 @@ pub struct SsoCredential {
     pub no_expiry: Option<bool>,
     /// SSH keys only: GitHub's string to tell the key apart.
     pub fingerprint: Option<String>,
+}
+
+impl Snapshot {
+    /// Whether something read says the organization belongs to an enterprise account: owners
+    /// GitHub showed for it, a runner group the enterprise shares, an enterprise organization
+    /// role, or an enterprise ruleset on a default branch. Only a positive sign counts; false
+    /// means not known, not "no enterprise".
+    pub fn in_enterprise(&self) -> bool {
+        let enterprise = |v: &str| v.eq_ignore_ascii_case("Enterprise");
+        self.enterprise_owners.is_some_and(|n| n > 0)
+            || self.runner_groups.iter().flatten().any(|g| g.inherited)
+            || self.org_roles.iter().flatten().any(|r| enterprise(&r.source))
+            || self.repos.iter().any(|r| {
+                r.rules.iter().flatten().any(|rule| rule.get("ruleset_source_type").and_then(Value::as_str).is_some_and(enterprise))
+                    || r.ruleset_bypass.iter().flatten().any(|b| enterprise(&b.source_type))
+            })
+    }
+}
+
+/// Single sign-on as an organization's token sees it. Nothing about the identity provider
+/// itself (issuer, sign-in URL, certificate) and nothing from a member's identity (name ID,
+/// emails, attributes) is kept: only whether there is a provider and who has linked to it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Saml {
+    /// GitHub showed an organization-level identity provider. False also covers SAML set on an
+    /// enterprise account, Enterprise Managed Users, and a provider not shown to this token.
+    pub provider: bool,
+    /// Logins of members (owners included) with a linked SAML identity. None when there is no
+    /// provider, or when the list could not be read in full.
+    pub linked: Option<Vec<String>>,
+}
+
+impl Saml {
+    /// The linked logins in lower case (GitHub logins are not case-sensitive), when read in full.
+    pub fn linked_logins(&self) -> Option<std::collections::HashSet<String>> {
+        self.linked.as_ref().map(|l| l.iter().map(|login| login.to_ascii_lowercase()).collect())
+    }
+}
+
+/// Whether the organization's full member list, concealed members included, was read: GitHub
+/// returns concealed members only to someone who is a member, which an App's token never is.
+pub fn full_member_list(snap: &Snapshot) -> Option<&[Member]> {
+    snap.members.as_deref().filter(|_| snap.viewer.role.is_some())
+}
+
+/// Whether the organization's own IP allow list is on. The entries (addresses, names) are not
+/// kept, and an enterprise's list or an identity provider's list is not visible here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IpAllowList {
+    pub enabled: bool,
 }
 
 /// How much of a paid security product the organization is using. GitHub bills
@@ -359,6 +422,50 @@ pub enum ShortTagRelease {
     NoTag,
 }
 
+/// What Shipshape read from the audit log for ORG-007: a fixed list of actions, one query each.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuditLog {
+    /// The first day looked at (`YYYY-MM-DD`).
+    pub since: String,
+    pub events: Vec<AuditEvent>,
+    /// Actions with more events in the window than one page holds; the latest are kept.
+    pub truncated: Vec<String>,
+    /// Actions whose query failed (see `gaps`), or that could not be judged.
+    pub unread: Vec<String>,
+}
+
+/// One audit log event. Only these four fields are kept: no ids, keys, fingerprints, IP
+/// addresses, locations, user agents, tokens or old and new values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuditEvent {
+    /// Shipshape's own name for the action it asked for (`protected_branch.destroy`), never
+    /// the string GitHub sent.
+    pub action: String,
+    /// The login of who did it, or `(not a login)` when GitHub's value does not look like one.
+    pub actor: String,
+    /// `YYYY-MM-DD`, empty when GitHub gave no time.
+    pub date: String,
+    /// A repository name (without the organization), a login, an app's name, or empty for the
+    /// organization itself.
+    pub target: String,
+}
+
+/// Owners looked up in the audit log for IAM-012.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OwnerActivity {
+    /// The first day looked at (`YYYY-MM-DD`).
+    pub since: String,
+    /// How many owners were looked up and answered for.
+    pub checked: usize,
+    /// Owners with no event in the audit log since `since`.
+    pub inactive: Vec<String>,
+    /// Owners not looked up, or whose query failed (see `gaps`).
+    pub unread: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeployKey {
@@ -475,7 +582,7 @@ pub enum Protection {
 pub struct RulesetBypass {
     pub id: u64,
     pub name: String,
-    /// `Repository` or `Organization`.
+    /// `Repository`, `Organization` or `Enterprise`.
     pub source_type: String,
     /// None when GitHub left the bypass list out (it shows it only to people who can edit the ruleset).
     pub actors: Option<Vec<BypassActor>>,

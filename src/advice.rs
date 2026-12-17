@@ -74,6 +74,9 @@ const AREA_PERMISSIONS: &[(&str, &str)] = &[
     ("Organization fork pull request settings (private repositories)", "organization_administration"),
     ("Organization fork pull request approval policy", "organization_administration"),
     ("Code security configuration defaults", "organization_administration"),
+    // The audit log areas are not here: GitHub lists `GET /orgs/{org}/audit-log` under
+    // Administration (organization): read, but on Free and Team no permission helps, so the
+    // collector names it on the gap only where the API exists (see `audit_refusal`).
     ("Organization Actions secrets", "organization_secrets"),
     ("Organization self-hosted runners", "organization_self_hosted_runners"),
     ("Organization runner groups", "organization_self_hosted_runners"),
@@ -84,7 +87,9 @@ const AREA_PERMISSIONS: &[(&str, &str)] = &[
     ("Organization role assignments", "members"),
     // Enterprise Cloud with SAML single sign-on, organization owners only.
     (crate::checks::AREA_SSO_CREDENTIALS, "organization_administration"),
-    (crate::checks::AREA_SSO_LINKED, "members"),
+    // Documented for a GitHub App with Members access; a GraphQL refusal (422) names nothing.
+    (crate::checks::AREA_SAML, "members"),
+    (crate::checks::AREA_SAML_IDENTITIES, "members"),
     ("Dependabot alerts", "vulnerability_alerts"),
     ("Secret scanning alerts", "secret_scanning_alerts"),
     ("Secret scanning alerts (generic patterns)", "secret_scanning_alerts"),
@@ -165,15 +170,33 @@ fn permission_text((key, access): &Permission) -> String {
 /// limit, a list too long to read, a file that could not be judged, a temporary failure or
 /// data an older snapshot does not hold. A GraphQL error (status 422) counts, since GitHub
 /// reports a refused GraphQL read that way; only 403 and 404 get permissions named, in
-/// [`gap_permissions`].
+/// [`gap_permissions`]. A token not yet authorized for single sign-on, and an address outside
+/// the organization's IP allow list, are not: no scope or permission changes either.
 pub fn is_refusal(gap: &Gap) -> bool {
     let message = gap.message.to_ascii_lowercase();
     gap.message != crate::checks::NOT_IN_SNAPSHOT
         && !message.contains("rate limit")
-        && !message.contains("saml")
+        && !sso_unauthorized(&message)
+        && !ip_not_allowed(&message)
         && !matches!(gap.status, 0 | 200)
         && gap.status < 500
         && no_token_fix(&gap.area).is_none()
+}
+
+/// Whether a lowercased GitHub message says the token has not been authorized for the
+/// organization's single sign-on ("Resource protected by organization SAML enforcement").
+/// Matched on the enforcement wording, so an error that only names a field such as
+/// `samlIdentityProvider` is not taken for one.
+pub fn sso_unauthorized(message: &str) -> bool {
+    message.contains("saml enforcement")
+}
+
+/// Whether a lowercased GitHub message says the request came from an address outside the
+/// organization's IP allow list ("has an IP allow list enabled, and your IP address is not
+/// permitted"). Matched on that wording, so a refusal that only names the allow list, such as
+/// one to read the setting itself, is not taken for one.
+pub fn ip_not_allowed(message: &str) -> bool {
+    message.contains("ip allow list enabled") || message.contains("ip address is not permitted")
 }
 
 /// The fine-grained permission sets that would have allowed a refused read, any one of them
@@ -246,7 +269,8 @@ pub fn missing_scope<'a>(gap: &'a Gap, has: &[&str]) -> Option<&'a str> {
     if accepted.is_empty() || accepted.iter().any(|a| has.iter().any(|h| covers(h, a))) {
         return None;
     }
-    let order = ["security_events", "read:org", "admin:org_hook", "admin:org", "repo"];
+    // `read:audit_log` only reads; it comes before `admin:org`, which also writes.
+    let order = ["security_events", "read:org", "read:audit_log", "admin:org_hook", "admin:org", "repo"];
     Some(order.iter().find(|o| accepted.contains(o)).copied().unwrap_or(accepted[0]))
 }
 
@@ -423,7 +447,7 @@ pub fn is_github_login(s: &str) -> bool {
 }
 
 /// Percent-encode everything but RFC 3986's unreserved characters.
-fn percent_encode(s: &str) -> String {
+pub(crate) fn percent_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 3);
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
@@ -545,6 +569,8 @@ Before you scan:
     GitHub refuses the expiry or the organization, that is why.
   - GitHub documents no fine-grained permission for the billing reads, so the paid security
     features may still show as not read.
+  - On GitHub Enterprise Cloud, Administration (organization): read also reads the audit log
+    (ORG-007, IAM-012). For a classic token add the read-only read:audit_log scope.
   - This is for github.com. For GitHub Enterprise Server, create the token on your server.
 
 A classic token instead, with the repo and read:org scopes (this link is not documented by
@@ -590,6 +616,18 @@ mod tests {
             needed_permissions: permissions.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_audit_log_asks_for_the_read_only_scope() {
+        // `read:audit_log` only reads, so it is named before `admin:org`, which also writes.
+        let mut audit =
+            Gap { area: "Audit log".into(), status: 403, needed_scopes: "admin:org, read:audit_log".into(), ..Default::default() };
+        assert_eq!(missing_scope(&audit, &["repo", "read:org"]), Some("read:audit_log"));
+        // No permission is guessed from the area: on Free or Team none would help.
+        assert_eq!(describe(&gap_permissions(&audit)), None);
+        audit.needed_permissions = "organization_administration=read".into();
+        assert_eq!(describe(&gap_permissions(&audit)).as_deref(), Some("Administration (organization): read"));
     }
 
     #[test]
@@ -664,7 +702,7 @@ mod tests {
         assert!(gap_read_permissions(&[not_found]).is_empty());
         let named = gap(crate::checks::AREA_SSO_CREDENTIALS, 404, "", "organization_administration=read");
         assert_eq!(describe(&gap_permissions(&named)).as_deref(), Some("Administration (organization): read"));
-        let linked = gap(crate::checks::AREA_SSO_LINKED, 403, "", "");
+        let linked = gap(crate::checks::AREA_SAML_IDENTITIES, 403, "", "");
         assert_eq!(describe(&gap_permissions(&linked)).as_deref(), Some("Members (organization): read"));
         // GitHub accepts either scope; the one that cannot write is named.
         let classic = gap(crate::checks::AREA_SSO_CREDENTIALS, 403, "admin:org, read:org", "");

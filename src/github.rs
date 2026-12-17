@@ -89,6 +89,11 @@ impl Resp {
         (200..300).contains(&self.status)
     }
 
+    /// Whether GitHub linked a next page from this answer. A single `get` never follows it.
+    pub fn has_next(&self) -> bool {
+        self.next.is_some()
+    }
+
     pub(crate) fn failed(message: String) -> Self {
         Resp {
             status: 0,
@@ -105,6 +110,13 @@ impl Resp {
     #[cfg(test)]
     pub(crate) fn answer(status: u16, data: Value, message: &str) -> Self {
         Resp { status, data, message: message.into(), ..Resp::failed(String::new()) }
+    }
+
+    /// The same answer with a next-page link, for tests.
+    #[cfg(test)]
+    pub(crate) fn with_next(mut self, url: &str) -> Self {
+        self.next = Some(url.to_string());
+        self
     }
 }
 
@@ -332,10 +344,10 @@ pub fn is_dotcom(api_url: &str) -> bool {
     api_host(api_url) == "api.github.com"
 }
 
-/// Whether this API root is a GHE.com (data residency) one, `api.SUBDOMAIN.ghe.com`.
+/// Whether this API root is a GHE.com (data residency) tenant's, `api.octocorp.ghe.com`. Every
+/// enterprise there uses Enterprise Managed Users.
 pub fn is_ghe_com(api_url: &str) -> bool {
-    let host = api_host(api_url).to_ascii_lowercase();
-    host.strip_prefix("api.").and_then(|rest| rest.strip_suffix(".ghe.com")).is_some_and(|sub| !sub.is_empty() && !sub.contains('.'))
+    api_host(api_url).to_ascii_lowercase().strip_prefix("api.").is_some_and(crate::lockfile::ghe_tenant)
 }
 
 /// Where [`discover_token`] looks for a token for this API root, in words for the
@@ -405,7 +417,13 @@ impl GitHub {
     /// call is refused. For tests of what the collector asks for.
     #[cfg(test)]
     pub(crate) fn offline() -> Self {
-        let gh = GitHub::new("t".into(), "https://api.github.com").unwrap().quiet(true);
+        Self::offline_at("https://api.github.com")
+    }
+
+    /// The same, for another API root.
+    #[cfg(test)]
+    pub(crate) fn offline_at(api_url: &str) -> Self {
+        let gh = GitHub::new("t".into(), api_url).unwrap().quiet(true);
         gh.rest_exhausted_until.store(u64::MAX, Ordering::Relaxed);
         gh.graphql_exhausted_until.store(u64::MAX, Ordering::Relaxed);
         gh
@@ -961,6 +979,17 @@ mod token_tests {
             assert!(token_sources(url).contains("GH_TOKEN or GITHUB_TOKEN"), "{url}");
         }
         assert!(!is_dotcom("https://ghe.example.com/api/v3"));
+        assert!(super::is_ghe_com("https://api.octocorp.ghe.com") && super::is_ghe_com("https://API.Octocorp.GHE.com/"));
+        for other in [
+            "https://api.github.com",
+            "https://ghe.example.com/api/v3",
+            "https://api.octocorp.ghe.com.evil.example",
+            "https://api.ghe.com",
+            "https://api..ghe.com",
+            "https://api.a.b.ghe.com",
+        ] {
+            assert!(!super::is_ghe_com(other), "{other}");
+        }
         assert!(!is_dotcom("https://api.github.com.evil.example/api/v3"));
     }
 
