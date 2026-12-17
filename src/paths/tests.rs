@@ -887,3 +887,33 @@ fn organization_secrets_are_one_link_per_repository() {
     assert!(!links[1].sure && links[1].detail.contains("organization secret `PICKED`; which repositories are selected"), "{links:?}");
     assert_eq!(fixes(&p), ["ACT-014"]);
 }
+
+/// A step anchored in a gated job and aliased into an open, self-hosted job that holds a secret:
+/// the alias is the open job's own checkout, and the paths through that job stay.
+#[test]
+fn an_aliased_checkout_in_another_job_keeps_its_paths() {
+    let snap = demo_with(|s| {
+        let files = repo(s, "web-app").workflows.as_mut().unwrap();
+        files.retain(|f| !f.path.ends_with("preview.yml"));
+        files.push(crate::model::WorkflowFile {
+            path: ".github/workflows/qa.yml".into(),
+            text: "on: issue_comment\npermissions: {}\njobs:\n  a:\n    runs-on: ubuntu-latest\n    environment: review\n    steps:\n      - &co\n        run: gh pr checkout ${{ github.event.issue.number }}\n  b:\n    runs-on: [self-hosted]\n    steps:\n      - *co\n      - run: make\n        env:\n          T: ${{ secrets.DEPLOY_FICTIONAL }}\n".into(),
+        });
+    });
+    let audit = checks::run(&snap);
+    let act = audit.findings.iter().find(|f| f.id == "ACT-001").unwrap();
+    let lines: Vec<usize> = act
+        .items
+        .iter()
+        .filter(|i| i.repo == "web-app")
+        .flat_map(|i| &i.hits)
+        .filter(|h| h.path.ends_with("qa.yml"))
+        .map(|h| h.line)
+        .collect();
+    assert_eq!(lines, [9, 13]);
+    let p = get(&snap, "PATH-001");
+    let sure: Vec<&str> = p.steps.iter().flat_map(|s| &s.links).filter(|l| l.sure).map(|l| l.detail.as_str()).collect();
+    assert!(sure.iter().any(|d| d.contains("`qa.yml` line 13 checks out the pull request's code, on `issue_comment`")), "{sure:?}");
+    let why = unread(&snap, "PATH-002");
+    assert!(why.contains("Through web-app → qa.yml → main, not settled") && why.contains("also uses secrets"), "{why}");
+}

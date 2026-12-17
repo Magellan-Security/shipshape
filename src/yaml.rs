@@ -3,7 +3,10 @@
 //! [`structure`] parses the file with `saphyr-parser` (a YAML 1.2 parser) and writes the document
 //! back out in one plain form: block style, two spaces per level, comments, anchors and core tags
 //! dropped, aliases expanded where they stand, and each value either plain, single-quoted, a
-//! literal block (`|-`) or, when it holds a character no other form can carry, double-quoted. The
+//! literal block (`|-`) or, when it holds a character no other form can carry (a control
+//! character, U+2028, U+2029, a byte order mark), double-quoted on one line. The line readers read
+//! neither a double-quoted script or reference nor a double-quoted value over several lines, so
+//! such a value is refused ([`ESCAPED`]) and the file is read as it is. The
 //! readers in `workflows.rs` and `paths/jobs.rs` then run on that form, where flow collections,
 //! quoting, folding, explicit keys, aliases and odd indentation no longer hide a pattern. Each line
 //! written carries the line of the file it came from ([`Origin`]), so findings keep the line
@@ -13,7 +16,11 @@
 //! keys (compared ignoring case, as GitHub does), a key that is not text, a custom tag, more than
 //! one document, a root that is not a mapping, and a `%YAML` or `%TAG` directive (`%YAML 1.1`
 //! changes how other parsers read booleans and `<<`, so no single reading is safe). `<<` merge keys
-//! are refused because GitHub's workflow parser does not apply merge keys. The reference parser is
+//! are refused because GitHub's workflow parser does not apply them in a YAML 1.2 document, the
+//! default. It may in a `%YAML 1.1` one: the `yaml` library it uses enables merge keys by default
+//! for versions before 1.2 ("Default: `false` for YAML 1.2, `true` for earlier versions", its
+//! `src/options.ts`), and it passes no `merge` option. Such a file is read line by line, which
+//! does not read `<<:`, and Coverage says parsers can differ. The reference parser is
 //! the one GitHub publishes in `actions/languageservices` (`workflow-parser`), which expands
 //! aliases and rejects a circular one. A file is refused as [`Fail::TooLarge`] when it goes over a
 //! hard limit: its size, its depth, the number of nodes, or what its aliases expand to. Neither
@@ -44,6 +51,9 @@ pub const MAP_BUDGET: usize = 4 << 20;
 
 /// The reason given for an alias of a node that holds it.
 pub const CIRCULAR: &str = "circular alias";
+/// The reason given for a script, reference or multi-line value with a character that only a
+/// double-quoted value can hold.
+pub const ESCAPED: &str = "a script, reference or multi-line value with a character the plain form cannot hold";
 
 /// The output budget for an input of `len` bytes.
 pub fn out_bytes(len: usize) -> usize {
@@ -529,6 +539,12 @@ impl Emitter<'_> {
             return self.push(head, on_head);
         }
         let body = value.trim_end_matches('\n');
+        // Only a double-quoted value can hold such a character, and the line reader does not read
+        // one as a script or a reference, nor follow one over several lines: the file is read as
+        // it is instead.
+        if value.chars().any(needs_escape) && (BLOCK_KEYS.contains(&key) || value.contains('\n')) {
+            return Err(invalid(ESCAPED));
+        }
         if value.chars().any(needs_escape) || body.is_empty() {
             return self.push(&format!("{head} {}", double_quoted(value)), on_head);
         }
@@ -676,8 +692,8 @@ mod tests {
 
     #[test]
     fn values_that_would_read_differently_are_quoted() {
-        let n = ok("env:\n  \"- uses\": evil/x@main\n  A: 'a: b'\n  B: \"#x\"\n  C: \"\\x01\"\n  D: ''\n");
-        assert_eq!(n.text, "env:\n  '- uses': evil/x@main\n  A: 'a: b'\n  B: '#x'\n  C: \"\\x01\"\n  D:\n");
+        let n = ok("env:\n  \"- uses\": evil_fictional/x@main\n  A: 'a: b'\n  B: \"#x\"\n  C: \"\\x01\"\n  D: ''\n");
+        assert_eq!(n.text, "env:\n  '- uses': evil_fictional/x@main\n  A: 'a: b'\n  B: '#x'\n  C: \"\\x01\"\n  D:\n");
         // A script that cannot be plain is a literal block, as the line reader reads scripts.
         let n = ok("x:\n  run: \"echo a: b #c\"\n  if: \"  x\"\n");
         assert_eq!(n.text, "x:\n  run: |-\n    echo a: b #c\n  if: |2-\n      x\n");
@@ -718,6 +734,10 @@ mod tests {
             ("on: [push\n", "not valid YAML"),
             ("on: push\njobs: &j\n  a: *j\n", CIRCULAR),
             ("on: push\n\"a\\nb\": c\n", "line break"),
+            ("on: push\njobs:\n  a:\n    steps:\n      - run: |\n          # x\u{2028}\n          make\n", ESCAPED),
+            ("on: push\njobs:\n  a:\n    steps:\n      - run: \"make \\x7f\"\n", ESCAPED),
+            ("on: push\njobs:\n  a:\n    if: \"x\\u0085\"\n", ESCAPED),
+            ("on: push\nenv:\n  A: \"a\\nb\\x01\"\n", ESCAPED),
         ];
         for (text, why) in bad {
             match structure(text) {
@@ -787,14 +807,14 @@ mod tests {
 
     #[test]
     fn aliases_report_at_the_alias_and_remember_the_anchor() {
-        let text = "on: push\nenv:\n  X: &u evil/act@main\njobs:\n  a:\n    steps:\n      - &co\n        uses: actions/checkout@v4\n        with:\n          ref: x\n  b:\n    steps:\n      - *co\n      - uses: *u\n";
+        let text = "on: push\nenv:\n  X: &u evil_fictional/act@main\njobs:\n  a:\n    steps:\n      - &co\n        uses: actions/checkout@v4\n        with:\n          ref: x\n  b:\n    steps:\n      - *co\n      - uses: *u\n";
         let n = ok(text);
         let at = |needle: &str| n.text.lines().enumerate().filter(|(_, l)| l.contains(needle)).map(|(i, _)| n.lines[i]).collect::<Vec<_>>();
         let checkout = at("uses: actions/checkout@v4");
         assert_eq!(checkout[0], Origin { report: 8, written: 8, via_alias: false });
         assert_eq!(checkout[1], Origin { report: 13, written: 8, via_alias: true });
         assert_eq!(at("ref: x")[1], Origin { report: 13, written: 10, via_alias: true });
-        assert_eq!(at("uses: evil/act@main"), [Origin { report: 14, written: 14, via_alias: true }]);
+        assert_eq!(at("uses: evil_fictional/act@main"), [Origin { report: 14, written: 14, via_alias: true }]);
     }
 
     #[test]
@@ -825,7 +845,7 @@ mod tests {
         "on:\n      pull_request_target:\n            types: [opened]\npermissions: {}\njobs:\n build:\n       runs-on: ubuntu-latest\n       steps:\n        -   uses: actions/checkout@v4\n            with:   {ref: \"${{ github.event.pull_request.head.sha }}\"}\n        -   run: make\n",
         "on: pull_request_target\npermissions: {}\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          ref: # the PR head\n            ${{ github.event.pull_request.head.sha }}\n      - run: make\n",
         "on: pull_request_target\npermissions: {}\njobs:\n  safe:\n    if: github.event.pull_request.head.repo.full_name == github.repository\n    runs-on: ubuntu-latest\n    steps:\n      - &co\n        uses: actions/checkout@v4\n        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n      - run: make\n  open:\n    runs-on: ubuntu-latest\n    steps:\n      - *co\n      - run: make\n",
-        "on: push\njobs:\n  a:\n    runs-on: x\n    steps:\n      - run: |+\n          keep\n\n\n      - run: \"\\n\\n\"\n      - run: \"  \\t lead\\n\\u2028x\\u0085\"\n      - name: \"\\\"q\\\" 'q' \\\\\"\n        with: {a: [], b: {}, c: [[x], [], {}], d: ~, e: '', f: '- x', g: 'x:', h: ' #x'}\n",
+        "on: push\njobs:\n  a:\n    runs-on: x\n    steps:\n      - run: |+\n          keep\n\n\n      - run: \"\\n\\n\"\n      - run: \"  \\t lead\\nx\"\n        env: {E: \"\\u2028x\\u0085\"}\n      - name: \"\\\"q\\\" 'q' \\\\\"\n        with: {a: [], b: {}, c: [[x], [], {}], d: ~, e: '', f: '- x', g: 'x:', h: ' #x'}\n",
     ];
 
     #[test]

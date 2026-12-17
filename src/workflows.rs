@@ -19,14 +19,15 @@
 //! programs other than a shell or to a shell inside `$( )`, a ref set by an earlier command of a
 //! chain over several lines, and values built across steps; on the fallback it can also miss
 //! multi-line flow collections, quoted or folded scripts and other unusual formatting. `<<:` merge
-//! keys are not read: GitHub's workflow parser does not apply them. It does not invent findings
+//! keys are not read: GitHub's workflow parser does not apply them, except perhaps in a
+//! `%YAML 1.1` file (see [`crate::yaml`]), which is read line by line. It does not invent findings
 //! from comments or from text inside other multi-line values. For a deep workflow audit use a
 //! dedicated linter.
 
 use crate::yaml::{self, Fail, Normalized, Origin};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Uses {
     /// `./path` in the same repository.
     Local,
@@ -74,7 +75,7 @@ pub struct Analysis {
 }
 
 /// What fetches another run's artifacts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArtifactSource {
     /// `actions/download-artifact` with `run-id` and `github-token`.
     DownloadArtifact,
@@ -103,7 +104,7 @@ pub struct ArtifactDownload {
     pub version_unknown: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ForkArtifacts {
     /// `allow_forks: true`.
     Allowed,
@@ -667,9 +668,14 @@ impl State {
     }
 }
 
-/// A workflow written as a JSON document (valid YAML that the line reader would misread).
+/// A workflow written as a JSON document (valid YAML that the line reader would misread): its
+/// first line that is not blank or a comment starts with `{`.
 pub fn json_style(text: &str) -> bool {
-    text.trim_start_matches('\u{feff}').trim_start().starts_with('{')
+    text.trim_start_matches('\u{feff}')
+        .split(['\n', '\r'])
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .is_some_and(|l| l.starts_with('{'))
 }
 
 /// The text with its top-level keys moved to the first column. A document may indent its root
@@ -746,63 +752,84 @@ pub fn analyze_read(text: &str, reading: &Reading, checkout: &dyn Fn(&str) -> Op
 
 /// Move every finding from a line of the plain form to the file's line it came from. What an
 /// alias brought in is reported at the alias, unless the same finding is already reported where
-/// the anchored text is written: an aliased step is listed once, where it is written, when it is
-/// listed there at all.
+/// the anchored text is written and in the same job: an aliased step is listed once, where it is
+/// written, when its own job lists it there. An alias in another job is a finding of its own,
+/// since that job can differ in its gates, runner and secrets.
 fn remap(mut a: Analysis, n: &Normalized) -> Analysis {
-    a.uses = place(std::mem::take(&mut a.uses), n, |u| &mut u.0, |x, y| x.1 == y.1);
+    let jobs = jobs_of(&n.text);
+    let jobs = jobs.as_slice();
+    a.uses = place(std::mem::take(&mut a.uses), n, jobs, |u| &mut u.0, |u| u.1.clone());
     // A checkout is the same finding only with the same verdict: an aliased `ref:` handed to
     // another release of actions/checkout is its own.
     let checkouts: Vec<(usize, bool, bool)> =
         a.pr_head_checkouts.iter().map(|&l| (l, a.refused_checkouts.contains(&l), a.deleted_fork_checkouts.contains(&l))).collect();
-    let checkouts = place(checkouts, n, |c| &mut c.0, |x, y| (x.1, x.2) == (y.1, y.2));
+    let checkouts = place(checkouts, n, jobs, |c| &mut c.0, |c| (c.1, c.2));
     a.pr_head_checkouts = checkouts.iter().map(|c| c.0).collect();
     a.refused_checkouts = checkouts.iter().filter(|c| c.1).map(|c| c.0).collect();
     a.deleted_fork_checkouts = checkouts.iter().filter(|c| c.2).map(|c| c.0).collect();
     for list in [&mut a.pr_head_checkouts, &mut a.refused_checkouts, &mut a.deleted_fork_checkouts] {
         list.dedup();
     }
-    a.injections = place(std::mem::take(&mut a.injections), n, |i| &mut i.0, |x, y| x.1 == y.1);
-    a.fork_artifacts = place(std::mem::take(&mut a.fork_artifacts), n, |f| &mut f.0, |x, y| x.1 == y.1);
+    a.injections = place(std::mem::take(&mut a.injections), n, jobs, |i| &mut i.0, |i| i.1.clone());
+    a.fork_artifacts = place(std::mem::take(&mut a.fork_artifacts), n, jobs, |f| &mut f.0, |f| f.1);
     for d in a.artifact_downloads.iter_mut() {
         d.runs_at = n.origin(d.runs_at).report;
     }
-    let same = |x: &ArtifactDownload, y: &ArtifactDownload| {
-        (x.source, x.same_step, x.temp, x.zip_slip, x.literal_env, x.version_unknown)
-            == (y.source, y.same_step, y.temp, y.zip_slip, y.literal_env, y.version_unknown)
-    };
-    a.artifact_downloads = place(std::mem::take(&mut a.artifact_downloads), n, |d| &mut d.line, same);
+    let key = |d: &ArtifactDownload| (d.source, d.same_step, d.temp, d.zip_slip, d.literal_env, d.version_unknown);
+    a.artifact_downloads = place(std::mem::take(&mut a.artifact_downloads), n, jobs, |d| &mut d.line, key);
     a
 }
 
-/// See [`remap`]. `line` gives an item's line, `same` whether two items are the same finding.
-fn place<T>(items: Vec<T>, n: &Normalized, line: impl Fn(&mut T) -> &mut usize, same: impl Fn(&T, &T) -> bool) -> Vec<T> {
-    let mut placed: Vec<(Origin, T)> = items
+/// The job each line of the plain form is in, as the index of the line of its key, for lines
+/// counted from 0. In that form a job's key is the only text two spaces in under a top-level
+/// `jobs:` (script lines are deeper), and an empty line belongs to what is around it.
+fn jobs_of(text: &str) -> Vec<Option<usize>> {
+    let (mut in_jobs, mut job) = (false, None);
+    text.split('\n')
+        .enumerate()
+        .map(|(i, l)| {
+            if l.is_empty() {
+            } else if !l.starts_with(' ') {
+                in_jobs = l == "jobs:";
+                job = None;
+            } else if in_jobs && l.starts_with("  ") && !l[2..].starts_with(' ') {
+                job = Some(i);
+            }
+            job
+        })
+        .collect()
+}
+
+/// See [`remap`]. `line` gives an item's line, `key` what makes two items at a line the same
+/// finding.
+fn place<T, K: std::hash::Hash + Eq>(
+    items: Vec<T>,
+    n: &Normalized,
+    jobs: &[Option<usize>],
+    line: impl Fn(&mut T) -> &mut usize,
+    key: impl Fn(&T) -> K,
+) -> Vec<T> {
+    let job = |at: usize| jobs.get(at.wrapping_sub(1)).copied().flatten();
+    let placed: Vec<(Origin, Option<usize>, T)> = items
         .into_iter()
         .map(|mut t| {
             let at = line(&mut t);
-            let origin = n.origin(*at);
+            let (origin, job) = (n.origin(*at), job(*at));
             *at = origin.report;
-            (origin, t)
+            (origin, job, t)
         })
         .collect();
-    // Where each line's own (not aliased) findings are.
-    let mut own: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (i, (o, _)) in placed.iter().enumerate().filter(|(_, (o, _))| !o.via_alias) {
-        own.entry(o.report).or_default().push(i);
-    }
-    let copies: HashSet<usize> = placed
-        .iter()
-        .enumerate()
-        .filter(|(_, (o, t))| o.via_alias && own.get(&o.written).is_some_and(|at| at.iter().any(|&j| same(t, &placed[j].1))))
-        .map(|(i, _)| i)
-        .collect();
+    // Each line's own (not aliased) findings, by job, line and finding.
+    let own: HashSet<(Option<usize>, usize, K)> =
+        placed.iter().filter(|(o, _, _)| !o.via_alias).map(|(o, j, t)| (*j, o.report, key(t))).collect();
     let mut out: Vec<T> = Vec::with_capacity(placed.len());
-    for (i, (_, mut t)) in placed.drain(..).enumerate() {
-        if copies.contains(&i) {
+    for (o, j, mut t) in placed {
+        let k = key(&t);
+        if o.via_alias && own.contains(&(j, o.written, k)) {
             continue;
         }
         let at = *line(&mut t);
-        if out.last_mut().is_some_and(|prev| *line(prev) == at && same(prev, &t)) {
+        if out.last_mut().is_some_and(|prev| *line(prev) == at && key(prev) == key(&t)) {
             continue;
         }
         out.push(t);
@@ -2594,10 +2621,10 @@ mod tests {
 
     #[test]
     fn json_style_detects_flow_documents() {
-        for t in ["{\"on\":\"push\"}", "\u{feff}  {", "\n{"] {
+        for t in ["{\"on\":\"push\"}", "\u{feff}  {", "\n{", "# a comment\r\n\n  {\"on\": \"push\"}"] {
             assert!(json_style(t), "{t:?}");
         }
-        for t in ["on: push", "# {"] {
+        for t in ["on: push", "# {", "# x\non: {push: {}}", ""] {
             assert!(!json_style(t), "{t:?}");
         }
     }
@@ -3654,10 +3681,9 @@ mod tests {
             .replace("github.event.pull_request.head.sha", "env.HEAD")
             .replace("jobs:\n", "env:\n  HEAD: ${{ github.event.pull_request.head.sha }}\njobs:\n");
         assert_eq!(analyze(&env).pr_head_checkouts, vec![15]);
-        // Both steps open. Updated for the YAML parser: the aliased `ref:` is the same finding as
-        // the one where it is written, so it is listed once there (the line reader listed both).
+        // Both steps open, in two jobs: both are reported.
         let open = text.replace("    if: github.event.pull_request.head.repo.full_name == github.repository\n", "");
-        assert_eq!(analyze(&open).pr_head_checkouts, vec![7]);
+        assert_eq!(analyze(&open).pr_head_checkouts, vec![7, 12]);
         // Only the last anchor of a name counts.
         let redefined = text
             .replace("  b:\n    steps:\n", "  b:\n    steps:\n      - uses: actions/checkout@v4\n        with: &w\n          ref: main\n");
@@ -3820,7 +3846,7 @@ mod tests {
         }
         // On a step, and on an aliased step.
         let step = "on:\n  pull_request_target:\n    types: [labeled]\njobs:\n  t:\n    steps:\n      - &co\n        if: github.event.pull_request.head.repo.fork == false\n        uses: actions/checkout@v4\n        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n      - *co\n";
-        // Updated for the YAML parser: an aliased step is listed once, where it is written, when
+        // Updated for the YAML parser: an aliased step in the same job is listed once, where it is written, when
         // it is listed there (the line reader listed the alias too).
         assert_eq!(analyze(step).deleted_fork_checkouts, vec![11]);
         // A checkout with no guard at all is an ordinary one, beside one with the flag.
@@ -3976,7 +4002,7 @@ mod tests {
         let alias =
             format!("{head}    steps:\n      - &co\n        uses: actions/checkout@v4\n        with:\n          {sha}\n      - *co\n");
         let a = analyze(&alias);
-        // Updated for the YAML parser: an aliased step is listed once, where it is written.
+        // Updated for the YAML parser: an aliased step in the same job is listed once, where it is written.
         assert_eq!((a.pr_head_checkouts, a.refused_checkouts), (vec![8], vec![8]));
     }
 }
@@ -4475,6 +4501,52 @@ mod parsed_tests {
     }
 
     #[test]
+    fn an_alias_in_another_job_is_its_own_finding() {
+        // The anchor in a job gated by an environment, the alias in an open, self-hosted job that
+        // holds a secret: the other job can differ in every way that matters, so both are listed.
+        let checkout = "on: issue_comment\npermissions: {}\njobs:\n  a:\n    runs-on: ubuntu-latest\n    environment: review\n    steps:\n      - &co\n        run: gh pr checkout ${{ github.event.issue.number }}\n  b:\n    runs-on: [self-hosted]\n    steps:\n      - *co\n      - run: make\n        env:\n          T: ${{ secrets.DEPLOY_FICTIONAL }}\n";
+        assert_eq!(analyze(checkout).pr_head_checkouts, vec![9, 13]);
+        assert_eq!(old(checkout).pr_head_checkouts, vec![9, 13], "as the line reader listed them");
+        let target = format!("on: pull_request_target\npermissions: {{}}\njobs:\n  a:\n    runs-on: ubuntu-latest\n    environment: review\n    steps:\n      - &co\n        uses: actions/checkout@v4\n        with:\n          ref: {SHA}\n  b:\n    runs-on: [self-hosted]\n    steps:\n      - *co\n      - run: make\n        env:\n          T: ${{{{ secrets.DEPLOY_FICTIONAL }}}}\n");
+        assert_eq!(analyze(&target).pr_head_checkouts, vec![11, 15]);
+        let a = analyze(&target);
+        assert_eq!(a.uses.iter().map(|u| u.0).collect::<Vec<_>>(), vec![9, 15], "its action too");
+        let injection = "on: issues\npermissions: {}\njobs:\n  a:\n    runs-on: ubuntu-latest\n    environment: review\n    steps:\n      - &s\n        run: echo ${{ github.event.issue.title }}\n  b:\n    runs-on: [self-hosted]\n    steps:\n      - *s\n      - run: make\n        env:\n          T: ${{ secrets.DEPLOY_FICTIONAL }}\n";
+        let title = || "github.event.issue.title".to_string();
+        assert_eq!(analyze(injection).injections, vec![(9, title()), (13, title())]);
+        // A list of steps aliased into another job, and a whole job aliased: each job's own.
+        let steps = "on: issues\njobs:\n  a:\n    runs-on: x\n    steps: &s\n      - run: echo ${{ github.event.issue.title }}\n  b:\n    runs-on: y\n    steps: *s\n";
+        assert_eq!(analyze(steps).injections, vec![(6, title()), (9, title())]);
+        let job = "on: issues\njobs:\n  a: &j\n    runs-on: x\n    steps:\n      - run: echo ${{ github.event.issue.title }}\n  b: *j\n";
+        assert_eq!(analyze(job).injections, vec![(6, title()), (7, title())]);
+        // In the same job it is still listed once, where it is written.
+        let same = injection.replace("  b:\n    runs-on: [self-hosted]\n    steps:\n", "");
+        assert_eq!(analyze(&same).injections, vec![(9, title())]);
+    }
+
+    #[test]
+    fn a_script_with_an_invisible_character_is_read_as_written() {
+        // A line or paragraph separator, NEL or DEL in a script cannot be written in the plain
+        // form the line reader reads: the file is read line by line, as it is, and Coverage says so.
+        for c in ['\u{2028}', '\u{2029}', '\u{85}', '\u{7f}', '\u{1}'] {
+            let text = format!("on: issue_comment\njobs:\n  a:\n    runs-on: x\n    steps:\n      - run: |\n          # note{c}\n          gh pr checkout 1\n");
+            assert!(matches!(read(&text), Reading::Lines), "{c:?}");
+            assert_eq!(analyze(&text).pr_head_checkouts, vec![8], "{c:?}");
+        }
+        // The same under another key that is read as a script or a reference, and in any value
+        // over several lines.
+        for text in [
+            "on: issue_comment\njobs:\n  a:\n    runs-on: x\n    steps:\n      - uses: \"actions/checkout@v4\\u2028\"\n",
+            "on: push\nenv:\n  A: \"one\\ntwo\\u2028\"\n",
+        ] {
+            assert!(matches!(read(text), Reading::Lines), "{text}");
+        }
+        // A one-line value of another key keeps its escape: nothing reads it as a script.
+        let name = "on: push\njobs:\n  a:\n    name: \"x\\u2028\"\n    runs-on: x\n";
+        assert!(matches!(read(name), Reading::Parsed(_)));
+    }
+
+    #[test]
     fn what_the_parser_refuses_or_limits() {
         // A key defined twice: GitHub refuses the file. It is read line by line, as before.
         let twice = "on: push\npermissions: read-all\npermissions: write-all\njobs:\n  a:\n    runs-on: x\n";
@@ -4484,6 +4556,9 @@ mod parsed_tests {
         let json = "{\"on\": \"push\", \"on\": \"pull_request_target\"}";
         assert!(matches!(read(json), Reading::Unread(Unread::Json)));
         assert!(analyze_read(json, &read(json), &|r| Some(r.to_string())).is_none());
+        // So is one after a comment.
+        let commented = format!("# generated\n{json}");
+        assert!(matches!(read(&commented), Reading::Unread(Unread::Json)));
         // Over a limit, or a circular alias: not assessed, never read as clean.
         let circular = "on: push\njobs: &j\n  a: *j\n";
         assert!(matches!(read(circular), Reading::Unread(Unread::Limits)));

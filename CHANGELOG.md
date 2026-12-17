@@ -154,9 +154,11 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   collections over several lines, quoted and folded scripts, explicit keys, comments in odd places
   and YAML anchors and aliases no longer hide a pattern, and a JSON-style workflow is read
   instead of leaving the repository's workflows unassessed. Line numbers are still the file's
-  own; what an alias brings in is reported at the alias, and an aliased step is listed once,
-  where it is written, when it is listed there. A file the parser does not accept is read line by
-  line as before, and a file over its size, depth or alias limits, or JSON it does not accept, is
+  own; what an alias brings in is reported at the alias, and an aliased step in the same job is
+  listed once, where it is written, when it is listed there (one in another job is that job's
+  own). A file the parser does not accept, or with a script or multi-line value holding a control
+  or invisible character such as U+2028, is read line by line as before, and a file over its
+  size, depth or alias limits, or JSON it does not accept, is
   not assessed; Coverage lists each. Comparing with a `--baseline` from before this change can
   show findings that aliases used to hide as new (for example an aliased list of steps that hands
   secrets to another job), and some `file:line` details can move.
