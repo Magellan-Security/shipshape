@@ -645,6 +645,14 @@ impl Collector<'_> {
             }
         });
         let fetched: Vec<Resp> = fetched.into_iter().map(|m| m.into_inner().unwrap().expect("every ruleset is fetched")).collect();
+        self.place_rulesets(repos, wanted, &distinct, &fetched);
+    }
+
+    /// Gives each repository the rulesets behind its default branch, from the answers read once
+    /// per ruleset (`distinct[n]` was read through repository `distinct[n].1`, answered by
+    /// `fetched[n]`), and records what could not be read.
+    fn place_rulesets(&self, repos: &mut [Repo], wanted: Vec<(usize, Vec<u64>)>, distinct: &[(u64, String)], fetched: &[Resp]) {
+        const AREA: &str = "Ruleset bypass lists";
         for (i, ids) in wanted {
             let r = &mut repos[i];
             let mut list = Vec::new();
@@ -657,7 +665,10 @@ impl Collector<'_> {
                     failed.get_or_insert(resp);
                     continue;
                 }
-                let parsed = parse_ruleset(&resp.data);
+                let mut parsed = parse_ruleset(&resp.data);
+                // What GitHub said about the account running the scan holds for the repository
+                // it was asked through; other repositories that share the ruleset may differ.
+                parsed.read_here = distinct[n].1 == r.full_name;
                 if parsed.id == *id {
                     list.push(parsed);
                 } else {
@@ -1384,12 +1395,19 @@ fn force_push_exempt(data: &Value) -> Result<(Vec<ForcePushActor>, u64), &'stati
     Ok((list, more))
 }
 
-/// A ruleset's id, name, source and bypass list. Only actor types, ids and modes are kept.
+/// A ruleset's id, name, source and bypass list, and what GitHub said the account running the
+/// scan may do with it. Only actor types, ids and modes are kept.
 pub(crate) fn parse_ruleset(v: &Value) -> RulesetBypass {
     RulesetBypass {
         id: v["id"].as_u64().unwrap_or(0),
         name: s(v, "name"),
         source_type: s(v, "source_type"),
+        // Only GitHub's documented values; anything else is not known.
+        viewer_bypass: v["current_user_can_bypass"]
+            .as_str()
+            .filter(|m| matches!(*m, "always" | "pull_requests_only" | "never" | "exempt"))
+            .map(str::to_string),
+        read_here: false,
         actors: v["bypass_actors"].as_array().map(|a| {
             a.iter()
                 .map(|x| {
@@ -1871,6 +1889,56 @@ mod tests {
         let default_mode = parse_ruleset(&json!({"id": 9, "bypass_actors": [{"actor_type": "RepositoryRole", "actor_id": 5}]}));
         let a = &default_mode.actors.unwrap()[0];
         assert_eq!((a.actor_id, a.bypass_mode.as_str()), (Some(5), "always"));
+    }
+
+    #[test]
+    fn parse_ruleset_keeps_only_githubs_documented_answers_about_the_viewer() {
+        for mode in ["always", "pull_requests_only", "never", "exempt"] {
+            let r = parse_ruleset(&json!({"id": 7, "current_user_can_bypass": mode}));
+            assert_eq!(r.viewer_bypass.as_deref(), Some(mode));
+            assert!(!r.read_here, "set by the collector, not by the answer");
+        }
+        for other in [json!("sometimes"), json!("Never"), json!(1), Value::Null, json!(["always"])] {
+            assert_eq!(parse_ruleset(&json!({"id": 7, "current_user_can_bypass": other})).viewer_bypass, None, "{other}");
+        }
+        assert_eq!(parse_ruleset(&json!({"id": 7})).viewer_bypass, None);
+        // Nothing else from the answer is kept: no logins, names of teams or apps, or links.
+        let r = parse_ruleset(&json!({"id": 7, "name": "n", "current_user_can_bypass": "never",
+            "_links": {"html": {"href": "https://github.example/x"}}, "bypass_actors": [{"actor_type": "Team", "actor_id": 3, "name": "SECRET-TEAM"}]}));
+        let kept = serde_json::to_string(&r).unwrap();
+        assert!(!kept.contains("SECRET-TEAM") && !kept.contains("github.example"), "{kept}");
+    }
+
+    #[test]
+    fn the_viewers_answer_belongs_to_the_repository_the_ruleset_was_read_through() {
+        let gh = GitHub::offline();
+        let c = Collector { gh: &gh, org: "acme_fictional", gaps: Mutex::new(Vec::new()) };
+        let repo = |name: &str| Repo { name: name.into(), full_name: format!("acme_fictional/{name}"), ..Default::default() };
+        let mut repos = vec![repo("api"), repo("web"), repo("docs")];
+        // Ruleset 7 (hidden list) is read through `web`, ruleset 8 through `api`; `docs` shares 7.
+        let distinct = vec![(8, "acme_fictional/api".to_string()), (7, "acme_fictional/web".to_string())];
+        let fetched = vec![
+            Resp::answer(
+                200,
+                json!({"id": 8, "name": "repo-rules", "source_type": "Repository", "bypass_actors": [], "current_user_can_bypass": "always"}),
+                "",
+            ),
+            Resp::answer(
+                200,
+                json!({"id": 7, "name": "org-baseline", "source_type": "Organization", "current_user_can_bypass": "never"}),
+                "",
+            ),
+        ];
+        c.place_rulesets(&mut repos, vec![(0, vec![7, 8]), (1, vec![7]), (2, vec![7])], &distinct, &fetched);
+        let here = |r: &Repo| r.ruleset_bypass.as_ref().unwrap().iter().map(|k| (k.id, k.read_here)).collect::<Vec<_>>();
+        assert_eq!(here(&repos[0]), [(7, false), (8, true)]);
+        assert_eq!(here(&repos[1]), [(7, true)]);
+        assert_eq!(here(&repos[2]), [(7, false)]);
+        assert!(repos.iter().all(|r| r.ruleset_bypass.as_ref().unwrap().iter().all(|k| k.viewer_bypass.is_some())));
+        // The hidden organization list is still a Coverage gap in each repository: the answer about
+        // the viewer does not stand in for it.
+        let gaps = c.gaps.into_inner().unwrap();
+        assert_eq!(gaps.iter().filter(|g| g.area == "Ruleset bypass lists" && g.status == 403).count(), 3, "{gaps:?}");
     }
 
     #[test]

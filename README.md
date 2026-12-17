@@ -79,7 +79,7 @@ startups whose GitHub organization grew faster than anyone had time to configure
 |---|---|
 | Identity & access | Two-factor requirement and stragglers, base permission, owner count, non-owners with organization-wide admin through organization roles, outside collaborators with admin, stale invitations |
 | Organization settings | Who can create public repositories, change visibility, delete or fork; security defaults for new repositories |
-| Branch protection | Unprotected default branches, missing reviews, force pushes (and who is exempt from the block), admin bypass (classic rules and ruleset bypass lists), code owner review not required (classic protection and rulesets together) |
+| Branch protection | Unprotected default branches, missing reviews, force pushes (and who is exempt from the block), admin bypass (classic rules and ruleset bypass lists, including organization and enterprise owners), code owner review not required (classic protection and rulesets together) |
 | Code security | Open secret, Dependabot and code scanning alerts, with leaked secrets ranked by what GitHub reports (still active, publicly leaked, pushed past push protection, found in several repositories); scanners that are switched off; push protection and who can bypass it; bypassed secrets closed as test values or false positives; security policy; no automated dependency updates (Dependabot or Renovate) |
 | Actions & CI/CD | Permissive organization-wide Actions defaults, `pull_request_target` checkouts, artifacts from another run unpacked where privileged steps run, script injection, unpinned third-party actions (a workflow dependency lockfile counts as a pin for the workflows it covers), action versions a published GitHub advisory lists as affected (commit pins included), actions from archived repositories, writable default tokens, self-hosted runners on public repositories, runner groups that let public repositories use organization runners, secrets or write tokens sent to fork pull requests, workflows from first-time contributors running without approval, old secrets, unprotected production environments |
 | Apps, keys & webhooks | Apps with administrative write access, write deploy keys, unused keys, webhooks without TLS verification or a secret |
@@ -532,10 +532,15 @@ one organization over time. It is not a certification.
   public repositories unless an Actions policy allows it. Shipshape does not read those
   policies, so ACT-001 still lists such a workflow (and says GitHub blocks it by default), and
   an attack path that rests on it is listed as not fully assessed.
-- Ruleset bypass lists are read where GitHub shows them (to repository admins for repository
-  rulesets and to organization owners for organization rulesets). Elsewhere the
+- Some ruleset bypass lists. GitHub returns a ruleset's bypass list only to people who can edit
+  that ruleset: repository admins for a repository ruleset, organization owners for an
+  organization ruleset, enterprise owners for an enterprise ruleset. Where a list is hidden, the
   administrator-bypass check is marked not assessed for that repository, unless another rule on
-  the branch already shows a bypass. Bypass by enterprise owners is not considered.
+  the branch already shows a bypass. GitHub does say whether the account running the scan can
+  bypass each ruleset, and the report repeats that answer where it is plain (an organization
+  owner who cannot, or an account that can at any time). It is never counted as a pass: it
+  describes one account, not the list. Bypasses that already happened (Rule Insights) are not
+  read.
 - Organizations with thousands of repositories will hit the API rate limit (about 16 requests
   per repository, plus one for each ruleset that protects a default branch). Use `--repo` to
   scope a run.
