@@ -1,5 +1,5 @@
 //! What the organization's audit log says: recent security-relevant changes (ORG-007) and
-//! owners with no recorded action (IAM-011). GitHub offers the audit log API only on GitHub
+//! owners with no recorded action (IAM-012). GitHub offers the audit log API only on GitHub
 //! Enterprise Cloud (and Enterprise Server), to organization owners; on Free and Team both
 //! checks do not apply, and say why.
 
@@ -11,7 +11,7 @@ use crate::model::{Repo, Snapshot};
 pub(crate) const AREA_AUDIT_LOG: &str = "Audit log";
 pub(crate) const AREA_OWNER_ACTIVITY: &str = "Owner activity (audit log)";
 
-/// ORG-007 looks this many days back, IAM-011 this many. GitHub keeps web events for 180 days
+/// ORG-007 looks this many days back, IAM-012 this many. GitHub keeps web events for 180 days
 /// and Git events for 7.
 pub(crate) const EVENT_DAYS: i64 = 30;
 pub(crate) const OWNER_DAYS: i64 = 90;
@@ -148,11 +148,23 @@ fn capitalised(s: &str) -> String {
     chars.next().map(|f| f.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
-/// Logins of the owners, when the owner list was read.
-fn owners(snap: &Snapshot) -> Option<HashSet<&str>> {
+/// Logins of the owners in lowercase (GitHub logins are case-insensitive), when the owner list
+/// was read.
+fn owners(snap: &Snapshot) -> Option<HashSet<String>> {
     snap.viewer.role.as_ref()?;
-    let owners: HashSet<&str> = snap.members.as_ref()?.iter().filter(|m| m.role == "admin").map(|m| m.login.as_str()).collect();
+    let owners: HashSet<String> =
+        snap.members.as_ref()?.iter().filter(|m| m.role == "admin").map(|m| m.login.to_ascii_lowercase()).collect();
     (!owners.is_empty()).then_some(owners)
+}
+
+/// A link to a person: their page as GitHub gave it in the member list, else one built from a
+/// checked login, else none. Logins are compared without regard to case, as GitHub does.
+fn person_url(c: &Ctx, web: &str, login: &str) -> String {
+    match c.snap.members.iter().flatten().find(|m| m.login.eq_ignore_ascii_case(login)) {
+        Some(m) => m.html_url.clone(),
+        None if is_audit_login(login) => format!("{web}/{login}"),
+        None => String::new(),
+    }
 }
 
 struct Group<'a> {
@@ -194,7 +206,7 @@ pub(super) fn recent_changes(c: &Ctx) -> Outcome {
                 None => {}
             },
             "org.update_member" => match &owners {
-                Some(o) if o.contains(target) => said.push("an owner now".into()),
+                Some(o) if o.contains(&target.to_ascii_lowercase()) => said.push("an owner now".into()),
                 Some(_) => said.push("not an owner now".into()),
                 None => {}
             },
@@ -202,7 +214,7 @@ pub(super) fn recent_changes(c: &Ctx) -> Outcome {
             "repo.access" => match repo {
                 Some(r) if r.is_public() => said.push("public now".into()),
                 Some(_) => continue,
-                None => said.push("no longer listed under this name".into()),
+                None => said.push("not in this scan (archived, renamed, deleted, or not visible to this token)".into()),
             },
             "integration_installation.create" => {
                 if c.snap.installations.iter().flatten().any(|inst| inst.app_slug == *target && inst.repository_selection == "all") {
@@ -226,12 +238,7 @@ pub(super) fn recent_changes(c: &Ctx) -> Outcome {
         }
         let url = match (repo, action.target) {
             (Some(r), _) => r.html_url.clone(),
-            // A member's own page as GitHub gave it, else one built from a checked login.
-            (None, Target::User) => match c.snap.members.iter().flatten().find(|m| m.login == *target) {
-                Some(m) => m.html_url.clone(),
-                None if is_audit_login(target) => format!("{web}/{target}"),
-                None => String::new(),
-            },
+            (None, Target::User) => person_url(c, &web, target),
             _ => String::new(),
         };
         items.push(Item { name, url, detail, repo: repo.map(|r| r.name.clone()).unwrap_or_default(), ..Default::default() });
@@ -263,7 +270,7 @@ pub(super) fn recent_changes(c: &Ctx) -> Outcome {
     out
 }
 
-/// IAM-011: owners with no event in the audit log in the window.
+/// IAM-012: owners with no event in the audit log in the window.
 pub(super) fn quiet_owners(c: &Ctx) -> Outcome {
     let Some(act) = &c.snap.owner_activity else {
         return not_read(c, AREA_OWNER_ACTIVITY, "owner activity in the audit log");
@@ -274,15 +281,10 @@ pub(super) fn quiet_owners(c: &Ctx) -> Outcome {
         .iter()
         .map(|login| {
             let mut detail = format!("no recorded action since {}", act.since);
-            if *login == c.snap.viewer.login {
+            if login.eq_ignore_ascii_case(&c.snap.viewer.login) {
                 detail.push_str("; this is the account running this scan");
             }
-            let url = match c.snap.members.iter().flatten().find(|m| m.login == *login) {
-                Some(m) => m.html_url.clone(),
-                None if is_audit_login(login) => format!("{web}/{login}"),
-                None => String::new(),
-            };
-            Item { name: login.clone(), url, detail, ..Default::default() }
+            Item { name: login.clone(), url: person_url(c, &web, login), detail, ..Default::default() }
         })
         .collect();
     let mut out = Outcome::from_items(items, act.checked, act.unread.len(), "");
@@ -339,6 +341,8 @@ mod tests {
             ev("repo.access", "lee_fictional", "2026-10-12", "infra"),
             ev("repo.access", "lee_fictional", "2026-10-13", "gone"),
             ev("org.update_member", "robin_fictional", "2026-10-14", "noor_fictional"),
+            // Logins are case-insensitive: this is the owner sam_fictional.
+            ev("org.update_member", "robin_fictional", "2026-10-15", "SAM_FICTIONAL"),
             ev("integration_installation.create", "kai_fictional", "2026-10-15", "deploy-bot_fictional"),
             ev("org.set_default_workflow_permissions", "(not a login)", "2026-10-16", ""),
         ]);
@@ -356,12 +360,16 @@ mod tests {
                     "once since 2026-10-02, latest by robin_fictional; still not required (see IAM-001)"
                 ),
                 (
+                    "Role changed between owner and member · SAM_FICTIONAL · 2026-10-15",
+                    "once since 2026-10-02, latest by robin_fictional; an owner now"
+                ),
+                (
                     "Role changed between owner and member · noor_fictional · 2026-10-14",
                     "once since 2026-10-02, latest by robin_fictional; not an owner now"
                 ),
                 (
                     "Repository visibility changed · gone · 2026-10-13",
-                    "once since 2026-10-02, latest by lee_fictional; no longer listed under this name"
+                    "once since 2026-10-02, latest by lee_fictional; not in this scan (archived, renamed, deleted, or not visible to this token)"
                 ),
                 ("Repository visibility changed · web-app · 2026-10-12", "once since 2026-10-02, latest by lee_fictional; public now"),
                 ("Branch protection rule deleted · api · 2026-10-20", "2 times since 2026-10-02, latest by sam_fictional"),
@@ -380,6 +388,8 @@ mod tests {
         assert_eq!((api.repo.as_str(), api.url.as_str()), ("api", "https://github.example/acme_fictional/api"));
         let person = f.items.iter().find(|i| i.name.contains("noor_fictional")).unwrap();
         assert_eq!(person.url, "https://github.example/noor_fictional");
+        let owner = f.items.iter().find(|i| i.name.contains("SAM_FICTIONAL")).unwrap();
+        assert_eq!(owner.url, "https://github.example/sam_fictional", "the member's own page, found without regard to case");
         assert!(f.note.contains("prompt to confirm") && f.note.contains("code security configurations"), "{}", f.note);
         assert!(f.upgrade.is_none());
     }
@@ -473,8 +483,11 @@ mod tests {
 
     #[test]
     fn owners_with_no_recorded_action_are_listed_with_what_that_can_mean() {
-        let audit = run(&with_owners(&["robin_fictional", "kai_fictional"], 4, &[]));
-        let f = finding(&audit, "IAM-011");
+        // The scan's own login in another case is still the account running it.
+        let mut snap = with_owners(&["robin_fictional", "kai_fictional"], 4, &[]);
+        snap.viewer.login = "Robin_Fictional".into();
+        let audit = run(&snap);
+        let f = finding(&audit, "IAM-012");
         assert_eq!(f.status, Status::Fail);
         let items: Vec<(&str, &str, &str)> = f.items.iter().map(|i| (i.name.as_str(), i.detail.as_str(), i.url.as_str())).collect();
         assert_eq!(
@@ -490,11 +503,11 @@ mod tests {
         );
         assert!(f.note.contains("not GitHub's definition of a dormant user") && f.note.contains("Git events for 7 days"), "{}", f.note);
 
-        let f = finding(&run(&with_owners(&[], 4, &[])), "IAM-011").clone();
+        let f = finding(&run(&with_owners(&[], 4, &[])), "IAM-012").clone();
         assert_eq!((f.status, f.unknown), (Status::Pass, 0));
-        let f = finding(&run(&with_owners(&[], 3, &["sam_fictional"])), "IAM-011").clone();
+        let f = finding(&run(&with_owners(&[], 3, &["sam_fictional"])), "IAM-012").clone();
         assert!(f.partly_clear(), "an owner not looked up is not clear");
-        let f = finding(&run(&with_owners(&[], 1, &["a", "b"])), "IAM-011").clone();
+        let f = finding(&run(&with_owners(&[], 1, &["a", "b"])), "IAM-012").clone();
         assert_eq!(f.status, Status::Unknown);
     }
 
@@ -502,19 +515,19 @@ mod tests {
     fn owner_activity_not_read() {
         // The demo is on Team: not applicable, tagged.
         let audit = run(&crate::demo::snapshot());
-        let f = finding(&audit, "IAM-011");
+        let f = finding(&audit, "IAM-012");
         assert_eq!(f.status, Status::NotApplicable);
         assert_eq!(f.upgrade.as_ref().map(|u| u.needs.as_str()), Some("Needs GitHub Enterprise Cloud"));
         // An older snapshot.
         let mut snap = with_owners(&[], 1, &[]);
         snap.owner_activity = None;
-        let f = finding(&run(&snap), "IAM-011").clone();
+        let f = finding(&run(&snap), "IAM-012").clone();
         assert!(f.status == Status::Unknown && f.note.contains(crate::checks::OLDER_SHIPSHAPE), "{}", f.note);
         assert!(crate::checks::derived_gaps(&snap).iter().any(|g| g.area == AREA_OWNER_ACTIVITY));
         // A refused audit log stops the owner lookups; its row is the reason, and no second row is added.
         snap.audit_log = None;
         snap.gaps.push(Gap { area: AREA_AUDIT_LOG.into(), status: 403, message: "Forbidden".into(), ..Default::default() });
-        let f = finding(&run(&snap), "IAM-011").clone();
+        let f = finding(&run(&snap), "IAM-012").clone();
         assert!(f.note.starts_with("Owner activity in the audit log could not be read (see Coverage)."), "{}", f.note);
         assert!(crate::checks::derived_gaps(&snap).iter().all(|g| g.area != AREA_OWNER_ACTIVITY && g.area != AREA_AUDIT_LOG));
     }
@@ -533,6 +546,6 @@ mod tests {
         let html = crate::report::render(&snap, &audit, &crate::report::Meta::default());
         assert_eq!(html.matches("<script>").count(), 1, "only the report's own script");
         assert!(!html.contains("<img src=x") && !html.contains("href=\"javascript:") && !html.contains("<b>x</b>"));
-        assert!(finding(&audit, "IAM-011").items.iter().all(|i| i.url.is_empty()));
+        assert!(finding(&audit, "IAM-012").items.iter().all(|i| i.url.is_empty()));
     }
 }

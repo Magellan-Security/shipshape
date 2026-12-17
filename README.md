@@ -361,7 +361,7 @@ to do next. Tokens are never accepted on the command line.
 | Classic token with `repo` and `read:org`, run by an organization owner | Almost everything |
 | Add `admin:org` | Organization-level Actions policy, secrets, runners, runner groups and fork pull request defaults, the bypass lists of organization rulesets, and who holds each organization role |
 | Add `admin:org_hook` | Organization webhooks |
-| Add `read:audit_log` (GitHub Enterprise Cloud) | Security-relevant changes from the audit log (ORG-007) and owners with no recorded action (IAM-011). This scope only reads |
+| Add `read:audit_log` (GitHub Enterprise Cloud) | Security-relevant changes from the audit log (ORG-007) and owners with no recorded action (IAM-012). This scope only reads |
 
 The `admin:` scopes are optional. They would also let a token change settings, which Shipshape
 never does; for a token that cannot, use a fine-grained one. A link that prefills a classic token
@@ -454,11 +454,17 @@ use. A failing check whose fix needs more than the organization has is tagged, f
 what can be done on the current plan. The plan and product use are also listed under Coverage.
 
 GitHub offers the audit log API only on GitHub Enterprise Cloud (and Enterprise Server), and
-only to organization owners. On Free and Team, ORG-007 and IAM-011 are marked not applicable
+only to organization owners. On Free and Team, ORG-007 and IAM-012 are marked not applicable
 with that reason, tagged "Needs GitHub Enterprise Cloud", and no audit log request is sent; an
 owner can still review the audit log in the web interface. On Enterprise Cloud it is read with
-at most one request per kind of change (25) and one per owner (at most 25), and a refused first
-request stops the rest.
+at most one request per kind of change (25) and one per owner (at most 25). A first request
+GitHub refuses (401, 403, 404 or the rate limit) stops the rest; a server or network error
+leaves out only that request. GitHub's reference says a classic token needs `admin:org` to see
+an organization's full details, and a GitHub App the Organization plan permission to see its
+plan, so a narrower token may not be shown the plan. Shipshape then sends one audit log
+request, and if GitHub refuses it both checks are unknown, with the reason under Coverage.
+IAM-012 looks up at most 25 owners, so in an organization with more than 50 owners more are left
+unread than are looked up, and it stays unknown; review the owner list by hand there.
 
 ## The report
 

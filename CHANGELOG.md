@@ -158,7 +158,7 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   per kind of change (at most 25), only as an owner, and none on Free and Team, where the check
   is not applicable and tagged "Needs GitHub Enterprise Cloud". Only the action, who, the day and
   the target are kept. A classic token needs `read:audit_log`; the fine-grained template already
-  has Administration (organization): read. IAM-011 (Info), from the same API: owners with no
+  has Administration (organization): read. IAM-012 (Info), from the same API: owners with no
   recorded action in the audit log for 90 days, one lookup of one event per owner (at most 25),
   worded as a list to confirm: it is not GitHub's dormant-user report, which has no organization
   API.

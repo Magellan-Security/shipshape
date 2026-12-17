@@ -74,9 +74,9 @@ const AREA_PERMISSIONS: &[(&str, &str)] = &[
     ("Organization fork pull request settings (private repositories)", "organization_administration"),
     ("Organization fork pull request approval policy", "organization_administration"),
     ("Code security configuration defaults", "organization_administration"),
-    // GitHub Enterprise Cloud only; GitHub lists `GET /orgs/{org}/audit-log` under this permission.
-    (crate::checks::audit::AREA_AUDIT_LOG, "organization_administration"),
-    (crate::checks::audit::AREA_OWNER_ACTIVITY, "organization_administration"),
+    // The audit log areas are not here: GitHub lists `GET /orgs/{org}/audit-log` under
+    // Administration (organization): read, but on Free and Team no permission helps, so the
+    // collector names it on the gap only where the API exists (see `audit_refusal`).
     ("Organization Actions secrets", "organization_secrets"),
     ("Organization self-hosted runners", "organization_self_hosted_runners"),
     ("Organization runner groups", "organization_self_hosted_runners"),
@@ -542,7 +542,7 @@ Before you scan:
   - GitHub documents no fine-grained permission for the billing reads, so the paid security
     features may still show as not read.
   - On GitHub Enterprise Cloud, Administration (organization): read also reads the audit log
-    (ORG-007, IAM-011). For a classic token add the read-only read:audit_log scope.
+    (ORG-007, IAM-012). For a classic token add the read-only read:audit_log scope.
   - This is for github.com. For GitHub Enterprise Server, create the token on your server.
 
 A classic token instead, with the repo and read:org scopes (this link is not documented by
@@ -593,8 +593,12 @@ mod tests {
     #[test]
     fn the_audit_log_asks_for_the_read_only_scope() {
         // `read:audit_log` only reads, so it is named before `admin:org`, which also writes.
-        let audit = Gap { area: "Audit log".into(), status: 403, needed_scopes: "admin:org, read:audit_log".into(), ..Default::default() };
+        let mut audit =
+            Gap { area: "Audit log".into(), status: 403, needed_scopes: "admin:org, read:audit_log".into(), ..Default::default() };
         assert_eq!(missing_scope(&audit, &["repo", "read:org"]), Some("read:audit_log"));
+        // No permission is guessed from the area: on Free or Team none would help.
+        assert_eq!(describe(&gap_permissions(&audit)), None);
+        audit.needed_permissions = "organization_administration=read".into();
         assert_eq!(describe(&gap_permissions(&audit)).as_deref(), Some("Administration (organization): read"));
     }
 
@@ -651,7 +655,7 @@ mod tests {
     #[test]
     fn every_mapped_area_is_one_the_collector_names() {
         // Areas are written in the collector or as `AREA_` constants beside the checks.
-        let source = [include_str!("collect.rs"), include_str!("checks/mod.rs"), include_str!("checks/audit.rs")].concat();
+        let source = [include_str!("collect.rs"), include_str!("checks/mod.rs")].concat();
         for (area, key) in AREA_PERMISSIONS {
             assert!(source.contains(&format!("\"{area}\"")), "{area} is not a Coverage area");
             assert!(!label(key).starts_with('`'), "{key} has no label");

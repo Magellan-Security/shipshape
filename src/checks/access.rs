@@ -206,7 +206,7 @@ pub fn checks() -> Vec<Check> {
             run: org_role_admins,
         },
         Check {
-            id: "IAM-011",
+            id: "IAM-012",
             title: "Owners with no recorded action in the audit log for 90 days",
             severity: Severity::Info,
             category: Category::Access,
