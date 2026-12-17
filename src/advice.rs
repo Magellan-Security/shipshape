@@ -76,6 +76,7 @@ const AREA_PERMISSIONS: &[(&str, &str)] = &[
     ("Code security configuration defaults", "organization_administration"),
     // GitHub Enterprise Cloud only; GitHub lists `GET /orgs/{org}/audit-log` under this permission.
     (crate::checks::audit::AREA_AUDIT_LOG, "organization_administration"),
+    (crate::checks::audit::AREA_OWNER_ACTIVITY, "organization_administration"),
     ("Organization Actions secrets", "organization_secrets"),
     ("Organization self-hosted runners", "organization_self_hosted_runners"),
     ("Organization runner groups", "organization_self_hosted_runners"),
@@ -541,7 +542,7 @@ Before you scan:
   - GitHub documents no fine-grained permission for the billing reads, so the paid security
     features may still show as not read.
   - On GitHub Enterprise Cloud, Administration (organization): read also reads the audit log
-    (ORG-007). For a classic token add the read-only read:audit_log scope.
+    (ORG-007, IAM-011). For a classic token add the read-only read:audit_log scope.
   - This is for github.com. For GitHub Enterprise Server, create the token on your server.
 
 A classic token instead, with the repo and read:org scopes (this link is not documented by

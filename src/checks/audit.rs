@@ -1,6 +1,7 @@
-//! What the organization's audit log says: recent security-relevant changes (ORG-007).
-//! GitHub offers the audit log API only on GitHub Enterprise Cloud (and Enterprise Server), to
-//! organization owners; on Free and Team the check does not apply, and says why.
+//! What the organization's audit log says: recent security-relevant changes (ORG-007) and
+//! owners with no recorded action (IAM-011). GitHub offers the audit log API only on GitHub
+//! Enterprise Cloud (and Enterprise Server), to organization owners; on Free and Team both
+//! checks do not apply, and say why.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -8,9 +9,14 @@ use super::{access::web_base, Ctx, Item, Outcome, Status};
 use crate::model::{Repo, Snapshot};
 
 pub(crate) const AREA_AUDIT_LOG: &str = "Audit log";
+pub(crate) const AREA_OWNER_ACTIVITY: &str = "Owner activity (audit log)";
 
-/// ORG-007 looks this many days back. GitHub keeps web events for 180 days.
+/// ORG-007 looks this many days back, IAM-011 this many. GitHub keeps web events for 180 days
+/// and Git events for 7.
 pub(crate) const EVENT_DAYS: i64 = 30;
+pub(crate) const OWNER_DAYS: i64 = 90;
+/// At most this many owners are looked up in a scan, one request each.
+pub(crate) const OWNER_LIMIT: usize = 25;
 /// Events read per action: one page.
 pub(crate) const EVENTS_PER_ACTION: usize = 100;
 
@@ -107,9 +113,11 @@ pub(crate) fn audit_log_unavailable(snap: &Snapshot) -> bool {
 
 /// Whether the snapshot should hold what the audit log says, and does not, with no recorded
 /// reason: a snapshot written before Shipshape read it.
-pub(crate) fn missing(snap: &Snapshot) -> [(&'static str, bool); 1] {
+pub(crate) fn missing(snap: &Snapshot) -> [(&'static str, bool); 2] {
     let wanted = !audit_log_unavailable(snap);
-    [(AREA_AUDIT_LOG, wanted && snap.audit_log.is_none())]
+    // A refused audit log stops the owner lookups too; its row says why for both.
+    let refused = super::recorded_gap(snap, AREA_AUDIT_LOG, "").is_some();
+    [(AREA_AUDIT_LOG, wanted && snap.audit_log.is_none()), (AREA_OWNER_ACTIVITY, wanted && !refused && snap.owner_activity.is_none())]
 }
 
 /// The outcome when `area` was not read: not applicable on a plan without the API, else unknown.
@@ -120,7 +128,8 @@ fn not_read(c: &Ctx, area: &str, what: &str) -> Outcome {
         out.note = format!("GitHub offers the audit log API only on GitHub Enterprise Cloud, and this organization is on the `{plan}` plan, so Shipshape cannot read {what}.");
         return out;
     }
-    Outcome::unknown(match super::recorded_gap(c.snap, area, "") {
+    let gap = super::recorded_gap(c.snap, area, "").or_else(|| super::recorded_gap(c.snap, AREA_AUDIT_LOG, ""));
+    Outcome::unknown(match gap {
         Some(g) if g.status == 0 => format!("{} (see Coverage).", g.message.trim_end_matches('.')),
         Some(_) => format!(
             "{} could not be read (see Coverage). GitHub offers the audit log API only on GitHub Enterprise Cloud, to organization owners.",
@@ -251,6 +260,39 @@ pub(super) fn recent_changes(c: &Ctx) -> Outcome {
     }
     note.push_str(" Changes made through code security configurations are not interpreted.");
     out.note = note;
+    out
+}
+
+/// IAM-011: owners with no event in the audit log in the window.
+pub(super) fn quiet_owners(c: &Ctx) -> Outcome {
+    let Some(act) = &c.snap.owner_activity else {
+        return not_read(c, AREA_OWNER_ACTIVITY, "owner activity in the audit log");
+    };
+    let web = web_base(c);
+    let items: Vec<Item> = act
+        .inactive
+        .iter()
+        .map(|login| {
+            let mut detail = format!("no recorded action since {}", act.since);
+            if *login == c.snap.viewer.login {
+                detail.push_str("; this is the account running this scan");
+            }
+            let url = match c.snap.members.iter().flatten().find(|m| m.login == *login) {
+                Some(m) => m.html_url.clone(),
+                None if is_audit_login(login) => format!("{web}/{login}"),
+                None => String::new(),
+            };
+            Item { name: login.clone(), url, detail, ..Default::default() }
+        })
+        .collect();
+    let mut out = Outcome::from_items(items, act.checked, act.unread.len(), "");
+    if out.status == Status::Unknown {
+        return out;
+    }
+    out.note = format!(
+        "Shipshape looked for any action by each owner in the organization's audit log since {}. The audit log records changes, not everyday use: it has no entry for browsing, signing in or opening issues, records single sign-on only where SAML is set up on the organization, keeps Git events for 7 days, and records API requests only when the enterprise turns that on. This is not GitHub's definition of a dormant user, which is an enterprise report with no organization API.",
+        act.since
+    );
     out
 }
 
@@ -418,18 +460,79 @@ mod tests {
         assert!(f.note.starts_with("The audit log could not be read (see Coverage)."), "{}", f.note);
     }
 
+    fn with_owners(inactive: &[&str], checked: usize, unread: &[&str]) -> Snapshot {
+        let mut snap = enterprise(vec![]);
+        snap.owner_activity = Some(crate::model::OwnerActivity {
+            since: "2026-08-03".into(),
+            checked,
+            inactive: inactive.iter().map(|s| s.to_string()).collect(),
+            unread: unread.iter().map(|s| s.to_string()).collect(),
+        });
+        snap
+    }
+
+    #[test]
+    fn owners_with_no_recorded_action_are_listed_with_what_that_can_mean() {
+        let audit = run(&with_owners(&["robin_fictional", "kai_fictional"], 4, &[]));
+        let f = finding(&audit, "IAM-011");
+        assert_eq!(f.status, Status::Fail);
+        let items: Vec<(&str, &str, &str)> = f.items.iter().map(|i| (i.name.as_str(), i.detail.as_str(), i.url.as_str())).collect();
+        assert_eq!(
+            items,
+            [
+                (
+                    "robin_fictional",
+                    "no recorded action since 2026-08-03; this is the account running this scan",
+                    "https://github.example/robin_fictional"
+                ),
+                ("kai_fictional", "no recorded action since 2026-08-03", "https://github.example/kai_fictional"),
+            ]
+        );
+        assert!(f.note.contains("not GitHub's definition of a dormant user") && f.note.contains("Git events for 7 days"), "{}", f.note);
+
+        let f = finding(&run(&with_owners(&[], 4, &[])), "IAM-011").clone();
+        assert_eq!((f.status, f.unknown), (Status::Pass, 0));
+        let f = finding(&run(&with_owners(&[], 3, &["sam_fictional"])), "IAM-011").clone();
+        assert!(f.partly_clear(), "an owner not looked up is not clear");
+        let f = finding(&run(&with_owners(&[], 1, &["a", "b"])), "IAM-011").clone();
+        assert_eq!(f.status, Status::Unknown);
+    }
+
+    #[test]
+    fn owner_activity_not_read() {
+        // The demo is on Team: not applicable, tagged.
+        let audit = run(&crate::demo::snapshot());
+        let f = finding(&audit, "IAM-011");
+        assert_eq!(f.status, Status::NotApplicable);
+        assert_eq!(f.upgrade.as_ref().map(|u| u.needs.as_str()), Some("Needs GitHub Enterprise Cloud"));
+        // An older snapshot.
+        let mut snap = with_owners(&[], 1, &[]);
+        snap.owner_activity = None;
+        let f = finding(&run(&snap), "IAM-011").clone();
+        assert!(f.status == Status::Unknown && f.note.contains(crate::checks::OLDER_SHIPSHAPE), "{}", f.note);
+        assert!(crate::checks::derived_gaps(&snap).iter().any(|g| g.area == AREA_OWNER_ACTIVITY));
+        // A refused audit log stops the owner lookups; its row is the reason, and no second row is added.
+        snap.audit_log = None;
+        snap.gaps.push(Gap { area: AREA_AUDIT_LOG.into(), status: 403, message: "Forbidden".into(), ..Default::default() });
+        let f = finding(&run(&snap), "IAM-011").clone();
+        assert!(f.note.starts_with("Owner activity in the audit log could not be read (see Coverage)."), "{}", f.note);
+        assert!(crate::checks::derived_gaps(&snap).iter().all(|g| g.area != AREA_OWNER_ACTIVITY && g.area != AREA_AUDIT_LOG));
+    }
+
     #[test]
     fn hostile_values_are_escaped_in_the_report() {
-        let snap = enterprise(vec![
+        let mut snap = enterprise(vec![
             ev("integration_installation.create", "kai_fictional", "2026-10-15", "<img src=x onerror=alert(1)>"),
             ev("org.update_member", "kai_fictional", "2026-10-15", "\"><script>alert(1)</script>"),
             ev("hook.create", "kai_fictional", "2026-10-15", "javascript:alert(1)"),
         ]);
+        snap.owner_activity = Some(crate::model::OwnerActivity { checked: 1, inactive: vec!["<b>x</b>".into()], ..Default::default() });
         let audit = run(&snap);
         let f = finding(&audit, "ORG-007");
         assert!(f.items.iter().all(|i| i.url.is_empty()), "no link from a name that is not a login or a known repository");
         let html = crate::report::render(&snap, &audit, &crate::report::Meta::default());
         assert_eq!(html.matches("<script>").count(), 1, "only the report's own script");
-        assert!(!html.contains("<img src=x") && !html.contains("href=\"javascript:"));
+        assert!(!html.contains("<img src=x") && !html.contains("href=\"javascript:") && !html.contains("<b>x</b>"));
+        assert!(finding(&audit, "IAM-011").items.iter().all(|i| i.url.is_empty()));
     }
 }

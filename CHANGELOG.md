@@ -12,7 +12,7 @@ Shipshape has not had a release yet. This section describes what is on `main` to
 ### Added
 
 - `shipshape scan <org>`: a read-only audit of a GitHub organization through the GitHub API
-  (`GET` requests and GraphQL queries only), with 67 checks in seven areas:
+  (`GET` requests and GraphQL queries only), with 68 checks in seven areas:
   - Identity & access: two-factor requirement and members without it, base permission, owner
     count, outside collaborators with admin, stale invitations, people and teams who are admins
     of every repository or CI/CD admins through organization roles.
@@ -158,7 +158,10 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   per kind of change (at most 25), only as an owner, and none on Free and Team, where the check
   is not applicable and tagged "Needs GitHub Enterprise Cloud". Only the action, who, the day and
   the target are kept. A classic token needs `read:audit_log`; the fine-grained template already
-  has Administration (organization): read.
+  has Administration (organization): read. IAM-011 (Info), from the same API: owners with no
+  recorded action in the audit log for 90 days, one lookup of one event per owner (at most 25),
+  worded as a list to confirm: it is not GitHub's dormant-user report, which has no organization
+  API.
 
 ### Fixed
 

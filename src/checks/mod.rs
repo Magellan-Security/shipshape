@@ -380,6 +380,7 @@ const REQUIREMENTS: &[(&str, Needs, bool, &str)] = &[
     ("ORG-006", Needs::Plan("enterprise"), false, "Private Pages sites need GitHub Enterprise Cloud. On this plan every Pages site is public, so the alternative is to stop members creating Pages sites."),
     ("ACT-012", Needs::Environments, true, ""),
     ("BP-010", Needs::Plan("team"), true, "Required code owner review on private repositories needs GitHub Team or higher."),
+    ("IAM-011", Needs::Plan("enterprise"), false, "On this plan, review the owner list by hand (Organization → People, filtered by role)."),
     ("ORG-007", Needs::Plan("enterprise"), false, "On this plan, an owner can review the audit log in the web interface: Organization settings → Archive → Logs → Audit log."),
     ("SEC-012", Needs::DelegatedBypass, false, "Until then, have someone review each secret pushed past push protection soon after it happens: the repository's secret scanning alerts can be filtered to bypassed ones."),
 ];
@@ -885,7 +886,7 @@ pub fn add_derived_gaps(snap: &mut Snapshot) {
 
 /// Checks that do not apply on a lower plan because GitHub offers their data only on a higher
 /// one, not because nothing is wrong. `upgrade` tags them there too.
-const DATA_NEEDS_PLAN: &[&str] = &["ORG-007"];
+const DATA_NEEDS_PLAN: &[&str] = &["ORG-007", "IAM-011"];
 
 /// Whether fixing a failing check needs more than the organization has.
 /// Nothing is claimed when the plan is unknown or the API is not github.com's

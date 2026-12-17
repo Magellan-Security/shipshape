@@ -205,6 +205,16 @@ pub fn checks() -> Vec<Check> {
             refs: &[DOC_ORG_ROLES, DOC_USING_ORG_ROLES],
             run: org_role_admins,
         },
+        Check {
+            id: "IAM-011",
+            title: "Owners with no recorded action in the audit log for 90 days",
+            severity: Severity::Info,
+            category: Category::Access,
+            why: "An owner can change every setting and delete any repository. An owner account that nobody uses still gives that power to whoever gets into it, and its holder is less likely to notice when someone else does. Shipshape looks for any action by each owner in the audit log, which GitHub offers through its API on GitHub Enterprise Cloud only. Owners who only browse, or work through tokens, SSH keys or Git, can show no action, so this is a list to confirm, not a list of unused accounts.",
+            fix: "Confirm each listed person still needs the owner role, and change them to member if not (Organization → People → Change role). An account used only by automation through a token or SSH key should not be an owner either: give the GitHub App or token it uses only the permissions it needs.",
+            refs: &[DOC_ROLES, super::audit::DOC_AUDIT_LOG],
+            run: super::audit::quiet_owners,
+        },
         // Organization settings
         Check {
             id: "ORG-001",

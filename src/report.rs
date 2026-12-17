@@ -1763,7 +1763,7 @@ fn coverage(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, inspect
     h.push_str(
         r###"<div class="card"><h3>Not covered by Shipshape</h3><ul class="plain">
 <li>OAuth app access policy, SAML single sign-on and enterprise-level settings. Shipshape does not read them.</li>
-<li>The audit log beyond a fixed list of security-relevant changes (GitHub Enterprise Cloud only). Shipshape does not look for unusual activity, and it cannot list dormant members: GitHub's dormant-user report is an enterprise report with no organization API. Secret scanning changes made through code security configurations are not interpreted.</li>
+<li>The audit log beyond a fixed list of security-relevant changes and owner activity (GitHub Enterprise Cloud only). Shipshape does not look for unusual activity, and it cannot list dormant members: GitHub's dormant-user report is an enterprise report with no organization API. Secret scanning changes made through code security configurations are not interpreted.</li>
 <li>Personal access tokens and SSH keys that members have authorized.</li>
 <li>The contents of your code. Shipshape reads settings and workflow files; it does not scan source for secrets or vulnerabilities. It reports whether GitHub's scanners are on and what they have found.</li>
 <li>Workflow files are read line by line, not parsed as YAML. Unusual formatting can hide a pattern; a dedicated workflow linter goes deeper.</li>

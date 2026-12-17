@@ -74,6 +74,8 @@ pub struct Snapshot {
     /// the audit log API on GitHub Enterprise Cloud only, to organization owners. None when not
     /// read (see `gaps`), on a plan without it, and in snapshots written before it was read.
     pub audit_log: Option<AuditLog>,
+    /// Owners with no event in the audit log (IAM-011). None when not read, as for `audit_log`.
+    pub owner_activity: Option<OwnerActivity>,
     pub repos: Vec<Repo>,
     pub gaps: Vec<Gap>,
 }
@@ -334,6 +336,20 @@ pub struct AuditEvent {
     /// A repository name (without the organization), a login, an app's name, or empty for the
     /// organization itself.
     pub target: String,
+}
+
+/// Owners looked up in the audit log for IAM-011.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OwnerActivity {
+    /// The first day looked at (`YYYY-MM-DD`).
+    pub since: String,
+    /// How many owners were looked up and answered for.
+    pub checked: usize,
+    /// Owners with no event in the audit log since `since`.
+    pub inactive: Vec<String>,
+    /// Owners not looked up, or whose query failed (see `gaps`).
+    pub unread: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

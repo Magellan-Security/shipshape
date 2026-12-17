@@ -407,8 +407,8 @@ mod tests {
     /// Checks the demo does not fail: one owner and four owners cannot both be true,
     /// organization secrets are left unreadable to show a "could not be assessed" check, and
     /// the demo is on the Team plan, which has no audit log API (ORG-007 shows as not
-    /// applicable, tagged "Needs GitHub Enterprise Cloud").
-    const NOT_IN_DEMO: &[&str] = &["IAM-004", "ACT-010", "ORG-007"];
+    /// applicable, tagged "Needs GitHub Enterprise Cloud"; IAM-011 too).
+    const NOT_IN_DEMO: &[&str] = &["IAM-004", "ACT-010", "ORG-007", "IAM-011"];
 
     #[test]
     fn demo_fails_every_check_it_can() {

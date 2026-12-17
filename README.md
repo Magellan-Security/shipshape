@@ -44,10 +44,10 @@ listed under Coverage with how to include it.
 ## What you get
 
 Shipshape reads your organization's settings, people, repositories, workflows, apps, keys and
-webhooks through the GitHub API, runs 67 checks, and tells you what to fix first and how. It
+webhooks through the GitHub API, runs 68 checks, and tells you what to fix first and how. It
 never writes to GitHub.
 
-- **67 checks in seven areas**, from two-factor and branch protection to workflow injection and
+- **68 checks in seven areas**, from two-factor and branch protection to workflow injection and
   self-hosted runners ([what it checks](#what-it-checks)). Every finding says what is wrong, why
   it matters, exactly what is affected and how to fix it.
 - **Attack paths**: where separate findings add up to one route an attacker could take, such as
@@ -77,7 +77,7 @@ startups whose GitHub organization grew faster than anyone had time to configure
 
 | Area | Examples |
 |---|---|
-| Identity & access | Two-factor requirement and stragglers, base permission, owner count, non-owners with organization-wide admin through organization roles, outside collaborators with admin, stale invitations |
+| Identity & access | Two-factor requirement and stragglers, base permission, owner count, non-owners with organization-wide admin through organization roles, outside collaborators with admin, stale invitations, owners with no recorded action in the audit log (GitHub Enterprise Cloud) |
 | Organization settings | Who can create public repositories, change visibility, delete or fork; security defaults for new repositories; security-relevant changes in the last 30 days to confirm, from the audit log (GitHub Enterprise Cloud) |
 | Branch protection | Unprotected default branches, missing reviews, force pushes (and who is exempt from the block), admin bypass (classic rules and ruleset bypass lists), code owner review not required (classic protection and rulesets together) |
 | Code security | Open secret, Dependabot and code scanning alerts, with leaked secrets ranked by what GitHub reports (still active, publicly leaked, pushed past push protection, found in several repositories); scanners that are switched off; push protection and who can bypass it; bypassed secrets closed as test values or false positives; security policy; no automated dependency updates (Dependabot or Renovate) |
@@ -361,7 +361,7 @@ to do next. Tokens are never accepted on the command line.
 | Classic token with `repo` and `read:org`, run by an organization owner | Almost everything |
 | Add `admin:org` | Organization-level Actions policy, secrets, runners, runner groups and fork pull request defaults, the bypass lists of organization rulesets, and who holds each organization role |
 | Add `admin:org_hook` | Organization webhooks |
-| Add `read:audit_log` (GitHub Enterprise Cloud) | Security-relevant changes from the audit log (ORG-007). This scope only reads |
+| Add `read:audit_log` (GitHub Enterprise Cloud) | Security-relevant changes from the audit log (ORG-007) and owners with no recorded action (IAM-011). This scope only reads |
 
 The `admin:` scopes are optional. They would also let a token change settings, which Shipshape
 never does; for a token that cannot, use a fine-grained one. A link that prefills a classic token
@@ -454,10 +454,11 @@ use. A failing check whose fix needs more than the organization has is tagged, f
 what can be done on the current plan. The plan and product use are also listed under Coverage.
 
 GitHub offers the audit log API only on GitHub Enterprise Cloud (and Enterprise Server), and
-only to organization owners. On Free and Team, ORG-007 is marked not applicable with that
-reason, tagged "Needs GitHub Enterprise Cloud", and no audit log request is sent; an owner can
-still review the audit log in the web interface. On Enterprise Cloud it is read with at most one request per kind of
-change (25), and a refused first request stops the rest.
+only to organization owners. On Free and Team, ORG-007 and IAM-011 are marked not applicable
+with that reason, tagged "Needs GitHub Enterprise Cloud", and no audit log request is sent; an
+owner can still review the audit log in the web interface. On Enterprise Cloud it is read with
+at most one request per kind of change (25) and one per owner (at most 25), and a refused first
+request stops the rest.
 
 ## The report
 
@@ -530,8 +531,8 @@ one organization over time. It is not a certification.
 - OAuth app policy, SAML single sign-on and enterprise-level settings. Shipshape does not
   read them.
 - Personal access tokens and SSH keys that members hold.
-- The audit log beyond a fixed list of security-relevant changes (GitHub Enterprise Cloud
-  only). Shipshape does not look for unusual activity, and it cannot list dormant members:
+- The audit log beyond a fixed list of security-relevant changes and owner activity (GitHub
+  Enterprise Cloud only). Shipshape does not look for unusual activity, and it cannot list dormant members:
   GitHub's dormant-user report is an enterprise report with no organization API. Secret
   scanning changes made through code security configurations are not interpreted.
 - Scanning your code. Shipshape reports whether GitHub's scanners are on and what they found.
@@ -547,7 +548,7 @@ one organization over time. It is not a certification.
   administrator-bypass check is marked not assessed for that repository, unless another rule on
   the branch already shows a bypass. Bypass by enterprise owners is not considered.
 - Organizations with thousands of repositories will hit the API rate limit (about 16 requests
-  per repository, plus one for each ruleset that protects a default branch, and up to 25 audit
+  per repository, plus one for each ruleset that protects a default branch, and up to 50 audit
   log requests on Enterprise Cloud, an endpoint GitHub also limits to 1,750 an hour). Use
   `--repo` to scope a run.
 
