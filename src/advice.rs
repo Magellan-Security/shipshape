@@ -187,6 +187,11 @@ pub fn gap_permissions(gap: &Gap) -> Vec<Vec<Permission>> {
     if !said.is_empty() {
         return said;
     }
+    // GitHub may answer 404 here for an organization without SAML single sign-on of its own,
+    // which no permission changes; only a permission GitHub names itself is passed on.
+    if gap.status == 404 && gap.area == crate::checks::AREA_SSO_CREDENTIALS {
+        return Vec::new();
+    }
     AREA_PERMISSIONS
         .iter()
         .find(|(area, _)| *area == gap.area)
@@ -649,9 +654,16 @@ mod tests {
 
     #[test]
     fn sso_authorizations_need_read_access_only() {
-        let refused = gap(crate::checks::AREA_SSO_CREDENTIALS, 404, "", "");
+        let refused = gap(crate::checks::AREA_SSO_CREDENTIALS, 403, "", "");
         assert_eq!(describe(&gap_permissions(&refused)).as_deref(), Some("Administration (organization): read"));
         assert_eq!(gap_read_permissions(&[refused]), BTreeSet::from(["organization_administration"]));
+        // A 404 can mean no SAML single sign-on of the organization's own: no permission is
+        // guessed for it, only one GitHub names.
+        let not_found = gap(crate::checks::AREA_SSO_CREDENTIALS, 404, "", "");
+        assert!(gap_permissions(&not_found).is_empty());
+        assert!(gap_read_permissions(&[not_found]).is_empty());
+        let named = gap(crate::checks::AREA_SSO_CREDENTIALS, 404, "", "organization_administration=read");
+        assert_eq!(describe(&gap_permissions(&named)).as_deref(), Some("Administration (organization): read"));
         let linked = gap(crate::checks::AREA_SSO_LINKED, 403, "", "");
         assert_eq!(describe(&gap_permissions(&linked)).as_deref(), Some("Members (organization): read"));
         // GitHub accepts either scope; the one that cannot write is named.

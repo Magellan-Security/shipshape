@@ -522,7 +522,7 @@ pub(crate) const AREA_ACTION_REPOS: &str = "Action repositories";
 pub(crate) const AREA_ACTION_TAGS: &str = "Action release tags";
 /// Uses whose version could not be matched against the advisories naming the action.
 pub(crate) const AREA_ACTION_VERSIONS: &str = "Action versions";
-/// The tokens and SSH keys members have authorized for SAML single sign-on (IAM-011, IAM-012).
+/// The tokens and SSH keys members have authorized for SAML single sign-on (IAM-013, IAM-014).
 pub(crate) const AREA_SSO_CREDENTIALS: &str = "SAML single sign-on authorizations";
 /// Which members have a linked SAML identity, which bounds what that list can show.
 pub(crate) const AREA_SSO_LINKED: &str = "Linked SAML identities";

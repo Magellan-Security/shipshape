@@ -77,7 +77,7 @@ startups whose GitHub organization grew faster than anyone had time to configure
 
 | Area | Examples |
 |---|---|
-| Identity & access | Two-factor requirement and stragglers, base permission, owner count, non-owners with organization-wide admin through organization roles, outside collaborators with admin, stale invitations |
+| Identity & access | Two-factor requirement and stragglers, base permission, owner count, non-owners with organization-wide admin through organization roles, outside collaborators with admin, stale invitations, and with SAML single sign-on, authorized tokens with no expiry date or not accessed recently |
 | Organization settings | Who can create public repositories, change visibility, delete or fork; security defaults for new repositories |
 | Branch protection | Unprotected default branches, missing reviews, force pushes (and who is exempt from the block), admin bypass (classic rules and ruleset bypass lists), code owner review not required (classic protection and rulesets together) |
 | Code security | Open secret, Dependabot and code scanning alerts, with leaked secrets ranked by what GitHub reports (still active, publicly leaked, pushed past push protection, found in several repositories); scanners that are switched off; push protection and who can bypass it; bypassed secrets closed as test values or false positives; security policy; no automated dependency updates (Dependabot or Renovate) |
@@ -365,8 +365,8 @@ to do next. Tokens are never accepted on the command line.
 The `admin:` scopes are optional. They would also let a token change settings, which Shipshape
 never does; for a token that cannot, use a fine-grained one. On Enterprise Cloud with SAML single
 sign-on, `read:org` and an organization owner are enough to read the tokens and SSH keys members
-have authorized and which members have a linked SAML identity; `admin:org` is not needed for them. A link that prefills a classic token
-with `repo` and `read:org` only:
+have authorized and which members have a linked SAML identity; `admin:org` is not needed for
+them. A link that prefills a classic token with `repo` and `read:org` only:
 [new classic token](https://github.com/settings/tokens/new?scopes=repo,read:org&description=shipshape) (not documented by GitHub; it may change).
 
 A fine-grained token (with the organization as resource owner) or a GitHub App works too. Give it
@@ -522,11 +522,11 @@ one organization over time. It is not a certification.
 
 ## What it does not do
 
-- OAuth app policy, SAML single sign-on and enterprise-level settings. Shipshape does not
-  read them.
+- OAuth app policy, SAML single sign-on settings (whether it is enforced) and enterprise-level
+  settings. Shipshape does not read them.
 - Personal access tokens and SSH keys, except in organizations that use SAML single sign-on:
   there GitHub lists the ones members have authorized for the organization, and Shipshape
-  checks them for no expiry date and no recent use. Outside collaborators' tokens are never
+  checks them for no expiry date and no recent recorded access. Outside collaborators' tokens are never
   listed. Elsewhere GitHub offers no such list to an organization-level token: fine-grained
   tokens can be listed only by a GitHub App, and the full inventory is an enterprise-owner
   export. Token policies (restricting classic tokens, approving fine-grained ones, maximum

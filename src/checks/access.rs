@@ -210,22 +210,22 @@ pub fn checks() -> Vec<Check> {
             run: org_role_admins,
         },
         Check {
-            id: "IAM-011",
+            id: "IAM-013",
             title: "Personal access tokens authorized for single sign-on with no expiry date",
             severity: Severity::Medium,
             category: Category::Access,
-            why: "A token with no expiry date keeps working until someone revokes it, or until it goes a year without use and GitHub revokes it. If it leaks from the script, laptop or CI job it was made for, it stays useful to whoever has it. A token acts with its owner's rights, so a classic token with `admin:org` or `delete_repo` held by an owner or a repository admin can change organization settings or delete repositories.",
+            why: "A token with no expiry date keeps working until someone revokes it, or until it goes a year without use and GitHub revokes it. If it leaks from the script, laptop or CI job it was made for, it stays useful to whoever has it. A token acts with its owner's rights, so a classic token with `admin:org` or `delete_repo` held by an owner or a repository admin can change organization settings or delete repositories. GitHub lists authorized tokens and SSH keys only for organizations that use SAML single sign-on, which needs GitHub Enterprise Cloud.",
             fix: "Ask each listed member to replace the token with one that expires, then revoke its authorization: People → the member → SAML identity linked → Authorized credentials (with enterprise-level SAML, the enterprise's People page). Revoking removes the authorization; it does not delete the token. To block such tokens from the organization, set a maximum lifetime: Organization settings → Personal access tokens → Tokens (classic) tab → Set maximum lifetimes for personal access tokens. If your organization or enterprise already has such a policy, these tokens are already blocked from the organization even though they are still listed; Shipshape cannot read that policy. Fine-grained tokens have a default maximum of 366 days unless that policy was changed.",
             refs: &[DOC_PAT_LIFETIME, DOC_SSO_ACCESS, DOC_TOKEN_EXPIRY],
             run: sso_no_expiry,
         },
         Check {
-            id: "IAM-012",
-            title: "Authorized tokens and SSH keys with no recent use",
+            id: "IAM-014",
+            title: "Authorized tokens and SSH keys not accessed recently",
             severity: Severity::Low,
             category: Category::Access,
-            why: "Each authorized token or SSH key is a way into the organization's repositories. One that has not been used here for months is often forgotten, and if it leaks, nobody is watching for it to be used. GitHub revokes a token after a year without use anywhere, but an authorization can sit unused here while the token is used elsewhere.",
-            fix: "People → the member → SAML identity linked → Authorized credentials: revoke each listed one and tell the member. Revoking does not delete the token or key; the member can authorize it again or create a new one if they still need it.",
+            why: "Each authorized token or SSH key is a way into the organization's repositories. One that GitHub has not recorded as accessed for months is often forgotten, and if it leaks, nobody is watching for it to be used. Shipshape goes by the date GitHub gives as the credential's last access; GitHub does not say whether that date counts only access to this organization, so the owner may still be using a listed token or key. GitHub lists authorized tokens and SSH keys only for organizations that use SAML single sign-on, which needs GitHub Enterprise Cloud.",
+            fix: "People → the member → SAML identity linked → Authorized credentials: for each listed one, ask the member whether they still need it, and revoke it if not. Revoking does not delete the token or key; the member can authorize it again or create a new one if they need it later.",
             refs: &[DOC_SSO_ACCESS, DOC_TOKEN_EXPIRY],
             run: sso_unused,
         },
@@ -589,7 +589,7 @@ fn sso_not_applicable(skip: SsoSkip) -> Outcome {
     Outcome::from_items(Vec::new(), 0, 0, note)
 }
 
-/// The SAML single sign-on authorizations IAM-011 and IAM-012 judge, or the outcome to give
+/// The SAML single sign-on authorizations IAM-013 and IAM-014 judge, or the outcome to give
 /// when there are none to judge.
 fn sso_list<'a>(c: &'a Ctx) -> Result<(&'a SsoAccess, &'a [SsoCredential]), Outcome> {
     let Some(sso) = c.snap.sso.as_ref() else {
@@ -628,9 +628,10 @@ fn sso_coverage(c: &Ctx, sso: &SsoAccess, out: &mut Outcome) {
     let mut members_seen: Option<(usize, usize)> = None;
     match (sso.linked.as_deref(), c.snap.members.as_deref()) {
         (Some(linked), Some(members)) => {
+            let linked: HashSet<String> = linked.iter().map(|l| l.to_ascii_lowercase()).collect();
             let unlinked: Vec<String> = members
                 .iter()
-                .filter(|m| !linked.iter().any(|l| l.eq_ignore_ascii_case(&m.login)))
+                .filter(|m| !linked.contains(&m.login.to_ascii_lowercase()))
                 .map(|m| super::repos::plain_name(&m.login))
                 .collect();
             members_seen = Some((members.len() - unlinked.len(), unlinked.len()));
@@ -699,12 +700,12 @@ fn ago(c: &Ctx, ts: &str) -> Option<String> {
     c.age(ts).map(|d| format!("{} ago", human_age(d.max(0))))
 }
 
-/// "last used 3 days ago", "no use recorded" or "last use not given".
+/// "last accessed 3 days ago", "no access recorded" or "last access not given".
 fn last_use(c: &Ctx, k: &SsoCredential) -> String {
     match (k.last_used.as_deref().and_then(|t| ago(c, t)), k.no_use_recorded) {
-        (Some(when), _) => format!("last used {when}"),
-        (None, Some(true)) => "no use recorded".into(),
-        _ => "last use not given".into(),
+        (Some(when), _) => format!("last accessed {when}"),
+        (None, Some(true)) => "no access recorded".into(),
+        _ => "last access not given".into(),
     }
 }
 
@@ -729,7 +730,7 @@ fn unread_note(n: usize, why: &str) -> String {
     }
 }
 
-/// IAM-011: authorized personal access tokens that GitHub says have no expiry date.
+/// IAM-013: authorized personal access tokens that GitHub says have no expiry date.
 fn sso_no_expiry(c: &Ctx) -> Outcome {
     let (sso, list) = match sso_list(c) {
         Ok(found) => found,
@@ -754,7 +755,7 @@ fn sso_no_expiry(c: &Ctx) -> Outcome {
     out
 }
 
-/// IAM-012: authorized tokens and SSH keys last used more than 180 days ago, or never used and
+/// IAM-014: authorized tokens and SSH keys last accessed more than 180 days ago, or never accessed and
 /// authorized more than 90 days ago.
 fn sso_unused(c: &Ctx) -> Outcome {
     let (sso, list) = match sso_list(c) {
@@ -785,7 +786,7 @@ fn sso_unused(c: &Ctx) -> Outcome {
     let mut out = Outcome::from_items(items, assessed, unread, "");
     out.note = unread_note(
         unread,
-        "GitHub did not give a date of last use that Shipshape could read, or listed a kind of credential Shipshape does not know",
+        "GitHub did not give a date of last access that Shipshape could read, or listed a kind of credential Shipshape does not know",
     );
     sso_coverage(c, sso, &mut out);
     out
@@ -1373,7 +1374,7 @@ mod org_role_tests {
         }
 
         fn both(snap: &Snapshot) -> [Finding; 2] {
-            [finding(snap, "IAM-011"), finding(snap, "IAM-012")]
+            [finding(snap, "IAM-013"), finding(snap, "IAM-014")]
         }
 
         fn names(f: &Finding) -> Vec<&str> {
@@ -1404,12 +1405,12 @@ mod org_role_tests {
             assert_eq!((iam011.status, iam012.status), (Status::Fail, Status::Fail));
             assert_eq!(names(&iam011), ["kai_fictional token 5501"]);
             assert_eq!(
-                iam011.items[0].detail, "classic token (scopes: `admin:org`, `repo`), authorized 20 months ago, last used 2 days ago",
+                iam011.items[0].detail, "classic token (scopes: `admin:org`, `repo`), authorized 20 months ago, last accessed 2 days ago",
                 "admin scopes first"
             );
             assert_eq!(iam011.items[0].url, "https://github.example/kai_fictional");
             assert_eq!(names(&iam012), ["lee_fictional SSH key 5503"]);
-            assert_eq!(iam012.items[0].detail, "SSH key `fictional-fp-old-laptop`, authorized 2.0 years ago, no use recorded");
+            assert_eq!(iam012.items[0].detail, "SSH key `fictional-fp-old-laptop`, authorized 2.0 years ago, no access recorded");
             for f in [&iam011, &iam012] {
                 assert!(f.note.contains("1 member has no linked SAML identity: noor_fictional."), "{}", f.note);
                 assert!(f.note.contains("Outside collaborators' tokens are never listed"), "{}", f.note);
@@ -1543,7 +1544,7 @@ mod org_role_tests {
             let mut snap = clean();
             let s = sso(&mut snap);
             s.credentials = Some(vec![token(1, None)]);
-            let f = finding(&snap, "IAM-011");
+            let f = finding(&snap, "IAM-013");
             assert_eq!(f.status, Status::Unknown, "an expiry GitHub left out is not a pass");
             assert!(f.note.contains("did not say whether the token expires"), "{}", f.note);
             let s = sso(&mut snap);
@@ -1561,13 +1562,13 @@ mod org_role_tests {
             let mut first = token(700, Some(true));
             first.key_id = Some(42);
             sso(&mut snap).credentials = Some(vec![first.clone()]);
-            let before = names(&finding(&snap, "IAM-011")).join("");
+            let before = names(&finding(&snap, "IAM-013")).join("");
             first.credential_id = 701; // authorized again
             sso(&mut snap).credentials = Some(vec![first]);
-            assert_eq!(names(&finding(&snap, "IAM-011")).join(""), before);
+            assert_eq!(names(&finding(&snap, "IAM-013")).join(""), before);
             assert_eq!(before, "kai_fictional token 42");
             sso(&mut snap).credentials = Some(vec![token(9, Some(true))]);
-            assert_eq!(names(&finding(&snap, "IAM-011")), ["kai_fictional token 9"], "the authorization id when GitHub gave no key id");
+            assert_eq!(names(&finding(&snap, "IAM-013")), ["kai_fictional token 9"], "the authorization id when GitHub gave no key id");
         }
 
         #[test]
@@ -1579,14 +1580,14 @@ mod org_role_tests {
                 t.no_use_recorded = never;
                 t.authorized_at = authorized.into();
                 sso(&mut snap).credentials = Some(vec![t]);
-                finding(&snap, "IAM-012").status
+                finding(&snap, "IAM-014").status
             };
             // Collected 2026-11-01.
             assert_eq!(k(Some("2026-05-01T00:00:00Z"), Some(false), "2025-01-01T00:00:00Z"), Status::Fail, "184 days");
             assert_eq!(k(Some("2026-06-01T00:00:00Z"), Some(false), "2025-01-01T00:00:00Z"), Status::Pass, "153 days");
             assert_eq!(k(None, Some(true), "2026-07-01T00:00:00Z"), Status::Fail, "never used, 123 days");
             assert_eq!(k(None, Some(true), "2026-09-01T00:00:00Z"), Status::Pass, "never used, 61 days");
-            assert_eq!(k(None, None, "2024-01-01T00:00:00Z"), Status::Unknown, "last use not said");
+            assert_eq!(k(None, None, "2024-01-01T00:00:00Z"), Status::Unknown, "last access not said");
             assert_eq!(k(Some("yesterday"), Some(false), "2024-01-01T00:00:00Z"), Status::Unknown, "a date that does not parse");
         }
 
@@ -1604,7 +1605,7 @@ mod org_role_tests {
             key.authorized_at = "2020-01-01T00:00:00Z".into();
             sso(&mut snap).credentials = Some(vec![t, key]);
             let audit = run(&snap);
-            for id in ["IAM-011", "IAM-012"] {
+            for id in ["IAM-013", "IAM-014"] {
                 let f = audit.findings.iter().find(|f| f.id == id).unwrap();
                 assert_eq!(f.status, Status::Fail, "{id}");
                 for i in &f.items {

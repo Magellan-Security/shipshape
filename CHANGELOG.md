@@ -17,7 +17,7 @@ Shipshape has not had a release yet. This section describes what is on `main` to
     count, outside collaborators with admin, stale invitations, people and teams who are admins
     of every repository or CI/CD admins through organization roles, and, in organizations that
     use SAML single sign-on, authorized tokens with no expiry date and authorized tokens and SSH
-    keys with no recent use.
+    keys not accessed recently.
   - Organization settings: who can create public repositories, change visibility, delete,
     transfer or fork; security defaults for new repositories; public Pages.
   - Branch protection: unprotected default branches, reviews, force pushes, administrator
@@ -152,17 +152,20 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   (`cargo install --git`, the Homebrew formula, a clone); the Docker image, the GitHub Action and
   a build without `git` print plain `shipshape 0.1.0` and write `"commit": null`. The bug report
   form and `SECURITY.md` ask for the whole `--version` line.
-- IAM-011 and IAM-012: in organizations that use SAML single sign-on (GitHub Enterprise Cloud),
+- IAM-013 and IAM-014: in organizations that use SAML single sign-on (GitHub Enterprise Cloud),
   Shipshape reads the personal access tokens and SSH keys members have authorized for the
   organization (`GET /orgs/{org}/credential-authorizations`, organization owners, `read:org` or
   Administration (organization): read) and which members have a linked SAML identity (one
-  GraphQL query, classic tokens and App installations only). IAM-011 lists tokens with no
-  expiry date; IAM-012 lists tokens and keys not used for 180 days, or never used 90 days after
-  they were authorized. Only ids, logins, scopes, dates and SSH fingerprints are kept, never a
+  GraphQL query, sent for classic, OAuth (GitHub CLI) and GitHub App installation tokens, not
+  for fine-grained ones). IAM-013 lists tokens with no expiry date; IAM-014 lists tokens and
+  keys GitHub last recorded as accessed more than 180 days ago, or with no access recorded 90
+  days after they were authorized. Only ids, logins, scopes, dates and SSH fingerprints are kept, never a
   token's last characters, note or a key's title. On Free and Team, and on GitHub Enterprise
   Server, nothing is asked for and both checks are not applicable. A pass is marked partly
   assessed when some members have no linked identity, since GitHub does not list their tokens.
-  Both checks are new, so a `--baseline` from before them counts their failures as new.
+  When GitHub lists nothing and the organization's own identity provider could not be
+  confirmed (for example, SAML set at enterprise level), both checks are not assessed. Both
+  checks are new, so a `--baseline` from before them counts their failures as new.
 
 ### Fixed
 
