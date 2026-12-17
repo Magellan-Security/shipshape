@@ -428,8 +428,10 @@ impl<'a> Cx<'a> {
         let files = snap
             .repos
             .iter()
-            .filter(|r| ctx.workflows(r).is_some())
-            .map(|r| (r.name.as_str(), r.workflows.iter().flatten().map(|f| jobs::read(&f.text)).collect()))
+            .filter_map(|r| {
+                let read = ctx.readings(r)?;
+                Some((r.name.as_str(), r.workflows.iter().flatten().zip(read).map(|(f, rd)| jobs::read_with(&f.text, rd)).collect()))
+            })
             .collect();
         let hidden = match checks::hidden_repos(snap) {
             Some(h @ (checks::Hidden::Count(_) | checks::Hidden::Unknown)) => Some(h.sentence().trim_end_matches('.').to_string()),

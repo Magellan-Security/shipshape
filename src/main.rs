@@ -20,6 +20,7 @@ mod pdf;
 mod report;
 mod sarif;
 mod workflows;
+mod yaml;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -1535,7 +1536,9 @@ mod tests {
         let api = snap.repos.iter_mut().find(|r| r.name == "api").unwrap();
         api.workflows = Some(vec![model::WorkflowFile {
             path: ".github/workflows/ci.yml".into(),
-            text: r#"{"on":"pull_request_target","jobs":{}}"#.into(),
+            // JSON with a key defined twice: GitHub and Shipshape's parser refuse it, and the line
+            // reader would misread it, so the repository's workflows are not assessed.
+            text: r#"{"on":"pull_request_target","on":"push","jobs":{}}"#.into(),
         }]);
         checks::add_derived_gaps(&mut snap);
         let audit = checks::run(&snap);

@@ -150,6 +150,16 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   (`cargo install --git`, the Homebrew formula, a clone); the Docker image, the GitHub Action and
   a build without `git` print plain `shipshape 0.1.0` and write `"commit": null`. The bug report
   form and `SECURITY.md` ask for the whole `--version` line.
+- Workflow files are parsed as YAML (with `saphyr-parser`) before they are read, so flow
+  collections over several lines, quoted and folded scripts, explicit keys, comments in odd places
+  and YAML anchors and aliases no longer hide a pattern, and a JSON-style workflow is read
+  instead of leaving the repository's workflows unassessed. Line numbers are still the file's
+  own; what an alias brings in is reported at the alias, and an aliased step is listed once,
+  where it is written, when it is listed there. A file the parser does not accept is read line by
+  line as before, and a file over its size, depth or alias limits, or JSON it does not accept, is
+  not assessed; Coverage lists each. Comparing with a `--baseline` from before this change can
+  show findings that aliases used to hide as new (for example an aliased list of steps that hands
+  secrets to another job), and some `file:line` details can move.
 
 ### Fixed
 

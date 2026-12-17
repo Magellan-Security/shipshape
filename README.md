@@ -442,7 +442,9 @@ could not see.
 For GitHub Enterprise Server, pass `--api-url https://HOST/api/v3`. For any host other than
 github.com, `GH_TOKEN` and `GITHUB_TOKEN` are ignored so a github.com token is not sent to it;
 use `SHIPSHAPE_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN` or
-`gh auth login --hostname HOST`.
+`gh auth login --hostname HOST`. Shipshape expands YAML anchors and aliases, which GitHub
+documents for github.com and GitHub Enterprise Cloud; on a server that does not accept them, it
+may list findings in a workflow the server would not run.
 
 ### Plans and paid features
 
@@ -516,7 +518,8 @@ one organization over time. It is not a certification.
   Content-Security-Policy that allows only its own inline style and script, by hash. In the
   SARIF file, GitHub text has its control characters removed and its square brackets replaced,
   so it cannot add links to an alert, and every alert title starts with the check's own title.
-- **Few dependencies.** `ureq`, `serde`, `serde_json`, `clap`, `sha2`, `base64`, `anyhow`.
+- **Few dependencies.** `ureq`, `serde`, `serde_json`, `clap`, `sha2`, `base64`, `anyhow`,
+  `saphyr-parser`.
 
 ## What it does not do
 
@@ -525,9 +528,13 @@ one organization over time. It is not a certification.
 - Personal access tokens and SSH keys that members hold.
 - The audit log, so no dormant-member or anomaly detection.
 - Scanning your code. Shipshape reports whether GitHub's scanners are on and what they found.
-- Full workflow analysis. Workflow files are read line by line, not parsed as YAML. It catches
-  the common dangerous patterns; pair it with a dedicated workflow linter such as
-  [zizmor](https://github.com/zizmorcore/zizmor) for depth.
+- Full workflow analysis. Workflow files are parsed as YAML (aliases expanded, flow style and
+  quoting resolved) and searched for known patterns. Shipshape does not run them or evaluate
+  expressions, and does not read reusable workflows or composite actions in other repositories.
+  A file its parser rejects is read line by line instead, and a file over its size, depth or
+  alias limits, or a JSON-style file it cannot parse, is not assessed; each is listed under
+  Coverage. A dedicated workflow linter such as [zizmor](https://github.com/zizmorcore/zizmor)
+  goes deeper.
 - Actions policies for events. Since 2 December 2026 GitHub blocks `pull_request_target` in
   public repositories unless an Actions policy allows it. Shipshape does not read those
   policies, so ACT-001 still lists such a workflow (and says GitHub blocks it by default), and

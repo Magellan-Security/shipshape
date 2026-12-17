@@ -1,26 +1,29 @@
-//! A line-based reading of GitHub Actions workflow files.
+//! The reading of GitHub Actions workflow files.
 //!
-//! This is deliberately not a YAML parser. It follows indentation to know
-//! which job it is in and which lines are script, text or structure, and
-//! recognises what the checks need (`uses:` references, triggers, scripts,
-//! `permissions:`, job- and step-level `if:` fork guards). A `uses:` reference
-//! is an action (`owner/repo@ref`), a Docker image, a local path (`./x`) or
-//! GitHub's self-repository form (`$/x`), which names no publisher or version.
-//! A document whose top-level keys are indented is read as if they were not
-//! (see [`dedent_root`]). That keeps the
-//! tool free of a YAML dependency. One-line flow collections (`steps: [ { uses: ... } ]`,
-//! `with: { ref: ... }`) are read, nested a few levels deep. A `*alias` of an
-//! anchored step, list of steps, `with:` mapping or one-line value counts as
-//! what it names, and script lines joined by a trailing backslash are read as
-//! one command. It can miss most multi-line flow collections, gh commands in
-//! a quoted one-line value (`run: "gh ..."`), script lines joined by YAML
-//! folding alone (`run: >`), a word split by a backslash, strings handed to
-//! programs other than a shell or to a shell inside `$( )`, a ref set by an
-//! earlier command of a chain over several lines, and values built across
-//! steps. `<<:` merge keys are not read: GitHub Actions does not accept them.
-//! It does not invent findings from comments or from text inside other
-//! multi-line values. For a deep workflow audit use a dedicated linter.
+//! A file is first parsed as YAML ([`crate::yaml::structure`]) and written out in one plain block
+//! form, with aliases expanded and flow collections, quoting, folding and explicit keys resolved.
+//! The line reader below then runs on that form, and the lines it reports are mapped back to the
+//! file's own ([`read`], [`analyze_read`]). A file the parser does not accept is read line by line
+//! as it is, and the repository's Coverage says so; a file over the parser's limits, or a
+//! JSON-style file it does not accept, is not assessed.
+//!
+//! The line reader follows indentation to know which job it is in and which lines are script,
+//! text or structure, and recognises what the checks need (`uses:` references, triggers, scripts,
+//! `permissions:`, job- and step-level `if:` fork guards). A `uses:` reference is an action
+//! (`owner/repo@ref`), a Docker image, a local path (`./x`) or GitHub's self-repository form
+//! (`$/x`), which names no publisher or version. Read on a file as it is (the fallback), it also
+//! handles what the plain form never has: a document whose top-level keys are indented (see
+//! [`dedent_root`]), one-line flow collections a few levels deep, and a `*alias` of an anchored
+//! step, list of steps, `with:` mapping or one-line value. Script lines joined by a trailing
+//! backslash are read as one command. It can miss a word split by a backslash, strings handed to
+//! programs other than a shell or to a shell inside `$( )`, a ref set by an earlier command of a
+//! chain over several lines, and values built across steps; on the fallback it can also miss
+//! multi-line flow collections, quoted or folded scripts and other unusual formatting. `<<:` merge
+//! keys are not read: GitHub's workflow parser does not apply them. It does not invent findings
+//! from comments or from text inside other multi-line values. For a deep workflow audit use a
+//! dedicated linter.
 
+use crate::yaml::{self, Fail, Normalized, Origin};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -399,6 +402,11 @@ fn same_repo_only(condition: &Condition, triggers: &[&str], deleted_forks: bool)
             _ => return false,
         }
     }
+    // Unbalanced quotes or parentheses: a YAML comment may have cut the condition short (` #`
+    // starts one in a plain value), so it guards nothing.
+    if !balanced(compact) {
+        return false;
+    }
     // quoted[i]: byte i is inside a '...' string literal. `''` toggles twice.
     let mut inside = false;
     let quoted: Vec<bool> = compact
@@ -685,6 +693,36 @@ pub fn dedent_root(text: &str) -> String {
     out
 }
 
+/// How a workflow file is read.
+#[derive(Debug, Clone)]
+pub enum Reading {
+    /// Parsed as YAML: the readers run on the plain form, and its lines map back to the file's.
+    Parsed(Normalized),
+    /// Shipshape's parser did not accept it: read line by line as it is.
+    Lines,
+    /// Not assessed.
+    Unread(Unread),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unread {
+    /// Over the parser's size, depth or alias limits, or a circular alias.
+    Limits,
+    /// Written as JSON in a form the parser does not accept: the line reader would misread it.
+    Json,
+}
+
+/// Parse a workflow file once; [`analyze_read`] and `paths::jobs::read_with` take the result.
+pub fn read(text: &str) -> Reading {
+    match yaml::structure(text) {
+        Ok(n) => Reading::Parsed(n),
+        Err(Fail::TooLarge(_)) => Reading::Unread(Unread::Limits),
+        Err(Fail::Invalid(why)) if why == yaml::CIRCULAR => Reading::Unread(Unread::Limits),
+        Err(Fail::Invalid(_)) if json_style(text) => Reading::Unread(Unread::Json),
+        Err(Fail::Invalid(_)) => Reading::Lines,
+    }
+}
+
 pub fn analyze(text: &str) -> Analysis {
     analyze_with(text, &|reference| Some(reference.to_string()))
 }
@@ -692,7 +730,88 @@ pub fn analyze(text: &str) -> Analysis {
 /// [`analyze`] where what runs for `actions/checkout@{ref}` may not be what `uses:` names:
 /// `checkout` maps the ref as written to the ref or commit that runs, or to None when that is not
 /// known (a workflow dependency lockfile decides it). Only `refused_checkouts` depends on it.
+/// Empty for a file that is not assessed ([`Reading::Unread`]).
 pub fn analyze_with(text: &str, checkout: &dyn Fn(&str) -> Option<String>) -> Analysis {
+    analyze_read(text, &read(text), checkout).unwrap_or_default()
+}
+
+/// [`analyze_with`] on a file already [`read`]: None when it is not assessed.
+pub fn analyze_read(text: &str, reading: &Reading, checkout: &dyn Fn(&str) -> Option<String>) -> Option<Analysis> {
+    match reading {
+        Reading::Parsed(n) => Some(remap(analyze_lines(&n.text, checkout), n)),
+        Reading::Lines => Some(analyze_lines(text, checkout)),
+        Reading::Unread(_) => None,
+    }
+}
+
+/// Move every finding from a line of the plain form to the file's line it came from. What an
+/// alias brought in is reported at the alias, unless the same finding is already reported where
+/// the anchored text is written: an aliased step is listed once, where it is written, when it is
+/// listed there at all.
+fn remap(mut a: Analysis, n: &Normalized) -> Analysis {
+    a.uses = place(std::mem::take(&mut a.uses), n, |u| &mut u.0, |x, y| x.1 == y.1);
+    // A checkout is the same finding only with the same verdict: an aliased `ref:` handed to
+    // another release of actions/checkout is its own.
+    let checkouts: Vec<(usize, bool, bool)> =
+        a.pr_head_checkouts.iter().map(|&l| (l, a.refused_checkouts.contains(&l), a.deleted_fork_checkouts.contains(&l))).collect();
+    let checkouts = place(checkouts, n, |c| &mut c.0, |x, y| (x.1, x.2) == (y.1, y.2));
+    a.pr_head_checkouts = checkouts.iter().map(|c| c.0).collect();
+    a.refused_checkouts = checkouts.iter().filter(|c| c.1).map(|c| c.0).collect();
+    a.deleted_fork_checkouts = checkouts.iter().filter(|c| c.2).map(|c| c.0).collect();
+    for list in [&mut a.pr_head_checkouts, &mut a.refused_checkouts, &mut a.deleted_fork_checkouts] {
+        list.dedup();
+    }
+    a.injections = place(std::mem::take(&mut a.injections), n, |i| &mut i.0, |x, y| x.1 == y.1);
+    a.fork_artifacts = place(std::mem::take(&mut a.fork_artifacts), n, |f| &mut f.0, |x, y| x.1 == y.1);
+    for d in a.artifact_downloads.iter_mut() {
+        d.runs_at = n.origin(d.runs_at).report;
+    }
+    let same = |x: &ArtifactDownload, y: &ArtifactDownload| {
+        (x.source, x.same_step, x.temp, x.zip_slip, x.literal_env, x.version_unknown)
+            == (y.source, y.same_step, y.temp, y.zip_slip, y.literal_env, y.version_unknown)
+    };
+    a.artifact_downloads = place(std::mem::take(&mut a.artifact_downloads), n, |d| &mut d.line, same);
+    a
+}
+
+/// See [`remap`]. `line` gives an item's line, `same` whether two items are the same finding.
+fn place<T>(items: Vec<T>, n: &Normalized, line: impl Fn(&mut T) -> &mut usize, same: impl Fn(&T, &T) -> bool) -> Vec<T> {
+    let mut placed: Vec<(Origin, T)> = items
+        .into_iter()
+        .map(|mut t| {
+            let at = line(&mut t);
+            let origin = n.origin(*at);
+            *at = origin.report;
+            (origin, t)
+        })
+        .collect();
+    // Where each line's own (not aliased) findings are.
+    let mut own: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (i, (o, _)) in placed.iter().enumerate().filter(|(_, (o, _))| !o.via_alias) {
+        own.entry(o.report).or_default().push(i);
+    }
+    let copies: HashSet<usize> = placed
+        .iter()
+        .enumerate()
+        .filter(|(_, (o, t))| o.via_alias && own.get(&o.written).is_some_and(|at| at.iter().any(|&j| same(t, &placed[j].1))))
+        .map(|(i, _)| i)
+        .collect();
+    let mut out: Vec<T> = Vec::with_capacity(placed.len());
+    for (i, (_, mut t)) in placed.drain(..).enumerate() {
+        if copies.contains(&i) {
+            continue;
+        }
+        let at = *line(&mut t);
+        if out.last_mut().is_some_and(|prev| *line(prev) == at && same(prev, &t)) {
+            continue;
+        }
+        out.push(t);
+    }
+    out
+}
+
+/// The line reader: [`analyze_with`] on text as it is, without parsing it first.
+fn analyze_lines(text: &str, checkout: &dyn Fn(&str) -> Option<String>) -> Analysis {
     let mut a = Analysis::default();
     let mut st = State::default();
     // (indentation of the key that owns the block, what the block is)
@@ -3237,8 +3356,11 @@ mod tests {
         for j in 0..m {
             text.push_str(&format!("  j{j}:\n    steps: *s\n"));
         }
+        // Updated for the YAML parser: expanded, these aliases go over its limits, so the file is
+        // not assessed. The line reader, its fallback, still handles them in linear time.
+        assert!(matches!(read(&text), Reading::Unread(Unread::Limits)));
         let start = std::time::Instant::now();
-        let a = analyze(&text);
+        let a = analyze_lines(&text, &|r| Some(r.to_string()));
         assert_eq!(a.pr_head_checkouts.len(), m);
         assert_eq!(a.pr_head_checkouts[0], 5 + 2 * n + 2);
         assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
@@ -3532,9 +3654,10 @@ mod tests {
             .replace("github.event.pull_request.head.sha", "env.HEAD")
             .replace("jobs:\n", "env:\n  HEAD: ${{ github.event.pull_request.head.sha }}\njobs:\n");
         assert_eq!(analyze(&env).pr_head_checkouts, vec![15]);
-        // Both steps open: both are reported.
+        // Both steps open. Updated for the YAML parser: the aliased `ref:` is the same finding as
+        // the one where it is written, so it is listed once there (the line reader listed both).
         let open = text.replace("    if: github.event.pull_request.head.repo.full_name == github.repository\n", "");
-        assert_eq!(analyze(&open).pr_head_checkouts, vec![7, 12]);
+        assert_eq!(analyze(&open).pr_head_checkouts, vec![7]);
         // Only the last anchor of a name counts.
         let redefined = text
             .replace("  b:\n    steps:\n", "  b:\n    steps:\n      - uses: actions/checkout@v4\n        with: &w\n          ref: main\n");
@@ -3626,13 +3749,10 @@ mod tests {
             "\"on\":\n    \"pull_request_target\":\n        \"types\": [labeled]",
             "\u{feff}on:\r\n  pull_request_target:\r\n    types: [labeled]",
             "on:\n  pull_request_target:\n    types: &t [labeled]",
-            // Not read here, so not trusted.
-            "on:\n  pull_request:\n    types: &t [opened]\n  pull_request_target:\n    types: *t",
-            "on:\n  pull_request: &e\n    types: [opened]\n  pull_request_target: *e",
+            "on:\n  pull_request:\n    types: &t [labeled]\n  pull_request_target:\n    types: *t",
             "on:\n  pull_request_target: {\"types\":[labeled]}",
             "on:\n  pull_request_target:\n    types: [opened,\n  labeled]",
             "on:\n  pull_request_target:\n    types: >-\n      labeled",
-            "on:\n  pull_request_target: { 'types' : [opened] }",
             "on:\n  ? pull_request_target\n  : types: [labeled]",
             "on:\n  pull_request_target:\n    ? types\n    : [labeled]",
         ] {
@@ -3660,6 +3780,11 @@ mod tests {
             "on:\n  pull_request_target:\n    types: [\n      opened, # first\n      synchronize,\n    ]",
             "on:\n  pull_request_target: { types: [opened, synchronize] }",
             "on: { pull_request_target: { types: [opened] }, issues: { types: [labeled] } }",
+            // Updated for the YAML parser: an alias is read as what it names. The line reader
+            // did not follow these and reported them.
+            "on:\n  pull_request:\n    types: &t [opened]\n  pull_request_target:\n    types: *t",
+            "on:\n  pull_request: &e\n    types: [opened]\n  pull_request_target: *e",
+            "on:\n  pull_request_target: { 'types' : [opened] }",
             // Another event's types.
             "on:\n  issues:\n    types: [labeled]\n  pull_request_target:\n    branches: [main]\n  pull_request:\n    types: [labeled]",
             "on:\n  pull_request_target:\n  issues:\n    types: [labeled]",
@@ -3695,7 +3820,9 @@ mod tests {
         }
         // On a step, and on an aliased step.
         let step = "on:\n  pull_request_target:\n    types: [labeled]\njobs:\n  t:\n    steps:\n      - &co\n        if: github.event.pull_request.head.repo.fork == false\n        uses: actions/checkout@v4\n        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n      - *co\n";
-        assert_eq!(analyze(step).deleted_fork_checkouts, vec![11, 12]);
+        // Updated for the YAML parser: an aliased step is listed once, where it is written, when
+        // it is listed there (the line reader listed the alias too).
+        assert_eq!(analyze(step).deleted_fork_checkouts, vec![11]);
         // A checkout with no guard at all is an ordinary one, beside one with the flag.
         let both = step.replace("      - *co\n", "      - run: gh pr checkout 1\n");
         let a = analyze(&both);
@@ -3835,14 +3962,22 @@ mod tests {
         let steps = format!("{head}    steps:\n      - uses: actions/checkout@v4\n        with:\n          {sha}\n      - run: gh pr checkout 1\n      - uses: actions/checkout@v4.1.0\n        with:\n          {sha}\n");
         let a = analyze(&steps);
         assert_eq!((a.pr_head_checkouts, a.refused_checkouts), (vec![7, 8, 11], vec![7]));
-        // Inputs through an alias are not followed that far; an aliased step is.
+        // Updated for the YAML parser: inputs through an alias are followed, so the second
+        // checkout is refused too, and is the same finding where `ref:` is written (the line
+        // reader did not follow the alias and listed line 9 as not refused).
         let alias = format!("{head}    steps:\n      - uses: actions/checkout@v4\n        with: &w\n          {sha}\n      - uses: actions/checkout@v4\n        with: *w\n");
         let a = analyze(&alias);
-        assert_eq!((a.pr_head_checkouts, a.refused_checkouts), (vec![7, 9], vec![7]));
+        assert_eq!((a.pr_head_checkouts, a.refused_checkouts), (vec![7], vec![7]));
+        // Handed to another release, it is a finding of its own, at the alias.
+        let a = analyze(&alias.replacen("@v4", "@v1", 1));
+        assert_eq!((a.pr_head_checkouts, a.refused_checkouts), (vec![7, 9], vec![9]));
+        let a = analyze(&alias.replacen("@v4\n        with: *w", "@v1\n        with: *w", 1));
+        assert_eq!((a.pr_head_checkouts, a.refused_checkouts), (vec![7, 9], vec![7]), "the alias is not hidden by the anchor");
         let alias =
             format!("{head}    steps:\n      - &co\n        uses: actions/checkout@v4\n        with:\n          {sha}\n      - *co\n");
         let a = analyze(&alias);
-        assert_eq!((a.pr_head_checkouts, a.refused_checkouts), (vec![8, 9], vec![8, 9]));
+        // Updated for the YAML parser: an aliased step is listed once, where it is written.
+        assert_eq!((a.pr_head_checkouts, a.refused_checkouts), (vec![8], vec![8]));
     }
 }
 
@@ -4136,8 +4271,11 @@ mod artifact_tests {
         let lines: String = (0..20_000).map(|i| format!("          gh run download {i} -D out{i}\n")).collect();
         let workdirs: String = (0..20_000).map(|_| "        working-directory: w\n").collect();
         let text = format!("on: workflow_run\njobs:\n  a:\n    steps:\n      -\n{workdirs}        run: |\n{lines}      - run: make\n");
+        // Updated for the YAML parser: over its size limit, so not assessed. The line reader, its
+        // fallback, still reads it in linear time.
+        assert!(matches!(read(&text), Reading::Unread(Unread::Limits)));
         let start = std::time::Instant::now();
-        assert_eq!(analyze(&text).artifact_downloads.len(), 20_000);
+        assert_eq!(analyze_lines(&text, &|r| Some(r.to_string())).artifact_downloads.len(), 20_000);
         assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
     }
 }
@@ -4256,5 +4394,103 @@ mod reader_tests {
         );
         let checkout = analyze("on: pull_request_target\njobs:\n  a:\n    steps:\n      - uses: |\n          actions/checkout@v4\n        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n");
         assert_eq!(checkout.pr_head_checkouts, [8]);
+    }
+}
+
+/// What the YAML parser brings: shapes the line reader alone could not read, fictional throughout.
+#[cfg(test)]
+mod parsed_tests {
+    use super::*;
+
+    const SHA: &str = "${{ github.event.pull_request.head.sha }}";
+
+    fn old(text: &str) -> Analysis {
+        analyze_lines(text, &|r| Some(r.to_string()))
+    }
+
+    #[test]
+    fn formatting_no_longer_hides_a_checkout() {
+        let cases = [
+            // A quoted one-line script.
+            ("on: pull_request_target\npermissions: {}\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: \"gh pr checkout ${{ github.event.pull_request.number }} && make\"\n".to_string(), 7, true),
+            // A command split by folding, and a plain value continued on the next line.
+            ("on: pull_request_target\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: >\n          gh pr\n          checkout 1\n      - run: make\n".to_string(), 7, true),
+            ("on: pull_request_target\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: gh pr\n          checkout 1\n      - run: make\n".to_string(), 6, true),
+            // Steps as a flow list over several lines.
+            (format!("on: pull_request_target\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps: [\n      {{ uses: actions/checkout@v4,\n        with: {{\n          ref: \"{SHA}\"\n        }}\n      }},\n      {{ run: make }}\n    ]\n"), 8, true),
+            // The trigger in a flow list over several lines.
+            (format!("on: [\n  push,\n  pull_request_target\n]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          ref: {SHA}\n"), 11, false),
+            // A whole workflow written as JSON.
+            (format!("{{\"on\": \"pull_request_target\",\n \"jobs\": {{\"build\": {{\"runs-on\": \"ubuntu-latest\",\n   \"steps\": [{{\"uses\": \"actions/checkout@v4\", \"with\": {{\"ref\": \"{SHA}\"}}}},\n             {{\"run\": \"make\"}}]}}}}}}\n"), 3, true),
+            // A comment between a key and its value.
+            (format!("on: pull_request_target\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          ref: # the head\n            {SHA}\n      - run: make\n"), 9, true),
+        ];
+        for (text, line, missed) in cases {
+            assert!(matches!(read(&text), Reading::Parsed(_)), "{text}");
+            let a = analyze(&text);
+            assert_eq!(a.pr_head_checkouts, vec![line], "{text}");
+            assert!(a.privileged_triggers.contains(&"pull_request_target"), "{text}");
+            assert_eq!(old(&text).pr_head_checkouts.is_empty(), missed, "{text}");
+        }
+    }
+
+    #[test]
+    fn escapes_explicit_keys_and_odd_indentation() {
+        // `\u0024` is `$`: the script GitHub runs expands the issue title.
+        let escaped = "on: issues\npermissions: {}\njobs:\n  triage:\n    runs-on: ubuntu-latest\n    steps:\n      - run: \"echo \\u0024{{ github.event.issue.title }}\"\n";
+        assert_eq!(analyze(escaped).injections, vec![(7, "github.event.issue.title".to_string())]);
+        assert!(old(escaped).injections.is_empty());
+        let explicit = "on: push\n? permissions\n: write-all\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make\n";
+        assert!(analyze(explicit).write_all && !old(explicit).write_all);
+        let odd = format!("on:\n      pull_request_target:\n            types: [opened]\npermissions: {{}}\njobs:\n build:\n       runs-on: ubuntu-latest\n       steps:\n        -   uses: actions/checkout@v4\n            with:   {{ref: \"{SHA}\"}}\n        -   run: make\n");
+        assert_eq!(analyze(&odd).pr_head_checkouts, vec![10]);
+        assert_eq!(analyze(&odd).pr_head_checkouts, old(&odd).pr_head_checkouts, "read the same either way");
+    }
+
+    #[test]
+    fn aliased_steps_and_values() {
+        // In a guarded job the anchored step is not listed; its alias in an open job is, at the alias.
+        let guarded = format!("on: pull_request_target\njobs:\n  safe:\n    if: github.event.pull_request.head.repo.full_name == github.repository\n    runs-on: ubuntu-latest\n    steps:\n      - &co\n        uses: actions/checkout@v4\n        with:\n          ref: {SHA}\n      - run: make\n  open:\n    runs-on: ubuntu-latest\n    steps:\n      - *co\n      - run: make\n");
+        assert_eq!(analyze(&guarded).pr_head_checkouts, vec![15]);
+        // In the same open job, it is listed once, where it is written; so is its action.
+        let twice = format!("on: pull_request_target\njobs:\n  open:\n    runs-on: ubuntu-latest\n    steps:\n      - &co\n        uses: actions/checkout@v4\n        with:\n          ref: {SHA}\n      - *co\n");
+        let a = analyze(&twice);
+        assert_eq!((a.pr_head_checkouts, a.refused_checkouts), (vec![9], vec![9]));
+        assert_eq!(a.uses.iter().map(|u| u.0).collect::<Vec<_>>(), vec![7]);
+        // An action named only through an alias of an environment value is still listed, as a
+        // step and as a job that calls a reusable workflow.
+        let env = "on: push\nenv:\n  X: &u evil_fictional/act@main\n  W: &w evil_fictional/flows/.github/workflows/w.yml@main\njobs:\n  a:\n    runs-on: x\n    steps:\n      - uses: *u\n  b:\n    uses: *w\n";
+        let uses: Vec<(usize, String)> = analyze(env)
+            .uses
+            .into_iter()
+            .filter_map(|(l, u)| match u {
+                Uses::Action { owner, name, .. } => Some((l, format!("{owner}/{name}"))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(uses.iter().map(|u| u.0).collect::<Vec<_>>(), vec![9, 11], "{uses:?}");
+        // An alias of a script reports what is in it at the alias.
+        let script = "on: issues\njobs:\n  a:\n    runs-on: x\n    env:\n      S: &s echo ${{ github.event.issue.title }}\n    steps:\n      - run: *s\n";
+        assert_eq!(analyze(script).injections, vec![(8, "github.event.issue.title".to_string())]);
+    }
+
+    #[test]
+    fn what_the_parser_refuses_or_limits() {
+        // A key defined twice: GitHub refuses the file. It is read line by line, as before.
+        let twice = "on: push\npermissions: read-all\npermissions: write-all\njobs:\n  a:\n    runs-on: x\n";
+        assert!(matches!(read(twice), Reading::Lines));
+        assert!(analyze(twice).write_all, "the line reader's findings still count");
+        // JSON the parser refuses would be misread line by line: not assessed.
+        let json = "{\"on\": \"push\", \"on\": \"pull_request_target\"}";
+        assert!(matches!(read(json), Reading::Unread(Unread::Json)));
+        assert!(analyze_read(json, &read(json), &|r| Some(r.to_string())).is_none());
+        // Over a limit, or a circular alias: not assessed, never read as clean.
+        let circular = "on: push\njobs: &j\n  a: *j\n";
+        assert!(matches!(read(circular), Reading::Unread(Unread::Limits)));
+        let big = format!("on: push\nx: '{}'\n", "a".repeat(yaml::MAX_BYTES));
+        assert!(matches!(read(&big), Reading::Unread(Unread::Limits)));
+        // A condition cut short by a YAML comment guards nothing.
+        let cut = format!("on: pull_request_target\njobs:\n  a:\n    if: github.event.pull_request.head.repo.fork == false && github.actor != 'x #y'\n    runs-on: x\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          ref: {SHA}\n");
+        assert_eq!(analyze(&cut).pr_head_checkouts, vec![9]);
     }
 }

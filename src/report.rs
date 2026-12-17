@@ -1766,7 +1766,7 @@ fn coverage(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, inspect
 <li>The audit log, and therefore dormant members and unusual activity.</li>
 <li>Personal access tokens and SSH keys that members have authorized.</li>
 <li>The contents of your code. Shipshape reads settings and workflow files; it does not scan source for secrets or vulnerabilities. It reports whether GitHub's scanners are on and what they have found.</li>
-<li>Workflow files are read line by line, not parsed as YAML. Unusual formatting can hide a pattern; a dedicated workflow linter goes deeper.</li>
+<li>Workflow files are parsed as YAML (aliases expanded, flow style and quoting resolved) and searched for known patterns. Shipshape does not run them or evaluate expressions. A file its parser rejects is read line by line instead, and a file over its size, depth or alias limits, or a JSON-style file it cannot parse, is not assessed; each is listed under Coverage. A dedicated workflow linter such as zizmor goes deeper.</li>
 <li>Ruleset bypass lists are read where GitHub shows them (to repository admins for repository rulesets and to organization owners for organization rulesets). Elsewhere the administrator-bypass check is marked not assessed for that repository, unless another rule on the branch already shows a bypass. Bypass by enterprise owners is not considered.</li>
 </ul></div></div></section>
 "###,
