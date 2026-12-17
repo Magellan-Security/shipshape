@@ -76,6 +76,27 @@ const FORCE_PUSH_QUERY: &str = r#"query($owner: String!, $name: String!, $ref: S
   }
 }"#;
 
+/// One page of the organization's linked single sign-on identities. Only whether an identity has
+/// SAML attributes (`__typename`) and the member's login are asked for: no name ID, emails or
+/// attributes, and nothing about the identity provider itself.
+const SAML_QUERY: &str = r#"query($login: String!, $after: String) {
+  organization(login: $login) {
+    samlIdentityProvider {
+      externalIdentities(first: 100, after: $after, membersOnly: true) {
+        pageInfo { hasNextPage endCursor }
+        nodes { samlIdentity { __typename } user { login } }
+      }
+    }
+  }
+}"#;
+
+/// Whether the organization's own IP allow list is on; no entries are asked for.
+const IP_ALLOW_LIST_QUERY: &str = r#"query($login: String!) { organization(login: $login) { ipAllowListEnabledSetting } }"#;
+
+/// How many owners the organization's enterprise account has; no logins are asked for.
+const ENTERPRISE_OWNERS_QUERY: &str =
+    r#"query($login: String!) { organization(login: $login) { enterpriseOwners(first: 1) { totalCount } } }"#;
+
 struct Collector<'a> {
     gh: &'a GitHub,
     org: &'a str,
@@ -326,6 +347,135 @@ fn org_settings(c: &Collector, snap: &mut Snapshot) {
     };
     snap.secret_protection = product_use("secret_protection", "Use of GitHub Secret Protection (billing)");
     snap.code_security = product_use("code_security", "Use of GitHub Code Security (billing)");
+
+    org_identity(c, snap);
+}
+
+/// Single sign-on, the IP allow list and the enterprise account, over GraphQL: three separate
+/// queries, since one refused field turns a whole answer into an error. Single sign-on is read
+/// on github.com only (a GHE.com tenant uses Enterprise Managed Users), and not on a Free or Team
+/// plan, which cannot have it; GitHub Enterprise Server sets these for the whole instance, so
+/// nothing is asked there.
+fn org_identity(c: &Collector, snap: &mut Snapshot) {
+    use crate::checks::{AREA_ENTERPRISE_OWNERS, AREA_IP_ALLOW_LIST};
+    let api = c.gh.api_url();
+    let dotcom = crate::github::is_dotcom(api);
+    if !dotcom && !crate::github::is_ghe_com(api) {
+        return;
+    }
+    if dotcom && !crate::checks::plan_without_saml(snap) {
+        let (saml, gap) = read_saml(|after| c.gh.graphql(SAML_QUERY, json!({ "login": c.org, "after": after })));
+        snap.saml = saml;
+        if let Some((area, resp)) = gap {
+            c.gap("", area, &resp);
+        }
+    }
+    let ip = c.gh.graphql(IP_ALLOW_LIST_QUERY, json!({ "login": c.org }));
+    snap.ip_allow_list = graphql_field(c, AREA_IP_ALLOW_LIST, ip, ip_allow_list);
+    let owners = c.gh.graphql(ENTERPRISE_OWNERS_QUERY, json!({ "login": c.org }));
+    snap.enterprise_owners = graphql_field(c, AREA_ENTERPRISE_OWNERS, owners, enterprise_owners);
+}
+
+/// What `parse` makes of a GraphQL answer; a refusal, or an answer without the field, is a gap.
+fn graphql_field<T>(c: &Collector, area: &str, resp: Resp, parse: fn(&Value) -> Option<T>) -> Option<T> {
+    if !resp.ok() {
+        c.gap("", area, &resp);
+        return None;
+    }
+    let out = parse(&resp.data);
+    if out.is_none() {
+        let mut said = resp;
+        said.message = "GitHub's answer did not have the setting.".into();
+        c.gap("", area, &said);
+    }
+    out
+}
+
+fn ip_allow_list(data: &Value) -> Option<IpAllowList> {
+    match data["data"]["organization"]["ipAllowListEnabledSetting"].as_str()? {
+        "ENABLED" => Some(IpAllowList { enabled: true }),
+        "DISABLED" => Some(IpAllowList { enabled: false }),
+        _ => None,
+    }
+}
+
+fn enterprise_owners(data: &Value) -> Option<u64> {
+    data["data"]["organization"]["enterpriseOwners"]["totalCount"].as_u64()
+}
+
+/// Single sign-on as GitHub shows it to this token, page by page: `fetch` sends the query for the
+/// page after a cursor (None for the first). Returns what was read and the gap to record. A list
+/// of linked identities that could not be read in full is not kept: a short list would list
+/// linked members as unlinked. As in `github::paginate_pages`, an empty page that says there is
+/// another, a cursor already read, more than `ALERT_LIMIT` identities or more than
+/// `ALERT_LIMIT / 100 + 2` pages stop the reading, so a misbehaving server cannot keep the scan
+/// sending queries until the GraphQL rate limit runs out.
+fn read_saml(mut fetch: impl FnMut(Option<&str>) -> Resp) -> (Option<Saml>, Option<(&'static str, Resp)>) {
+    use crate::checks::{AREA_SAML, AREA_SAML_IDENTITIES};
+    let unread_list = |resp: Resp| (Some(Saml { provider: true, linked: None }), Some((AREA_SAML_IDENTITIES, resp)));
+    let said = |status: u16, message: &str| {
+        let mut resp = Resp::failed(message.into());
+        resp.status = status;
+        resp
+    };
+    let mut linked: Vec<String> = Vec::new();
+    let mut cursors: HashSet<String> = HashSet::new();
+    let mut after: Option<String> = None;
+    let mut read = 0usize;
+    let max_pages = ALERT_LIMIT.div_ceil(100) + 2;
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        let first = after.is_none();
+        let resp = fetch(after.as_deref());
+        if !resp.ok() {
+            return if first { (None, Some((AREA_SAML, resp))) } else { unread_list(resp) };
+        }
+        let org = &resp.data["data"]["organization"];
+        if !org.is_object() {
+            let resp = said(200, "GitHub's answer did not include the organization.");
+            return if first { (None, Some((AREA_SAML, resp))) } else { unread_list(resp) };
+        }
+        let provider = &org["samlIdentityProvider"];
+        if provider.is_null() {
+            if first {
+                return (Some(Saml { provider: false, linked: None }), None);
+            }
+            return unread_list(said(200, "The identity provider was missing from a later page of identities."));
+        }
+        let page = &provider["externalIdentities"];
+        let Some(nodes) = page["nodes"].as_array() else {
+            return unread_list(said(200, "GitHub's answer did not hold the list of identities."));
+        };
+        let more = page["pageInfo"]["hasNextPage"].as_bool();
+        if nodes.is_empty() && more == Some(true) {
+            return unread_list(said(200, "An empty page of identities said there were more; the list was not read in full."));
+        }
+        read += nodes.len();
+        // Only an identity with SAML attributes is linked; a SCIM-only identity is not.
+        linked.extend(
+            nodes
+                .iter()
+                .filter(|n| n["samlIdentity"].is_object())
+                .filter_map(|n| n["user"]["login"].as_str())
+                .filter(|l| !l.is_empty())
+                .map(str::to_string),
+        );
+        match (more, page["pageInfo"]["endCursor"].as_str()) {
+            (Some(false), _) => return (Some(Saml { provider: true, linked: Some(linked) }), None),
+            (Some(true), _) if read >= ALERT_LIMIT => {
+                return unread_list(said(0, &format!("more than {ALERT_LIMIT} identities; the list was not read in full")))
+            }
+            (Some(true), _) if pages >= max_pages => {
+                return unread_list(said(0, &format!("more than {max_pages} pages of identities; the list was not read in full")))
+            }
+            (Some(true), Some(cursor)) if cursors.insert(cursor.to_string()) => after = Some(cursor.to_string()),
+            (Some(true), Some(_)) => {
+                return unread_list(said(0, "pagination did not advance: the next page's cursor was one already read"))
+            }
+            _ => return unread_list(said(200, "GitHub's answer did not say whether there are more identities.")),
+        }
+    }
 }
 
 pub fn collect(gh: &GitHub, org: &str, opts: &Options) -> Result<Snapshot> {
@@ -1970,6 +2120,184 @@ mod tests {
         assert!(snap.org_roles.is_none(), "a refused role list is unread, not empty");
         for unused in RETIRED_AREAS {
             assert!(!areas.iter().any(|a| a == unused), "{unused} is still read: {areas:?}");
+        }
+    }
+
+    /// A page of identities as GitHub answers the single sign-on query. Constructed from the
+    /// public GraphQL schema; the logins are fictional. Each node also carries fields Shipshape
+    /// does not ask for (a name ID, emails, the provider's issuer), to show they are not kept.
+    fn identities(nodes: Value, next: Option<&str>) -> Resp {
+        let provider = json!({
+            "issuer": "https://idp.example/issuer-fictional",
+            "ssoUrl": "https://idp.example/sso-fictional",
+            "idpCertificate": "MIIC-fictional-certificate",
+            "externalIdentities": {
+                "pageInfo": {"hasNextPage": next.is_some(), "endCursor": next},
+                "nodes": nodes,
+            }
+        });
+        Resp::answer(200, json!({"data": {"organization": {"samlIdentityProvider": provider}}}), "")
+    }
+
+    fn identity(login: Option<&str>, saml: bool) -> Value {
+        let saml = saml.then(|| json!({"__typename": "ExternalIdentitySamlAttributes", "nameId": "secret-name-id@idp.example", "emails": [{"value": "someone@idp.example"}]}));
+        json!({"samlIdentity": saml, "user": login.map(|l| json!({"login": l}))})
+    }
+
+    #[test]
+    fn single_sign_on_keeps_only_whether_there_is_a_provider_and_who_linked() {
+        use crate::checks::{AREA_SAML, AREA_SAML_IDENTITIES};
+        // No provider at organization level.
+        let none = Resp::answer(200, json!({"data": {"organization": {"samlIdentityProvider": null}}}), "");
+        let (saml, gap) = read_saml(|_| none.clone());
+        assert_eq!(saml, Some(Saml { provider: false, linked: None }));
+        assert!(gap.is_none());
+
+        // Two pages: an identity no member has claimed, and a SCIM identity without SAML attributes.
+        let mut asked: Vec<Option<String>> = Vec::new();
+        let (saml, gap) = read_saml(|after| {
+            asked.push(after.map(str::to_string));
+            match after {
+                None => identities(json!([identity(Some("ana_fictional"), true), identity(None, true)]), Some("c1")),
+                Some(_) => identities(json!([identity(Some("ben_fictional"), false), identity(Some("cy_fictional"), true)]), None),
+            }
+        });
+        assert!(gap.is_none());
+        assert_eq!(asked, [None, Some("c1".to_string())]);
+        let saml = saml.unwrap();
+        assert_eq!(saml, Saml { provider: true, linked: Some(vec!["ana_fictional".into(), "cy_fictional".into()]) });
+        let mut snap = Snapshot { saml: Some(saml), ..Default::default() };
+        snap.ip_allow_list = ip_allow_list(
+            &json!({"data": {"organization": {"ipAllowListEnabledSetting": "ENABLED", "ipAllowListEntries": {"nodes": [{"allowListValue": "192.0.2.0/24"}]}}}}),
+        );
+        let stored = serde_json::to_string(&snap).unwrap();
+        for never in ["issuer", "idp.example", "certificate", "name-id", "nameId", "emails", "192.0.2.0", "ssoUrl"] {
+            assert!(!stored.contains(never), "{never} reached the snapshot: {stored}");
+        }
+
+        // Refused outright: not read, with a gap in the provider's area.
+        let refused = Resp::answer(422, Value::Null, "Resource not accessible by integration");
+        let (saml, gap) = read_saml(|_| refused.clone());
+        assert_eq!(saml, None);
+        assert_eq!(gap.map(|(a, r)| (a, r.status)), Some((AREA_SAML, 422)));
+
+        // Refused on a later page: the provider is known, the list is not.
+        let (saml, gap) = read_saml(|after| match after {
+            None => identities(json!([identity(Some("ana_fictional"), true)]), Some("c1")),
+            Some(_) => refused.clone(),
+        });
+        assert_eq!(saml, Some(Saml { provider: true, linked: None }));
+        assert_eq!(gap.map(|(a, r)| (a, r.status)), Some((AREA_SAML_IDENTITIES, 422)));
+    }
+
+    #[test]
+    fn identities_that_could_not_be_read_in_full_are_not_kept() {
+        use crate::checks::AREA_SAML_IDENTITIES;
+        // A cursor GitHub has already given: reading on would loop.
+        let (saml, gap) = read_saml(|_| identities(json!([identity(Some("ana_fictional"), true)]), Some("same")));
+        assert_eq!(saml, Some(Saml { provider: true, linked: None }));
+        let (area, resp) = gap.unwrap();
+        assert_eq!((area, resp.status), (AREA_SAML_IDENTITIES, 0));
+        assert!(resp.message.contains("did not advance"), "{}", resp.message);
+
+        // More identities than are read.
+        let mut pages = 0;
+        let (saml, gap) = read_saml(|_| {
+            pages += 1;
+            let nodes: Vec<Value> = (0..100).map(|i| identity(Some(&format!("u{i}_fictional")), true)).collect();
+            identities(Value::Array(nodes), Some(&format!("c{pages}")))
+        });
+        assert_eq!(pages, ALERT_LIMIT / 100);
+        assert_eq!(saml, Some(Saml { provider: true, linked: None }));
+        let (area, resp) = gap.unwrap();
+        assert_eq!((area, resp.status), (AREA_SAML_IDENTITIES, 0));
+        assert!(resp.message.contains("more than 5000"), "{}", resp.message);
+
+        // Empty pages that each say there is another, with a new cursor every time: stopped at
+        // the first, not followed until the rate limit runs out.
+        let mut pages = 0;
+        let (saml, gap) = read_saml(|_| {
+            pages += 1;
+            assert!(pages <= 20_000, "read_saml did not stop after {pages} empty pages");
+            identities(json!([]), Some(&format!("c{pages}")))
+        });
+        assert_eq!(pages, 1);
+        assert_eq!(saml, Some(Saml { provider: true, linked: None }));
+        let (area, resp) = gap.unwrap();
+        assert_eq!((area, resp.status), (AREA_SAML_IDENTITIES, 200));
+        assert!(resp.message.contains("empty page"), "{}", resp.message);
+        // Short pages with a new cursor every time: no more pages than a full list needs.
+        let mut pages = 0;
+        let (saml, gap) = read_saml(|_| {
+            pages += 1;
+            assert!(pages <= 20_000, "read_saml did not stop after {pages} short pages");
+            identities(json!([identity(Some(&format!("u{pages}_fictional")), true)]), Some(&format!("c{pages}")))
+        });
+        assert_eq!(pages, ALERT_LIMIT / 100 + 2);
+        assert_eq!(saml, Some(Saml { provider: true, linked: None }));
+        let (area, resp) = gap.unwrap();
+        assert_eq!((area, resp.status), (AREA_SAML_IDENTITIES, 0));
+        assert!(resp.message.contains("more than"), "{}", resp.message);
+
+        // An answer without its page information, or without the list.
+        let bare =
+            Resp::answer(200, json!({"data": {"organization": {"samlIdentityProvider": {"externalIdentities": {"nodes": []}}}}}), "");
+        assert_eq!(read_saml(|_| bare.clone()).0, Some(Saml { provider: true, linked: None }));
+        let no_list = Resp::answer(200, json!({"data": {"organization": {"samlIdentityProvider": {}}}}), "");
+        assert_eq!(read_saml(|_| no_list.clone()).0, Some(Saml { provider: true, linked: None }));
+    }
+
+    #[test]
+    fn ip_allow_list_and_enterprise_owners_keep_a_setting_and_a_count() {
+        let ip = |v: Value| ip_allow_list(&json!({"data": {"organization": {"ipAllowListEnabledSetting": v}}}));
+        assert_eq!(ip(json!("ENABLED")), Some(IpAllowList { enabled: true }));
+        assert_eq!(ip(json!("DISABLED")), Some(IpAllowList { enabled: false }));
+        assert_eq!(ip(json!("SOMETHING_NEW")), None, "an unknown value is not read as off");
+        assert_eq!(ip(Value::Null), None);
+        let owners = |v: Value| enterprise_owners(&json!({"data": {"organization": {"enterpriseOwners": {"totalCount": v}}}}));
+        assert_eq!(owners(json!(3)), Some(3));
+        assert_eq!(owners(json!(0)), Some(0));
+        assert_eq!(owners(json!("3")), None);
+    }
+
+    #[test]
+    fn identity_settings_are_asked_for_by_host() {
+        use crate::checks::{AREA_ENTERPRISE_OWNERS, AREA_IP_ALLOW_LIST, AREA_SAML};
+        let on_plan = |api: &str, plan: Option<&str>| {
+            let gh = GitHub::offline_at(api);
+            let c = Collector { gh: &gh, org: "acme_fictional", gaps: Mutex::new(Vec::new()) };
+            let mut snap = Snapshot::default();
+            if let Some(plan) = plan {
+                snap.org = json!({ "plan": plan });
+            }
+            org_identity(&c, &mut snap);
+            assert_eq!(gh.calls(), 0, "nothing is sent");
+            assert!(snap.saml.is_none() && snap.ip_allow_list.is_none() && snap.enterprise_owners.is_none(), "refused is unread");
+            c.gaps.into_inner().unwrap().into_iter().map(|g| g.area).collect::<Vec<_>>()
+        };
+        let areas = |api: &str| on_plan(api, None);
+        assert_eq!(areas("https://api.github.com"), [AREA_SAML, AREA_IP_ALLOW_LIST, AREA_ENTERPRISE_OWNERS]);
+        assert_eq!(on_plan("https://api.github.com", Some("enterprise")), [AREA_SAML, AREA_IP_ALLOW_LIST, AREA_ENTERPRISE_OWNERS]);
+        // Free and Team cannot have SAML single sign-on: not asked, so no Coverage row for it.
+        for plan in ["free", "team"] {
+            assert_eq!(on_plan("https://api.github.com", Some(plan)), [AREA_IP_ALLOW_LIST, AREA_ENTERPRISE_OWNERS], "{plan}");
+        }
+        // GHE.com uses Enterprise Managed Users: no organization identity provider to read.
+        assert_eq!(areas("https://api.octocorp.ghe.com"), [AREA_IP_ALLOW_LIST, AREA_ENTERPRISE_OWNERS]);
+        // GitHub Enterprise Server sets these for the whole instance.
+        assert!(areas("https://ghe.example.com/api/v3").is_empty());
+        for area in [AREA_SAML, AREA_IP_ALLOW_LIST, AREA_ENTERPRISE_OWNERS] {
+            assert!(!RETIRED_AREAS.contains(&area), "{area}");
+        }
+    }
+
+    #[test]
+    fn identity_queries_are_reads_that_ask_for_no_identity_details() {
+        for q in [SAML_QUERY, IP_ALLOW_LIST_QUERY, ENTERPRISE_OWNERS_QUERY] {
+            assert!(q.trim_start().starts_with("query"), "{q}");
+            for field in ["issuer", "ssoUrl", "idpCertificate", "nameId", "emails", "allowListValue", "attributes", "nodes { login"] {
+                assert!(!q.contains(field), "{field} is asked for in {q}");
+            }
         }
     }
 

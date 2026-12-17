@@ -12,10 +12,11 @@ Shipshape has not had a release yet. This section describes what is on `main` to
 ### Added
 
 - `shipshape scan <org>`: a read-only audit of a GitHub organization through the GitHub API
-  (`GET` requests and GraphQL queries only), with 68 checks in seven areas:
+  (`GET` requests and GraphQL queries only), with 69 checks in seven areas:
   - Identity & access: two-factor requirement and members without it, base permission, owner
     count, outside collaborators with admin, stale invitations, people and teams who are admins
-    of every repository or CI/CD admins through organization roles.
+    of every repository or CI/CD admins through organization roles, members without a linked
+    single sign-on identity.
   - Organization settings: who can create public repositories, change visibility, delete,
     transfer or fork; security defaults for new repositories; public Pages.
   - Branch protection: unprotected default branches, reviews, force pushes, administrator
@@ -150,6 +151,18 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   (`cargo install --git`, the Homebrew formula, a clone); the Docker image, the GitHub Action and
   a build without `git` print plain `shipshape 0.1.0` and write `"commit": null`. The bug report
   form and `SECURITY.md` ask for the whole `--version` line.
+- IAM-011 lists owners and members without a linked identity on the organization's own SAML
+  identity provider (github.com, read over GraphQL with the `read:org` scope or Members read
+  that scans already have; only logins are kept, nothing about the provider or the identities).
+  GitHub's API does not show whether single sign-on is required, so the check says what the list
+  most likely means, and notes when the organization belongs to an enterprise account, whose
+  SAML would override it. It is not applicable on Free and Team, on GHE.com and on GitHub
+  Enterprise Server, and could not be assessed when no organization-level provider is shown on
+  Enterprise Cloud. Coverage gains single sign-on, IP allow list and enterprise account lines.
+  "Not covered by Shipshape" now says why the OAuth app policy, the single sign-on requirement
+  and enterprise policies are not read. A 403 from the IP allow list no longer suggests adding
+  permissions, and only GitHub's SAML enforcement message gets the single sign-on advice, ahead of
+  any other advice for the area.
 - ORG-007 (Info): security-relevant changes in the last 30 days to confirm, read from the
   organization's audit log on GitHub Enterprise Cloud: the two-factor requirement, single sign-on
   or the IP allow list turned off, repositories made public or transferred out, branch protection

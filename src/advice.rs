@@ -85,6 +85,9 @@ const AREA_PERMISSIONS: &[(&str, &str)] = &[
     // The role list is its own permission; who holds each role is read under Members.
     ("Organization roles", "organization_custom_org_roles"),
     ("Organization role assignments", "members"),
+    // Documented for a GitHub App with Members access; a GraphQL refusal (422) names nothing.
+    (crate::checks::AREA_SAML, "members"),
+    (crate::checks::AREA_SAML_IDENTITIES, "members"),
     ("Dependabot alerts", "vulnerability_alerts"),
     ("Secret scanning alerts", "secret_scanning_alerts"),
     ("Secret scanning alerts (generic patterns)", "secret_scanning_alerts"),
@@ -165,15 +168,33 @@ fn permission_text((key, access): &Permission) -> String {
 /// limit, a list too long to read, a file that could not be judged, a temporary failure or
 /// data an older snapshot does not hold. A GraphQL error (status 422) counts, since GitHub
 /// reports a refused GraphQL read that way; only 403 and 404 get permissions named, in
-/// [`gap_permissions`].
+/// [`gap_permissions`]. A token not yet authorized for single sign-on, and an address outside
+/// the organization's IP allow list, are not: no scope or permission changes either.
 pub fn is_refusal(gap: &Gap) -> bool {
     let message = gap.message.to_ascii_lowercase();
     gap.message != crate::checks::NOT_IN_SNAPSHOT
         && !message.contains("rate limit")
-        && !message.contains("saml")
+        && !sso_unauthorized(&message)
+        && !ip_not_allowed(&message)
         && !matches!(gap.status, 0 | 200)
         && gap.status < 500
         && no_token_fix(&gap.area).is_none()
+}
+
+/// Whether a lowercased GitHub message says the token has not been authorized for the
+/// organization's single sign-on ("Resource protected by organization SAML enforcement").
+/// Matched on the enforcement wording, so an error that only names a field such as
+/// `samlIdentityProvider` is not taken for one.
+pub fn sso_unauthorized(message: &str) -> bool {
+    message.contains("saml enforcement")
+}
+
+/// Whether a lowercased GitHub message says the request came from an address outside the
+/// organization's IP allow list ("has an IP allow list enabled, and your IP address is not
+/// permitted"). Matched on that wording, so a refusal that only names the allow list, such as
+/// one to read the setting itself, is not taken for one.
+pub fn ip_not_allowed(message: &str) -> bool {
+    message.contains("ip allow list enabled") || message.contains("ip address is not permitted")
 }
 
 /// The fine-grained permission sets that would have allowed a refused read, any one of them

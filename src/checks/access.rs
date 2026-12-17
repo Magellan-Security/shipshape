@@ -26,6 +26,10 @@ const DOC_ORG_ROLES: &str =
     "https://docs.github.com/en/organizations/managing-peoples-access-to-your-organization-with-roles/permissions-of-predefined-organization-roles";
 const DOC_USING_ORG_ROLES: &str =
     "https://docs.github.com/en/organizations/managing-peoples-access-to-your-organization-with-roles/using-organization-roles";
+const DOC_SAML_ENFORCE: &str = "https://docs.github.com/en/enterprise-cloud@latest/organizations/managing-saml-single-sign-on-for-your-organization/enforcing-saml-single-sign-on-for-your-organization";
+const DOC_SAML_ACCESS: &str = "https://docs.github.com/en/enterprise-cloud@latest/organizations/granting-access-to-your-organization-with-saml-single-sign-on/viewing-and-managing-a-members-saml-access-to-your-organization";
+const DOC_SCIM: &str =
+    "https://docs.github.com/en/enterprise-cloud@latest/organizations/managing-saml-single-sign-on-for-your-organization/about-scim-for-organizations";
 const DOC_PAGES: &str = "https://docs.github.com/en/organizations/managing-organization-settings/managing-the-publication-of-github-pages-sites-for-your-organization";
 
 pub fn checks() -> Vec<Check> {
@@ -204,6 +208,16 @@ pub fn checks() -> Vec<Check> {
             fix: "Organization settings → Organization roles → Role assignments: remove each listed assignment that is no longer needed. Where people need admin on some repositories, give their team the admin role on those repositories instead of an organization-wide role.",
             refs: &[DOC_ORG_ROLES, DOC_USING_ORG_ROLES],
             run: org_role_admins,
+        },
+        Check {
+            id: "IAM-011",
+            title: "Members without a linked single sign-on identity",
+            severity: Severity::Medium,
+            category: Category::Access,
+            why: "Until single sign-on is required, members who have not linked their GitHub account to the organization's identity provider can reach the organization's resources without signing in there, so its sign-in rules and second factor do not apply to them, and blocking them at the identity provider does not stop them. A member with a linked identity needs a session with the identity provider, and tokens and SSH keys authorized for it, even before the requirement is turned on. Turning on the requirement removes everyone without a linked identity, so anyone listed here most likely means it is off, unless the organization's enterprise account requires SAML, which overrides the organization's own configuration and is not visible to an organization's token; GitHub's API does not show either setting. Even with it on, unless SCIM is set up, removing someone at the identity provider does not remove them from the organization, and tokens they authorized keep working until they are revoked.",
+            fix: "Ask each listed member to sign in through the identity provider (Organization → People → the member → SAML identity linked shows whether they have), and remove anyone who should no longer have access. Then Organization settings → Authentication security → tick Require SAML SSO authentication for all members; GitHub lists anyone it would remove before you confirm. Store the single sign-on recovery codes first. For removals at the identity provider to take effect on GitHub, set up SCIM.",
+            refs: &[DOC_SAML_ENFORCE, DOC_SAML_ACCESS, DOC_SCIM],
+            run: saml_unlinked,
         },
         Check {
             id: "IAM-012",
@@ -564,6 +578,89 @@ fn org_role_admins(c: &Ctx) -> Outcome {
     }
     out.note = format!("{} {}", out.note, notes.join(" ")).trim().to_string();
     out
+}
+
+/// Whether the plan rules out SAML single sign-on: `free` and `team` do not have it. A legacy
+/// or unread plan name is not taken to rule it out.
+pub(crate) fn plan_without_saml(snap: &crate::model::Snapshot) -> bool {
+    matches!(snap.org.get("plan").and_then(|v| v.as_str()), Some("free" | "team"))
+}
+
+/// Nothing to assess, with the reason.
+fn not_applicable(note: &str) -> Outcome {
+    Outcome::from_items(vec![], 0, 0, note)
+}
+
+/// What the enterprise note adds to IAM-011 when the organization is known to be in one.
+const SAML_ENTERPRISE_NOTE: &str = "This organization belongs to an enterprise account. If the enterprise requires SAML, that overrides this organization's own configuration (GitHub keeps an old organization configuration until it is removed), and the people listed may be covered by it. Shipshape cannot read enterprise settings.";
+
+/// IAM-011: owners and members with no linked identity on the organization's own SAML identity
+/// provider. Outside collaborators are left out: single sign-on does not apply to them.
+fn saml_unlinked(c: &Ctx) -> Outcome {
+    match super::host(c.snap) {
+        super::Host::GheCom => {
+            return not_applicable(
+                "Enterprises on GHE.com use Enterprise Managed Users: accounts are created and managed by the identity provider.",
+            )
+        }
+        super::Host::Server => {
+            return not_applicable("Single sign-on is set for the whole instance on GitHub Enterprise Server; Shipshape does not read it.")
+        }
+        super::Host::DotCom => {}
+    }
+    // The plan rules SAML out unless GitHub showed a provider all the same.
+    if plan_without_saml(c.snap) && !c.snap.saml.as_ref().is_some_and(|s| s.provider) {
+        return not_applicable("SAML single sign-on needs GitHub Enterprise Cloud. On this plan, require two-factor authentication (IAM-001) and remove people promptly when they leave.");
+    }
+    let enterprise = c.snap.in_enterprise();
+    let with_note = |mut out: Outcome| {
+        if enterprise {
+            out.note = format!("{} {SAML_ENTERPRISE_NOTE}", out.note).trim().to_string();
+        }
+        out
+    };
+    let Some(saml) = &c.snap.saml else {
+        let why = match super::recorded_gap(c.snap, super::AREA_SAML, "") {
+            Some(_) => "The organization's single sign-on settings could not be read. GitHub shows them to organization owners, with a classic token that has `read:org` or a GitHub App with Members read (see Coverage).".to_string(),
+            None => format!("Single sign-on is not in this snapshot, which was {}. Scan again to assess it (see Coverage).", super::OLDER_SHIPSHAPE),
+        };
+        return with_note(Outcome::unknown(why));
+    };
+    if !saml.provider {
+        return with_note(Outcome::unknown(format!("{} Check Organization settings → Authentication security.", super::NO_ORG_PROVIDER)));
+    }
+    let Some(linked) = saml.linked_logins() else {
+        return with_note(Outcome::unknown(
+            "The organization has its own identity provider, but which members have linked to it could not be read in full (see Coverage).",
+        ));
+    };
+    let Some(members) = crate::model::full_member_list(c.snap) else {
+        let why = if c.snap.members.is_some() {
+            // Someone who is not a member, or an App's token, is shown public members only.
+            "The organization has its own identity provider, but the scan did not run as a member of the organization (a GitHub App's token never does), and GitHub lists concealed members only to members, so who has not linked to it is not known. Run the scan as an organization owner."
+        } else {
+            "The organization has its own identity provider, but the member list could not be read, so who has not linked to it is not known (see Coverage)."
+        };
+        return with_note(Outcome::unknown(why));
+    };
+    let web = web_base(c);
+    let mut items: Vec<Item> = Vec::new();
+    for owner in [true, false] {
+        for m in members.iter().filter(|m| (m.role == "admin") == owner) {
+            if linked.contains(&m.login.to_ascii_lowercase()) {
+                continue;
+            }
+            let detail = if owner { "owner, no linked identity" } else { "member, no linked identity" };
+            items.push(Item { name: m.login.clone(), url: format!("{web}/{}", m.login), detail: detail.into(), ..Default::default() });
+        }
+    }
+    let mut out = Outcome::from_items(items, members.len().max(1), 0, "");
+    out.note = if out.status == super::Status::Pass {
+        "Every member has a linked identity. Whether single sign-on is required is not shown by GitHub's API.".into()
+    } else {
+        "Whether single sign-on is required is not shown by GitHub's API, and SAML required on an enterprise account, which overrides the organization's own, is not visible to an organization's token. If neither is on, turning the requirement on would remove the people listed.".into()
+    };
+    with_note(out)
 }
 
 fn people_list(c: &Ctx, logins: Option<&[String]>, detail: &str) -> Outcome {
@@ -1136,5 +1233,205 @@ mod org_role_tests {
         assert_eq!(f.items[0].detail, "team: All-repository admin; 1 member holds it through this team");
         assert!(f.note.contains("owner list could not be read"), "{}", f.note);
         assert!(!f.note.contains("left out"), "{}", f.note);
+    }
+}
+
+#[cfg(test)]
+mod saml_tests {
+    use crate::checks::{derived_gaps, run, Finding, Status, AREA_SAML, NOT_IN_SNAPSHOT, NO_ORG_PROVIDER};
+    use crate::demo::snapshot;
+    use crate::model::{Gap, OrgRole, RulesetBypass, Saml, Snapshot};
+    use serde_json::json;
+
+    fn iam011(snap: &Snapshot) -> Finding {
+        run(snap).findings.into_iter().find(|f| f.id == "IAM-011").expect("IAM-011 runs")
+    }
+
+    /// The demo on Enterprise Cloud with its own identity provider, to which robin_fictional
+    /// (an owner) and noor_fictional (a member) have linked. sam_fictional, lee_fictional and
+    /// kai_fictional (owners) have not; contractor_fictional is an outside collaborator.
+    fn ghec(linked: &[&str]) -> Snapshot {
+        let mut snap = snapshot();
+        snap.org["plan"] = json!("enterprise");
+        snap.saml = Some(Saml { provider: true, linked: Some(linked.iter().map(|l| l.to_string()).collect()) });
+        snap.enterprise_owners = Some(0);
+        snap
+    }
+
+    #[test]
+    fn unlinked_owners_and_members_fail_and_outside_collaborators_are_left_out() {
+        let f = iam011(&ghec(&["robin_fictional", "NOOR_fictional", "contractor_fictional"]));
+        assert_eq!(f.status, Status::Fail);
+        let items: Vec<(&str, &str)> = f.items.iter().map(|i| (i.name.as_str(), i.detail.as_str())).collect();
+        assert_eq!(
+            items,
+            [
+                ("sam_fictional", "owner, no linked identity"),
+                ("lee_fictional", "owner, no linked identity"),
+                ("kai_fictional", "owner, no linked identity"),
+            ]
+        );
+        assert_eq!(f.items[0].url, "https://github.example/sam_fictional");
+        assert!(f.note.contains("not shown by GitHub's API"), "{}", f.note);
+        assert!(
+            f.note.contains("not visible to an organization's token") && !f.note.contains("belongs to an enterprise account"),
+            "{}",
+            f.note
+        );
+        assert!(f.upgrade.is_none(), "Enterprise Cloud has the feature");
+
+        let member = iam011(&ghec(&["robin_fictional", "sam_fictional", "lee_fictional", "kai_fictional"]));
+        assert_eq!(
+            member.items.iter().map(|i| (i.name.as_str(), i.detail.as_str())).collect::<Vec<_>>(),
+            [("noor_fictional", "member, no linked identity")]
+        );
+
+        let all = iam011(&ghec(&["robin_fictional", "sam_fictional", "lee_fictional", "kai_fictional", "noor_fictional"]));
+        assert_eq!(all.status, Status::Pass);
+        assert_eq!(all.note, "Every member has a linked identity. Whether single sign-on is required is not shown by GitHub's API.");
+    }
+
+    #[test]
+    fn an_unread_list_is_unknown_not_a_pass() {
+        // Which members linked could not be read in full.
+        let mut snap = ghec(&[]);
+        snap.saml = Some(Saml { provider: true, linked: None });
+        let f = iam011(&snap);
+        assert_eq!(f.status, Status::Unknown);
+        assert!(f.note.contains("could not be read in full"), "{}", f.note);
+        // The member list could not be read, or was read by someone who is not a member.
+        let mut snap = ghec(&["robin_fictional"]);
+        snap.members = None;
+        assert_eq!(iam011(&snap).status, Status::Unknown);
+        let mut snap = ghec(&["robin_fictional"]);
+        snap.viewer.role = None;
+        let f = iam011(&snap);
+        assert_eq!(f.status, Status::Unknown);
+        assert!(f.note.contains("concealed members only to members"), "{}", f.note);
+        // A GitHub App's token is never a member, so the same holds for it: the real reason is given.
+        snap.viewer.token_kind = Some("installation".into());
+        assert!(iam011(&snap).note.contains("a GitHub App's token never does"));
+        // Single sign-on was refused.
+        let mut snap = ghec(&[]);
+        snap.saml = None;
+        snap.gaps.push(Gap { area: AREA_SAML.into(), status: 422, message: "Something went wrong".into(), ..Default::default() });
+        let f = iam011(&snap);
+        assert_eq!(f.status, Status::Unknown);
+        assert!(f.note.contains("`read:org`"), "{}", f.note);
+        assert!(!derived_gaps(&snap).iter().any(|g| g.area == AREA_SAML), "the recorded gap explains it");
+    }
+
+    #[test]
+    fn an_older_snapshot_says_so_and_gets_a_coverage_row_on_github_com_only() {
+        let mut snap = snapshot();
+        snap.org["plan"] = json!("enterprise");
+        snap.saml = None;
+        let f = iam011(&snap);
+        assert_eq!(f.status, Status::Unknown);
+        assert!(f.note.contains("older version of Shipshape"), "{}", f.note);
+        let rows = derived_gaps(&snap);
+        assert!(rows.iter().any(|g| g.area == AREA_SAML && g.message == NOT_IN_SNAPSHOT), "{rows:?}");
+        // A file written before these fields existed loads with them unread.
+        let mut value = serde_json::to_value(snapshot()).unwrap();
+        for key in ["saml", "ip_allow_list", "enterprise_owners"] {
+            value.as_object_mut().unwrap().remove(key);
+        }
+        let old: Snapshot = serde_json::from_value(value).unwrap();
+        assert!(old.saml.is_none() && old.ip_allow_list.is_none() && old.enterprise_owners.is_none());
+        // GitHub Enterprise Server never reads it: no row.
+        snap.api_url = "https://ghe.example.com/api/v3".into();
+        assert!(!derived_gaps(&snap).iter().any(|g| g.area == AREA_SAML));
+    }
+
+    #[test]
+    fn free_and_team_are_not_applicable_even_when_unread() {
+        for plan in ["free", "team"] {
+            // An older snapshot, or a read that was refused: the plan already rules SAML out.
+            let mut snap = snapshot();
+            snap.org["plan"] = json!(plan);
+            snap.saml = None;
+            assert_eq!(iam011(&snap).status, Status::NotApplicable, "{plan}");
+            assert!(!derived_gaps(&snap).iter().any(|g| g.area == AREA_SAML), "{plan}");
+            snap.gaps.push(Gap { area: AREA_SAML.into(), status: 422, message: "Something went wrong".into(), ..Default::default() });
+            assert_eq!(iam011(&snap).status, Status::NotApplicable, "{plan}");
+            // A provider GitHub showed all the same is assessed.
+            snap.saml = Some(Saml { provider: true, linked: Some(vec![]) });
+            assert_eq!(iam011(&snap).status, Status::Fail, "{plan}");
+        }
+    }
+
+    #[test]
+    fn other_hosts_are_not_applicable() {
+        for (api, says) in
+            [("https://ghe.example.com/api/v3", "GitHub Enterprise Server"), ("https://api.octocorp.ghe.com", "Enterprise Managed Users")]
+        {
+            let mut snap = ghec(&[]);
+            snap.api_url = api.into();
+            let f = iam011(&snap);
+            assert_eq!(f.status, Status::NotApplicable, "{api}");
+            assert!(f.note.contains(says), "{api}: {}", f.note);
+            snap.saml = None;
+            assert_eq!(iam011(&snap).status, Status::NotApplicable, "{api}: nothing is read there");
+        }
+    }
+
+    #[test]
+    fn no_organization_provider_depends_on_the_plan() {
+        // Free and Team cannot have SAML: not applicable, with what to do instead, and no tag.
+        for plan in ["free", "team"] {
+            let mut snap = snapshot();
+            snap.org["plan"] = json!(plan);
+            let f = iam011(&snap);
+            assert_eq!(f.status, Status::NotApplicable, "{plan}");
+            assert!(f.note.contains("needs GitHub Enterprise Cloud") && f.note.contains("IAM-001"), "{}", f.note);
+            assert!(f.upgrade.is_none());
+            assert!(!derived_gaps(&snap).iter().any(|g| g.area == AREA_SAML), "{plan}");
+        }
+        // Enterprise Cloud, a legacy plan name or none: SAML may be set where it cannot be seen.
+        for plan in [Some("enterprise"), Some("business_plus"), None] {
+            let mut snap = snapshot();
+            match plan {
+                Some(p) => snap.org["plan"] = json!(p),
+                None => {
+                    snap.org.as_object_mut().unwrap().remove("plan");
+                }
+            }
+            let f = iam011(&snap);
+            assert_eq!(f.status, Status::Unknown, "{plan:?}");
+            assert!(f.note.starts_with(NO_ORG_PROVIDER), "{}", f.note);
+            let rows = derived_gaps(&snap);
+            let row = rows.iter().find(|g| g.area == AREA_SAML).expect("a Coverage row");
+            assert_eq!((row.status, row.message.as_str()), (200, NO_ORG_PROVIDER));
+        }
+    }
+
+    #[test]
+    fn the_enterprise_note_follows_each_positive_sign() {
+        let noted = |snap: &Snapshot| iam011(snap).note.contains("belongs to an enterprise account");
+        assert!(!noted(&ghec(&[])), "0 owners shown is not a sign");
+        let mut by_owners = ghec(&[]);
+        by_owners.enterprise_owners = Some(2);
+        let mut by_runners = ghec(&[]);
+        by_runners.runner_groups.as_mut().unwrap()[1].inherited = true;
+        let mut by_role = ghec(&[]);
+        by_role.org_roles.as_mut().unwrap().push(OrgRole { name: "Auditor".into(), source: "Enterprise".into(), ..Default::default() });
+        let mut by_rule = ghec(&[]);
+        by_rule.repos[0].rules = Some(vec![json!({"type": "deletion", "ruleset_source_type": "Enterprise"})]);
+        let mut by_bypass = ghec(&[]);
+        by_bypass.repos[0].ruleset_bypass =
+            Some(vec![RulesetBypass { id: 9, name: "enterprise-main".into(), source_type: "Enterprise".into(), actors: None }]);
+        for (what, snap) in
+            [("owners", by_owners), ("runner group", by_runners), ("role", by_role), ("rule", by_rule), ("bypass", by_bypass)]
+        {
+            assert!(snap.in_enterprise(), "{what}");
+            assert!(noted(&snap), "{what}");
+        }
+        // The note also goes with an Unknown on Enterprise Cloud with no organization provider.
+        let mut unknown = snapshot();
+        unknown.org["plan"] = json!("enterprise");
+        unknown.enterprise_owners = Some(1);
+        let f = iam011(&unknown);
+        assert_eq!(f.status, Status::Unknown);
+        assert!(f.note.contains("belongs to an enterprise account"), "{}", f.note);
     }
 }
