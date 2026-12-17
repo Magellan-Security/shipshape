@@ -533,14 +533,15 @@ one organization over time. It is not a certification.
   policies, so ACT-001 still lists such a workflow (and says GitHub blocks it by default), and
   an attack path that rests on it is listed as not fully assessed.
 - Some ruleset bypass lists. GitHub returns a ruleset's bypass list only to people who can edit
-  that ruleset: repository admins for a repository ruleset, organization owners for an
-  organization ruleset, enterprise owners for an enterprise ruleset. Where a list is hidden, the
-  administrator-bypass check is marked not assessed for that repository, unless another rule on
-  the branch already shows a bypass. GitHub does say whether the account running the scan can
-  bypass each ruleset, and the report repeats that answer where it is plain (an organization
-  owner who cannot, or an account that can at any time). It is never counted as a pass: it
-  describes one account, not the list. Bypasses that already happened (Rule Insights) are not
-  read.
+  that ruleset (for example repository admins for a repository ruleset, organization owners for
+  an organization ruleset and enterprise owners for an enterprise ruleset), and only when the
+  token allows it: a classic token needs `admin:org` for an organization ruleset. Where a list is
+  hidden, the administrator-bypass check is marked not assessed for that repository, unless
+  another rule on the branch already shows a bypass. GitHub does say whether the account running
+  the scan can bypass each ruleset, and the report repeats that answer where it is plain (an
+  organization owner who cannot, or an account that can at any time). It is never counted as a
+  pass: it describes one account, not the list. Bypasses that already happened (Rule Insights)
+  are not read.
 - Organizations with thousands of repositories will hit the API rate limit (about 16 requests
   per repository, plus one for each ruleset that protects a default branch). Use `--repo` to
   scope a run.

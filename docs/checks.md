@@ -378,7 +378,7 @@ Low · Branch protection
 
 **Why it matters.** The rules do not apply to everyone: repository administrators, or anyone a ruleset's bypass list lets through at any time (organization owners, enterprise owners, or a whole repository role), can push straight to the branch. In small teams most people are admins, which makes the protection advisory.
 
-**How to fix it.** In the branch protection rule, turn on Do not allow bypassing the above settings. In a ruleset, keep the bypass list short and specific: name the team or app that needs it rather than a role, and choose For pull requests only rather than Always, so each bypass is deliberate and recorded. An enterprise ruleset is edited in the enterprise's settings, so its bypass list needs an enterprise owner to change.
+**How to fix it.** In the branch protection rule, turn on Do not allow bypassing the above settings. In a ruleset, keep the bypass list short and specific: name the team or app that needs it rather than a role, and choose For pull requests only rather than Always, so each bypass is deliberate and recorded. An enterprise ruleset is edited in the enterprise's settings, not the organization's.
 
 **References**
 

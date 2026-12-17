@@ -199,6 +199,8 @@ fn and_more(n: usize) -> String {
 /// - An organization owner's own token with `repo` that cannot bypass: said as GitHub said it.
 ///   An owner is an admin of every repository, so the answer does not depend on which
 ///   repository the ruleset was read through.
+///   Where one of them is an organization ruleset and the token has no `admin:org`, the note
+///   says so: that is why GitHub hid the list from an owner.
 /// - The same, with `admin:org` too, for an enterprise ruleset: organization owners are not on its
 ///   list. With `admin:org` an owner is shown organization rulesets' lists, so a hidden list there
 ///   is not the token's doing. Nothing is said about repository admins or any other role.
@@ -220,6 +222,7 @@ fn viewer_bypass_partials(c: &Ctx) -> Vec<String> {
     };
     let mut seen: Vec<u64> = Vec::new();
     let (mut never, mut never_enterprise, mut can) = (Vec::new(), Vec::new(), Vec::new());
+    let mut never_organization = false;
     for r in c.snap.repos.iter().filter(|r| r.active() && !r.empty) {
         if !effective(r).is_some_and(|e| e.ruleset_bypass_unread) {
             continue;
@@ -236,12 +239,18 @@ fn viewer_bypass_partials(c: &Ctx) -> Vec<String> {
             match here.viewer_bypass.as_deref() {
                 Some("never") if owner => {
                     never.push(label(id, &here.name));
+                    never_organization |= here.source_type == "Organization";
                     if enterprise_known && here.source_type == "Enterprise" {
                         never_enterprise.push(label(id, &here.name));
                     }
                 }
                 Some("always" | "exempt") if user_token => {
-                    can.push(format!("{} on repository `{}`", label(id, &here.name), plain_name(&r.name)))
+                    let repo = plain_name(&r.name);
+                    can.push(if repo.is_empty() {
+                        label(id, &here.name)
+                    } else {
+                        format!("{} on repository `{repo}`", label(id, &here.name))
+                    })
                 }
                 _ => {}
             }
@@ -250,17 +259,21 @@ fn viewer_bypass_partials(c: &Ctx) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(first) = never.first() {
         let (list, on) = if never.len() == 1 { ("the list itself", "it") } else { ("the lists themselves", "them") };
-        out.push(format!(
+        let mut sentence = format!(
             "GitHub answered that the account that ran this scan, an organization owner, cannot bypass {first}{}. GitHub does not show {list}, so who else is on {on} is not known.",
             and_more(never.len())
-        ));
+        );
+        if never_organization && !scope("admin:org") {
+            sentence.push_str(" The token has no `admin:org` scope, which a classic or OAuth token needs before GitHub shows an organization ruleset's bypass list (see Coverage).");
+        }
+        out.push(sentence);
     }
     if let Some(first) = never_enterprise.first() {
         out.push(if never_enterprise.len() == 1 {
-            format!("So organization owners are not on the bypass list of {first}, an enterprise ruleset. Repository admins, the maintain and write roles, enterprise owners, teams and apps may be.")
+            format!("So organization owners are not on the bypass list of {first}, an enterprise ruleset. Repository admins, the maintain and write roles, enterprise owners and enterprise roles, teams, apps and deploy keys, among others, may be.")
         } else {
             format!(
-                "So organization owners are not on the bypass lists of the enterprise rulesets among them ({first}{}). Repository admins, the maintain and write roles, enterprise owners, teams and apps may be.",
+                "So organization owners are not on the bypass lists of the enterprise rulesets among them ({first}{}). Repository admins, the maintain and write roles, enterprise owners and enterprise roles, teams, apps and deploy keys, among others, may be.",
                 and_more(never_enterprise.len())
             )
         });
@@ -536,7 +549,7 @@ pub fn checks() -> Vec<Check> {
             severity: Severity::Low,
             category: Category::Branches,
             why: "The rules do not apply to everyone: repository administrators, or anyone a ruleset's bypass list lets through at any time (organization owners, enterprise owners, or a whole repository role), can push straight to the branch. In small teams most people are admins, which makes the protection advisory.",
-            fix: "In the branch protection rule, turn on Do not allow bypassing the above settings. In a ruleset, keep the bypass list short and specific: name the team or app that needs it rather than a role, and choose For pull requests only rather than Always, so each bypass is deliberate and recorded. An enterprise ruleset is edited in the enterprise's settings, so its bypass list needs an enterprise owner to change.",
+            fix: "In the branch protection rule, turn on Do not allow bypassing the above settings. In a ruleset, keep the bypass list short and specific: name the team or app that needs it rather than a role, and choose For pull requests only rather than Always, so each bypass is deliberate and recorded. An enterprise ruleset is edited in the enterprise's settings, not the organization's.",
             refs: &[DOC_BP, DOC_RULESETS],
             run: |c| {
                 let mut out = c.each_repo("No repositories have a protected default branch yet (see BP-001).", |r| {
@@ -593,7 +606,7 @@ pub fn checks() -> Vec<Check> {
                 let mut notes = Vec::new();
                 if !denied.is_empty() {
                     notes.push(format!(
-                        "{} protected by rulesets whose bypass lists could not be read. GitHub shows a ruleset's bypass list only to people who can edit it: repository admins for a repository ruleset, organization owners for an organization ruleset, enterprise owners for an enterprise ruleset.",
+                        "{} protected by rulesets whose bypass lists could not be read. GitHub shows a ruleset's bypass list only to people who can edit that ruleset (for example repository admins for a repository ruleset, organization owners for an organization ruleset and enterprise owners for an enterprise ruleset), and only when the token allows it.",
                         super::plural(denied.len(), "default branch is", "default branches are")
                     ));
                 }
@@ -1336,7 +1349,8 @@ mod tests {
     }
 
     const NEVER: &str = "GitHub answered that the account that ran this scan, an organization owner, cannot bypass ruleset `protect-main`. GitHub does not show the list itself, so who else is on it is not known.";
-    const NOT_OWNERS: &str = "So organization owners are not on the bypass list of ruleset `protect-main`, an enterprise ruleset. Repository admins, the maintain and write roles, enterprise owners, teams and apps may be.";
+    const NO_ADMIN_ORG: &str = "The token has no `admin:org` scope, which a classic or OAuth token needs before GitHub shows an organization ruleset's bypass list (see Coverage).";
+    const NOT_OWNERS: &str = "So organization owners are not on the bypass list of ruleset `protect-main`, an enterprise ruleset. Repository admins, the maintain and write roles, enterprise owners and enterprise roles, teams, apps and deploy keys, among others, may be.";
 
     #[test]
     fn bp005_repeats_githubs_answer_for_an_owner_without_passing_anything() {
@@ -1349,6 +1363,7 @@ mod tests {
             assert_eq!(f.note.matches(NEVER).count(), 1, "named once for both repositories: {}", f.note);
             assert!(f.note.starts_with("2 default branches are protected by rulesets whose bypass lists could not be read."), "{}", f.note);
             assert!(!f.note.contains("So organization owners"), "an organization ruleset, without admin:org: {}", f.note);
+            assert_eq!(f.note.matches(NO_ADMIN_ORG).count(), 1, "{}", f.note);
             // Never a pass: both repositories stay not assessed.
             assert_eq!((f.status, f.assessed, f.unknown), (Status::Unknown, baseline.assessed, baseline.unknown));
             assert_eq!(f.unknown, 2);
@@ -1385,15 +1400,20 @@ mod tests {
             |scopes: &str, source: &str| bp005_of(&hidden_list(Some("admin"), Some(scopes), Some("classic"), source, Some("never"))).note;
         let note = with("admin:org, repo", "Enterprise");
         assert!(note.contains(&format!("{NEVER} {NOT_OWNERS}")), "{note}");
+        assert!(!note.contains(NO_ADMIN_ORG), "{note}");
         for (scopes, source) in [
             ("read:org, repo", "Enterprise"),
             ("admin:org, repo", "Organization"),
             ("admin:org, repo", "Repository"),
             ("admin:org, repo", ""),
+            ("admin:org_hook, repo", "Organization"),
         ] {
             let note = with(scopes, source);
             assert!(note.contains(NEVER), "{scopes} {source}: {note}");
             assert!(!note.contains("So organization owners"), "{scopes} {source}: {note}");
+            // The token is named only for an organization ruleset read without `admin:org`.
+            let named = scopes.split(", ").all(|s| s != "admin:org") && source == "Organization";
+            assert_eq!(note.contains(NO_ADMIN_ORG), named, "{scopes} {source}: {note}");
         }
         // Repository admins are never said to be off the list.
         assert!(!note.to_lowercase().contains("repository admins are not") && !note.contains("nor repository admins"), "{note}");
@@ -1432,6 +1452,12 @@ mod tests {
         }
         let f = bp005_of(&read);
         assert_eq!((f.status, f.note.as_str()), (Status::Pass, ""));
+        // A repository name with nothing printable left: the repository clause is left out.
+        let mut snap = hidden_list(Some("member"), None, Some("fine-grained"), "Repository", Some("always"));
+        snap.repos[0].name = "\u{202e}``".into();
+        let note = bp005_of(&snap).note;
+        assert!(note.contains("can bypass ruleset `protect-main` at any time, but not which"), "{note}");
+        assert!(!note.contains("on repository"), "{note}");
     }
 
     #[test]
@@ -1481,7 +1507,7 @@ mod tests {
         // only learns that it cannot bypass it, which says nothing about organization owners.
         assert!(f.note.contains("1 default branch is protected by rulesets whose bypass lists could not be read."), "{}", f.note);
         assert!(
-            f.note.ends_with("GitHub answered that the account that ran this scan, an organization owner, cannot bypass ruleset `org-baseline`. GitHub does not show the list itself, so who else is on it is not known."),
+            f.note.ends_with("GitHub answered that the account that ran this scan, an organization owner, cannot bypass ruleset `org-baseline`. GitHub does not show the list itself, so who else is on it is not known. The token has no `admin:org` scope, which a classic or OAuth token needs before GitHub shows an organization ruleset's bypass list (see Coverage)."),
             "{}",
             f.note
         );

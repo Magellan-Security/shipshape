@@ -664,7 +664,7 @@ mod tests {
         );
         let bp5 = get("BP-005");
         assert_eq!(bp5.unknown, 1);
-        assert!(!bp5.note.contains("only to people who can edit it"), "{}", bp5.note);
+        assert!(!bp5.note.contains("only to people who can edit that ruleset"), "{}", bp5.note);
         assert!(bp5.note.contains("not in this snapshot"), "{}", bp5.note);
 
         let html = report::render(&snap, &audit, &report::Meta::default());
