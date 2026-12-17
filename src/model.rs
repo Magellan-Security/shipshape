@@ -70,6 +70,10 @@ pub struct Snapshot {
     /// positive. None when not read, and in snapshots written before this was read.
     pub bypassed_closed: Option<Vec<BypassedClosed>>,
     pub code_alerts: Option<Vec<Alert>>,
+    /// Security-relevant changes from the organization's audit log (ORG-007). GitHub offers
+    /// the audit log API on GitHub Enterprise Cloud only, to organization owners. None when not
+    /// read (see `gaps`), on a plan without it, and in snapshots written before it was read.
+    pub audit_log: Option<AuditLog>,
     pub repos: Vec<Repo>,
     pub gaps: Vec<Gap>,
 }
@@ -300,6 +304,36 @@ pub enum ShortTagRelease {
     NoRelease,
     /// No tag of that name: it may be a branch, or written in another case.
     NoTag,
+}
+
+/// What Shipshape read from the audit log for ORG-007: a fixed list of actions, one query each.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuditLog {
+    /// The first day looked at (`YYYY-MM-DD`).
+    pub since: String,
+    pub events: Vec<AuditEvent>,
+    /// Actions with more events in the window than one page holds; the latest are kept.
+    pub truncated: Vec<String>,
+    /// Actions whose query failed (see `gaps`), or that could not be judged.
+    pub unread: Vec<String>,
+}
+
+/// One audit log event. Only these four fields are kept: no ids, keys, fingerprints, IP
+/// addresses, locations, user agents, tokens or old and new values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuditEvent {
+    /// Shipshape's own name for the action it asked for (`protected_branch.destroy`), never
+    /// the string GitHub sent.
+    pub action: String,
+    /// The login of who did it, or `(not a login)` when GitHub's value does not look like one.
+    pub actor: String,
+    /// `YYYY-MM-DD`, empty when GitHub gave no time.
+    pub date: String,
+    /// A repository name (without the organization), a login, an app's name, or empty for the
+    /// organization itself.
+    pub target: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

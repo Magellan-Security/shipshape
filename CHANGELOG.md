@@ -12,7 +12,7 @@ Shipshape has not had a release yet. This section describes what is on `main` to
 ### Added
 
 - `shipshape scan <org>`: a read-only audit of a GitHub organization through the GitHub API
-  (`GET` requests and GraphQL queries only), with 66 checks in seven areas:
+  (`GET` requests and GraphQL queries only), with 67 checks in seven areas:
   - Identity & access: two-factor requirement and members without it, base permission, owner
     count, outside collaborators with admin, stale invitations, people and teams who are admins
     of every repository or CI/CD admins through organization roles.
@@ -150,6 +150,15 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   (`cargo install --git`, the Homebrew formula, a clone); the Docker image, the GitHub Action and
   a build without `git` print plain `shipshape 0.1.0` and write `"commit": null`. The bug report
   form and `SECURITY.md` ask for the whole `--version` line.
+- ORG-007 (Info): security-relevant changes in the last 30 days to confirm, read from the
+  organization's audit log on GitHub Enterprise Cloud: the two-factor requirement, single sign-on
+  or the IP allow list turned off, repositories made public or transferred out, branch protection
+  or rulesets deleted, secret scanning or push protection turned off, new owners, deploy keys,
+  webhooks, GitHub Apps and OAuth apps, and Actions policy changes. One `GET /orgs/{org}/audit-log`
+  per kind of change (at most 25), only as an owner, and none on Free and Team, where the check
+  is not applicable and tagged "Needs GitHub Enterprise Cloud". Only the action, who, the day and
+  the target are kept. A classic token needs `read:audit_log`; the fine-grained template already
+  has Administration (organization): read.
 
 ### Fixed
 

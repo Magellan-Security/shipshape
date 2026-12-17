@@ -89,6 +89,11 @@ impl Resp {
         (200..300).contains(&self.status)
     }
 
+    /// Whether GitHub linked a next page from this answer. A single `get` never follows it.
+    pub fn has_next(&self) -> bool {
+        self.next.is_some()
+    }
+
     pub(crate) fn failed(message: String) -> Self {
         Resp {
             status: 0,
@@ -105,6 +110,13 @@ impl Resp {
     #[cfg(test)]
     pub(crate) fn answer(status: u16, data: Value, message: &str) -> Self {
         Resp { status, data, message: message.into(), ..Resp::failed(String::new()) }
+    }
+
+    /// The same answer with a next-page link, for tests.
+    #[cfg(test)]
+    pub(crate) fn with_next(mut self, url: &str) -> Self {
+        self.next = Some(url.to_string());
+        self
     }
 }
 

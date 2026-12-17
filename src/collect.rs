@@ -523,6 +523,7 @@ pub fn collect(gh: &GitHub, org: &str, opts: &Options) -> Result<Snapshot> {
     snap.repos.sort_by_key(|r| r.name.to_lowercase());
     c.ruleset_bypass(&mut snap.repos, workers, &say);
     actions_supply(&c, &mut snap, &say);
+    audit_log(&c, &mut snap, &opts.only, &say, &|path: &str| gh.get(path));
 
     snap.viewer.scopes = gh.scopes();
     snap.viewer.token_kind = gh.token_kind().map(str::to_string);
@@ -1161,6 +1162,161 @@ fn actions_supply(c: &Collector, snap: &mut Snapshot, say: &dyn Fn(&str)) {
     release_tags(c, &mut out, &valid, &pins, &shorts);
     snap.action_repos = Some(out);
     c.gaps.lock().unwrap().extend(crate::checks::unmatched_versions(snap));
+}
+
+/// What the audit log calls an actor or a person that does not look like a login.
+const NOT_A_LOGIN: &str = "(not a login)";
+
+/// `YYYY-MM-DD` of a day number (days since 1970-01-01).
+fn day(days: i64) -> String {
+    dates::iso(days * 86_400)[..10].to_string()
+}
+
+/// Reads the security-relevant changes of the last `EVENT_DAYS` days from the organization's
+/// audit log for ORG-007: one `GET` per action in `AUDIT_ACTIONS`, one page each, so at most
+/// that many requests. GitHub offers the API on GitHub Enterprise Cloud (and Enterprise
+/// Server) to organization owners only, so nothing is sent on github.com's Free and Team plans
+/// or for a scan that runs as a member, and a refused first query stops the rest. `fetch`
+/// sends one `GET`; tests pass recorded answers.
+fn audit_log(c: &Collector, snap: &mut Snapshot, only: &[String], say: &dyn Fn(&str), fetch: &dyn Fn(&str) -> Resp) {
+    use crate::checks::audit::{audit_log_unavailable, AREA_AUDIT_LOG, AUDIT_ACTIONS, EVENTS_PER_ACTION, EVENT_DAYS};
+    if audit_log_unavailable(snap) {
+        return;
+    }
+    if snap.viewer.role.as_deref().is_some_and(|r| r != "admin") {
+        let message = "Only organization owners can read the audit log, and this scan did not run as one.".to_string();
+        c.gaps.lock().unwrap().push(Gap { area: AREA_AUDIT_LOG.into(), message, ..Default::default() });
+        return;
+    }
+    say("audit log: security-relevant changes");
+    let today = dates::parse_days(&snap.collected_at).unwrap_or_else(|| dates::now_secs() / 86_400);
+    let (since, until) = (day(today - EVENT_DAYS), day(today));
+    let owners: Option<HashSet<String>> =
+        snap.members.as_ref().map(|m| m.iter().filter(|m| m.role == "admin").map(|m| m.login.to_ascii_lowercase()).collect());
+    let wanted = |repo: &str| only.is_empty() || only.iter().any(|o| o.eq_ignore_ascii_case(repo));
+    let mut log = AuditLog { since: since.clone(), ..Default::default() };
+    let mut first = true;
+    for (i, action) in AUDIT_ACTIONS.iter().enumerate() {
+        // Only joins by people who are owners now are kept, which needs the owner list.
+        if action.action == "org.add_member" && owners.is_none() {
+            log.unread.push(action.action.into());
+            continue;
+        }
+        let phrase = crate::advice::percent_encode(&format!("action:{} created:>={since}", action.action));
+        let resp = fetch(&c.org_path(&format!("audit-log?include=web&per_page={EVENTS_PER_ACTION}&phrase={phrase}")));
+        let Some(list) = resp.data.as_array().filter(|_| resp.ok()) else {
+            let mut gap = resp.clone();
+            if resp.ok() {
+                gap.status = 200;
+                gap.message = "the answer was not a list of audit log events".into();
+            }
+            if first {
+                // The same token and role would be refused every other action too.
+                c.gap("", AREA_AUDIT_LOG, &audit_refusal(gap, snap));
+                return;
+            }
+            if gap.message.to_ascii_lowercase().contains("rate limit") {
+                // The rest would be refused the same way: one row for all of them.
+                let rest = &AUDIT_ACTIONS[i..];
+                gap.message = format!("`{}` and the {} kinds of change after it: {}", action.action, rest.len() - 1, gap.message);
+                c.gap("", AREA_AUDIT_LOG, &gap);
+                log.unread.extend(rest.iter().map(|a| a.action.to_string()));
+                break;
+            }
+            gap.message = format!("`{}`: {}", action.action, gap.message);
+            c.gap("", AREA_AUDIT_LOG, &gap);
+            log.unread.push(action.action.into());
+            continue;
+        };
+        first = false;
+        if list.len() >= EVENTS_PER_ACTION && resp.has_next() {
+            log.truncated.push(action.action.into());
+        }
+        for e in list.iter().filter_map(|v| audit_event(v, action, c.org, &since, &until)) {
+            let kept = match action.target {
+                crate::checks::audit::Target::User if action.action == "org.add_member" => {
+                    owners.as_ref().is_some_and(|o| o.contains(&e.target.to_ascii_lowercase()))
+                }
+                // With --repo, changes to other repositories are left out; one with no usable name stays.
+                crate::checks::audit::Target::Repo | crate::checks::audit::Target::RepoOrOrg => {
+                    e.target.is_empty() || e.target.starts_with('(') || wanted(&e.target)
+                }
+                _ => true,
+            };
+            if kept {
+                log.events.push(e);
+            }
+        }
+    }
+    snap.audit_log = Some(log);
+}
+
+/// The Coverage row for a refused audit log read: GitHub's answer, with what the API needs.
+fn audit_refusal(mut resp: Resp, snap: &Snapshot) -> Resp {
+    if resp.message.to_ascii_lowercase().contains("rate limit") {
+        return resp;
+    }
+    let plan = snap.org.get("plan").and_then(Value::as_str);
+    let needs = "Only organization owners can read the audit log; a classic token needs the `read:audit_log` scope, a fine-grained token or GitHub App Administration (organization): read.";
+    resp.message = if crate::github::is_dotcom(&snap.api_url) && plan != Some("enterprise") {
+        format!("The audit log API needs GitHub Enterprise Cloud and an organization owner; if this organization is on Enterprise Cloud, the token needs `read:audit_log` (classic) or Administration (organization): read. GitHub answered: {}", resp.message)
+    } else {
+        format!("{} {needs}", resp.message.trim_end_matches('.')).trim().to_string()
+    };
+    // GitHub names the scope when it refuses for lack of one; on Enterprise Cloud that is the one.
+    if resp.needed_scopes.is_empty() && plan == Some("enterprise") && matches!(resp.status, 401 | 403 | 404) {
+        resp.needed_scopes = "read:audit_log".into();
+    }
+    resp
+}
+
+/// One audit log event as ORG-007 keeps it, or None when it is not the action asked for, falls
+/// outside `since..=until`, or is a person's own SSH key. Only four fields are read; every
+/// other one (keys, fingerprints, tokens, locations, IP addresses, old and new values) is left.
+fn audit_event(v: &Value, action: &crate::checks::audit::AuditAction, org: &str, since: &str, until: &str) -> Option<AuditEvent> {
+    use crate::checks::audit::{is_audit_login, Target};
+    if v.get("action").and_then(Value::as_str) != Some(action.action) {
+        return None;
+    }
+    // Unix time, in milliseconds in GitHub's examples; seconds are told apart by size.
+    let date = ["created_at", "@timestamp"].iter().find_map(|k| v.get(*k).and_then(Value::as_f64)).map(|t| {
+        let secs = if t > 1e11 { t / 1000.0 } else { t };
+        day((secs as i64).div_euclid(86_400))
+    });
+    if date.as_deref().is_some_and(|d| d < since || d > until) {
+        return None;
+    }
+    let field = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("");
+    let login = |s: &str| if is_audit_login(s) { s.to_string() } else { NOT_A_LOGIN.to_string() };
+    let repo = || {
+        let full = field("repo");
+        let name = match full.split_once('/') {
+            Some((owner, rest)) if owner.eq_ignore_ascii_case(org) => rest,
+            _ => full,
+        };
+        let ok = !name.is_empty()
+            && name.len() <= 140
+            && name.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/'));
+        if ok {
+            name.to_string()
+        } else {
+            "(not a repository name)".to_string()
+        }
+    };
+    let target = match action.target {
+        Target::Org => String::new(),
+        Target::User => login(field("user")),
+        // A person's own SSH key is logged with no repository: not a deploy key.
+        Target::Repo if field("repo").is_empty() && action.action == "public_key.create" => return None,
+        Target::Repo if field("repo").is_empty() => "(repository not given)".to_string(),
+        Target::RepoOrOrg if field("repo").is_empty() => String::new(),
+        Target::Repo | Target::RepoOrOrg => repo(),
+        Target::App(keys) => {
+            let name = keys.iter().map(|k| field(k)).find(|s| !s.trim().is_empty()).unwrap_or("");
+            crate::checks::repos::plain_name(name).chars().take(100).collect()
+        }
+    };
+    Some(AuditEvent { action: action.action.to_string(), actor: login(field("actor")), date: date.unwrap_or_default(), target })
 }
 
 /// Reads the tags of each action in `order` (most used first) that has commit pins or moving
@@ -2072,5 +2228,228 @@ mod tests {
         for (o, n) in [("a", ".."), ("", "b"), ("a", "b c"), ("a", "b?x=1"), ("a", "b#c"), ("a\n", "b")] {
             assert!(!repo_name_ok(o, n), "{o}/{n}");
         }
+    }
+}
+
+#[cfg(test)]
+mod audit_log_tests {
+    use super::*;
+    use crate::checks::audit::{AREA_AUDIT_LOG, AUDIT_ACTIONS};
+    use std::cell::RefCell;
+
+    fn owner(login: &str, role: &str) -> Member {
+        Member { login: login.into(), html_url: format!("https://github.example/{login}"), role: role.into() }
+    }
+
+    /// An organization on Enterprise Cloud scanned by an owner, on 2026-11-01.
+    fn enterprise(plan: Option<&str>) -> Snapshot {
+        let mut org = json!({"login": "acme_fictional"});
+        if let Some(p) = plan {
+            org["plan"] = json!(p);
+        }
+        Snapshot {
+            collected_at: "2026-11-01T12:00:00Z".into(),
+            api_url: "https://api.github.com".into(),
+            org,
+            viewer: Viewer { login: "owner_fict".into(), role: Some("admin".into()), ..Default::default() },
+            members: Some(vec![owner("owner_fict", "admin"), owner("dev_fict", "member")]),
+            ..Default::default()
+        }
+    }
+
+    /// Runs the reader with `answer` for every request and returns the paths asked for and the gaps.
+    fn read(snap: &mut Snapshot, only: &[String], answer: impl Fn(&str) -> Resp) -> (Vec<String>, Vec<Gap>) {
+        let gh = GitHub::offline();
+        let c = Collector { gh: &gh, org: "acme_fictional", gaps: Mutex::new(Vec::new()) };
+        let asked = RefCell::new(Vec::new());
+        audit_log(&c, snap, only, &|_| {}, &|path: &str| {
+            asked.borrow_mut().push(path.to_string());
+            answer(path)
+        });
+        (asked.into_inner(), c.gaps.into_inner().unwrap())
+    }
+
+    /// 2026-10-20 at noon UTC, in milliseconds, as GitHub's examples give `created_at`.
+    const OCT_20_MS: i64 = 1_792_497_600_000;
+
+    /// A recorded event in the shape of GitHub's example, with the fields that must never be kept.
+    fn event(action: &str, extra: Value) -> Value {
+        let mut v = json!({
+            "@timestamp": OCT_20_MS, "created_at": OCT_20_MS, "_document_id": "doc-fict", "action": action,
+            "actor": "owner_fict", "actor_id": 1, "actor_location": {"country_name": "Fictionland"},
+            "user_agent": "agent-fict", "request_id": "req-fict", "hashed_token": "hashed-fict", "token_id": 7,
+            "token_scopes": "repo", "key": "ssh-ed25519 AAAAfictionalkey", "openssh_public_key": "ssh-ed25519 AAAAfictional",
+            "fingerprint": "SHA256:fictional", "deploy_key_fingerprint": "SHA256:deployfict", "org": "acme_fictional"
+        });
+        if let (Some(m), Some(e)) = (v.as_object_mut(), extra.as_object()) {
+            m.extend(e.clone());
+        }
+        v
+    }
+
+    fn action_of(path: &str) -> String {
+        let phrase = path.split("phrase=action%3A").nth(1).unwrap();
+        phrase.split("%20").next().unwrap().to_string()
+    }
+
+    #[test]
+    fn events_keep_four_fields_and_nothing_secret() {
+        let deploy = AUDIT_ACTIONS.iter().find(|a| a.action == "public_key.create").unwrap();
+        let v = event("public_key.create", json!({"repo": "acme_fictional/api", "title": "deploy-fict", "read_only": false}));
+        let e = audit_event(&v, deploy, "acme_fictional", "2026-10-02", "2026-11-01").unwrap();
+        assert_eq!(
+            e,
+            AuditEvent { action: "public_key.create".into(), actor: "owner_fict".into(), date: "2026-10-20".into(), target: "api".into() }
+        );
+        let stored = serde_json::to_string(&e).unwrap();
+        for never in ["AAAA", "SHA256", "Fictionland", "agent-fict", "req-fict", "hashed-fict", "token", "deploy-fict", "doc-fict"] {
+            assert!(!stored.contains(never), "{never} was kept: {stored}");
+        }
+        // A person's own SSH key has no repository and is not a deploy key.
+        assert!(audit_event(&event("public_key.create", json!({})), deploy, "acme_fictional", "2026-10-02", "2026-11-01").is_none());
+        // Another action than the one asked for, and a date outside the window, are dropped.
+        assert!(audit_event(&event("hook.create", json!({})), deploy, "acme_fictional", "2026-10-02", "2026-11-01").is_none());
+        assert!(audit_event(&v, deploy, "acme_fictional", "2026-10-21", "2026-11-01").is_none());
+        // Seconds are read as seconds.
+        let secs = event("public_key.create", json!({"repo": "acme_fictional/api", "created_at": OCT_20_MS / 1000, "@timestamp": null}));
+        assert_eq!(audit_event(&secs, deploy, "acme_fictional", "2026-10-02", "2026-11-01").unwrap().date, "2026-10-20");
+    }
+
+    #[test]
+    fn actors_and_targets_from_github_are_checked() {
+        let member = AUDIT_ACTIONS.iter().find(|a| a.action == "org.update_member").unwrap();
+        let app = AUDIT_ACTIONS.iter().find(|a| a.action == "integration_installation.create").unwrap();
+        let hook = AUDIT_ACTIONS.iter().find(|a| a.action == "hook.create").unwrap();
+        let w = |v: Value, a| audit_event(&v, a, "acme_fictional", "2026-10-02", "2026-11-01").unwrap();
+        let e = w(event("org.update_member", json!({"actor": "a b", "user": "dev_fict"})), member);
+        assert_eq!((e.actor.as_str(), e.target.as_str()), (NOT_A_LOGIN, "dev_fict"));
+        let e = w(event("org.update_member", json!({"actor": "ci-bot_fict[bot]", "user": "<script>"})), member);
+        assert_eq!((e.actor.as_str(), e.target.as_str()), ("ci-bot_fict[bot]", NOT_A_LOGIN));
+        let e = w(event("integration_installation.create", json!({"integration": "", "name": "Tool`\u{202e} fict"})), app);
+        assert_eq!(e.target, "Tool   fict");
+        // An organization webhook has no repository; another owner's prefix is kept whole.
+        assert_eq!(w(event("hook.create", json!({})), hook).target, "");
+        assert_eq!(w(event("hook.create", json!({"repo": "other_fict/x"})), hook).target, "other_fict/x");
+        assert_eq!(w(event("hook.create", json!({"repo": "acme_fictional/a b"})), hook).target, "(not a repository name)");
+    }
+
+    #[test]
+    fn free_and_team_send_nothing_and_a_member_is_told_why() {
+        for plan in ["free", "team"] {
+            let mut snap = enterprise(Some(plan));
+            let (asked, gaps) = read(&mut snap, &[], |_| unreachable!());
+            assert!(asked.is_empty() && gaps.is_empty() && snap.audit_log.is_none(), "{plan}");
+        }
+        for role in ["member", "billing_manager"] {
+            let mut snap = enterprise(None);
+            snap.viewer.role = Some(role.into());
+            let (asked, gaps) = read(&mut snap, &[], |_| unreachable!());
+            assert!(asked.is_empty() && snap.audit_log.is_none(), "{role}");
+            assert_eq!(gaps.len(), 1);
+            assert_eq!((gaps[0].area.as_str(), gaps[0].status), (AREA_AUDIT_LOG, 0));
+            assert!(gaps[0].message.starts_with("Only organization owners"), "{}", gaps[0].message);
+        }
+    }
+
+    #[test]
+    fn a_refused_first_query_stops_with_one_gap() {
+        let refused = || Resp::answer(404, json!({"message": "Not Found"}), "Not Found");
+        let mut snap = enterprise(None);
+        let (asked, gaps) = read(&mut snap, &[], |_| refused());
+        assert_eq!((asked.len(), gaps.len()), (1, 1));
+        assert!(snap.audit_log.is_none());
+        assert!(
+            gaps[0].message.starts_with("The audit log API needs GitHub Enterprise Cloud and an organization owner"),
+            "{}",
+            gaps[0].message
+        );
+        assert_eq!(gaps[0].needed_scopes, "", "no scope is guessed when the plan is not known");
+        let mut snap = enterprise(Some("enterprise"));
+        let (_, gaps) = read(&mut snap, &[], |_| refused());
+        assert_eq!(gaps[0].needed_scopes, "read:audit_log");
+        assert!(crate::advice::gap_permissions(&gaps[0]).iter().flatten().any(|(k, a)| k == "organization_administration" && a == "read"));
+        // A rate limit is left as GitHub said it, and is still not read.
+        let mut snap = enterprise(Some("enterprise"));
+        let (_, gaps) = read(&mut snap, &[], |_| Resp::answer(403, Value::Null, "API rate limit exceeded"));
+        assert_eq!(gaps[0].message, "API rate limit exceeded");
+        assert!(snap.audit_log.is_none());
+    }
+
+    #[test]
+    fn one_page_per_action_and_a_full_one_is_marked() {
+        let mut snap = enterprise(Some("enterprise"));
+        let (asked, gaps) = read(&mut snap, &[], |path| {
+            let action = action_of(path);
+            let n = if action == "hook.create" { 100 } else { 1 };
+            let list: Vec<Value> = (0..n).map(|_| event(&action, json!({"user": "owner_fict", "repo": "acme_fictional/api"}))).collect();
+            // Every answer links a next page; only a full one is cut off, and none is followed.
+            Resp::answer(200, Value::Array(list), "").with_next("https://api.github.com/next")
+        });
+        assert_eq!(asked.len(), AUDIT_ACTIONS.len(), "one request per action, no next page");
+        assert!(
+            asked.iter().all(|p| p.starts_with("orgs/acme_fictional/audit-log?include=web&per_page=100&phrase=action%3A")
+                && p.ends_with("%20created%3A%3E%3D2026-10-02")),
+            "{asked:?}"
+        );
+        assert!(gaps.is_empty(), "{gaps:?}");
+        let log = snap.audit_log.unwrap();
+        assert_eq!(log.since, "2026-10-02");
+        assert_eq!(log.truncated, ["hook.create"]);
+        assert_eq!(log.events.iter().filter(|e| e.action == "hook.create").count(), 100);
+        assert!(log.events.iter().all(|e| e.date == "2026-10-20"));
+    }
+
+    #[test]
+    fn later_failures_scope_and_owner_joins() {
+        let mut snap = enterprise(Some("enterprise"));
+        let only = vec!["API".to_string()];
+        let (asked, gaps) = read(&mut snap, &only, |path| match action_of(path).as_str() {
+            "hook.create" => Resp::answer(502, Value::Null, "Bad Gateway"),
+            "org.add_member" => Resp::answer(
+                200,
+                json!([event("org.add_member", json!({"user": "owner_fict"})), event("org.add_member", json!({"user": "dev_fict"}))]),
+                "",
+            ),
+            "protected_branch.destroy" => Resp::answer(
+                200,
+                json!([
+                    event("protected_branch.destroy", json!({"repo": "acme_fictional/api"})),
+                    event("protected_branch.destroy", json!({"repo": "acme_fictional/web-app"}))
+                ]),
+                "",
+            ),
+            "repo.access" => Resp::answer(200, json!({"message": "not a list"}), ""),
+            _ => Resp::answer(200, json!([]), ""),
+        });
+        assert_eq!(asked.len(), AUDIT_ACTIONS.len());
+        let log = snap.audit_log.unwrap();
+        assert_eq!(log.unread, ["repo.access", "hook.create"]);
+        assert_eq!(gaps.len(), 2);
+        assert!(gaps.iter().any(|g| g.message == "`hook.create`: Bad Gateway" && g.status == 502), "{gaps:?}");
+        assert!(gaps.iter().any(|g| g.message.starts_with("`repo.access`: the answer was not a list") && g.status == 200), "{gaps:?}");
+        let targets: Vec<(&str, &str)> = log.events.iter().map(|e| (e.action.as_str(), e.target.as_str())).collect();
+        // Only joins by people who are owners now, and only the scoped repository.
+        assert_eq!(targets, [("org.add_member", "owner_fict"), ("protected_branch.destroy", "api")]);
+
+        // Without the owner list, joins are not judged, and not asked for.
+        let mut snap = enterprise(Some("enterprise"));
+        snap.members = None;
+        let (asked, _) = read(&mut snap, &[], |_| Resp::answer(200, json!([]), ""));
+        assert_eq!(asked.len(), AUDIT_ACTIONS.len() - 1);
+        assert_eq!(snap.audit_log.unwrap().unread, ["org.add_member"]);
+
+        // A rate limit part way through stops the rest, with one row for them.
+        let mut snap = enterprise(Some("enterprise"));
+        let (asked, gaps) = read(&mut snap, &[], |path| match action_of(path).as_str() {
+            "org.disable_two_factor_requirement" => Resp::answer(200, json!([]), ""),
+            _ => Resp::answer(403, Value::Null, "API rate limit exceeded until 12:00 UTC (request not sent)"),
+        });
+        assert_eq!((asked.len(), gaps.len()), (2, 1));
+        assert_eq!(snap.audit_log.unwrap().unread.len(), AUDIT_ACTIONS.len() - 1);
+        assert!(
+            gaps[0].message.starts_with("`org.update_member` and the 23 kinds of change after it: API rate limit"),
+            "{}",
+            gaps[0].message
+        );
     }
 }

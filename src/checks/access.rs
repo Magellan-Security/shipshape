@@ -266,6 +266,16 @@ pub fn checks() -> Vec<Check> {
             refs: &[DOC_PAGES],
             run: |c| Outcome::from_setting(c.org_bool("members_can_create_public_pages"), true, "Members can create public Pages sites."),
         },
+        Check {
+            id: "ORG-007",
+            title: "Security-relevant changes in the last 30 days to confirm",
+            severity: Severity::Info,
+            category: Category::Organization,
+            why: "These changes turn off a protection or add a way in: the two-factor requirement or single sign-on turned off, the IP allow list loosened, a repository made public or transferred out, branch protection or a ruleset deleted, secret scanning or push protection turned off, a new owner, deploy key, webhook, GitHub App or OAuth app, or a changed Actions policy. Most are deliberate, but someone who has taken over an account makes the same kinds of change, so each is worth a quick confirmation. This is a list to confirm, not a sign that anything is wrong. Shipshape reads these actions from the audit log, which GitHub offers through its API on GitHub Enterprise Cloud only; changes made through code security configurations are not interpreted.",
+            fix: "Ask the person named whether they meant to make each change, and undo it if not. Organization settings → Archive → Logs → Audit log shows the full entry: search for the action, for example `action:protected_branch.destroy`. A reviewed change can be accepted with `--accept`; a later change of the same kind shows again, because its date is part of its name.",
+            refs: &[super::audit::DOC_AUDIT_LOG, super::audit::DOC_AUDIT_EVENTS],
+            run: super::audit::recent_changes,
+        },
     ]
 }
 
