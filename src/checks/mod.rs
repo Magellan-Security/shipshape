@@ -8,7 +8,7 @@ pub mod code;
 pub(crate) mod integrations;
 pub mod repos;
 
-pub(crate) use access::{role_kind, RoleKind};
+pub(crate) use access::{role_kind, sso_skip, RoleKind};
 pub(crate) use actions::org_actions_off;
 
 use std::collections::{HashMap, HashSet};
@@ -522,6 +522,10 @@ pub(crate) const AREA_ACTION_REPOS: &str = "Action repositories";
 pub(crate) const AREA_ACTION_TAGS: &str = "Action release tags";
 /// Uses whose version could not be matched against the advisories naming the action.
 pub(crate) const AREA_ACTION_VERSIONS: &str = "Action versions";
+/// The tokens and SSH keys members have authorized for SAML single sign-on (IAM-011, IAM-012).
+pub(crate) const AREA_SSO_CREDENTIALS: &str = "SAML single sign-on authorizations";
+/// Which members have a linked SAML identity, which bounds what that list can show.
+pub(crate) const AREA_SSO_LINKED: &str = "Linked SAML identities";
 
 /// Whether any inspected workflow uses an action from another repository.
 fn uses_actions(snap: &Snapshot) -> bool {
@@ -628,6 +632,7 @@ pub(crate) fn org_not_in_snapshot(snap: &Snapshot) -> Vec<&'static str> {
         (AREA_BYPASSED_CLOSED, snap.bypassed_closed.is_none() && snap.secret_alerts.is_some()),
         (AREA_ACTION_ADVISORIES, supply && snap.action_advisories.is_none()),
         (AREA_ACTION_REPOS, supply && snap.action_repos.is_none()),
+        (AREA_SSO_CREDENTIALS, snap.sso.is_none() && sso_skip(&snap.api_url, snap.org.get("plan").and_then(|p| p.as_str())).is_none()),
     ]
     .into_iter()
     .filter(|(area, missing)| *missing && recorded_gap(snap, area, "").is_none())

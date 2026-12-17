@@ -102,7 +102,11 @@ impl Collector<'_> {
     }
 
     fn list(&self, repo: &str, area: &str, path: &str, key: Option<&str>) -> Option<Vec<Value>> {
-        let resp = self.gh.paginate(path, key, ALERT_LIMIT);
+        self.list_from(repo, area, self.gh.paginate(path, key, ALERT_LIMIT))
+    }
+
+    /// What [`Collector::list`] makes of a paginated answer.
+    fn list_from(&self, repo: &str, area: &str, resp: Resp) -> Option<Vec<Value>> {
         if resp.ok() && resp.truncated {
             // A cut-off list would read as a complete one. Treat it as unread.
             let mut cut = resp.clone();
@@ -126,6 +130,11 @@ impl Collector<'_> {
             self.gap(repo, area, &resp);
             None
         }
+    }
+
+    /// A gap for an answer that came back but could not be used.
+    fn unread(&self, area: &str, status: u16, message: &str) {
+        self.gaps.lock().unwrap().push(Gap { area: area.into(), status, message: message.into(), ..Default::default() });
     }
 
     fn org_path(&self, rest: &str) -> String {
@@ -199,6 +208,155 @@ fn org_roles(c: &Collector) -> Option<Vec<OrgRole>> {
     Some(out)
 }
 
+/// Members with a linked SAML identity, a page at a time. Nothing else about the identity
+/// (its name ID, emails or SCIM data) is asked for.
+const SSO_QUERY: &str = "query($org:String!,$after:String){organization(login:$org){samlIdentityProvider{externalIdentities(first:100,after:$after,membersOnly:true){pageInfo{hasNextPage endCursor} nodes{user{login}}}}}}";
+/// At most this many pages of 100 linked identities are read; past it the list is unread.
+const SSO_PAGE_LIMIT: usize = 50;
+
+/// The tokens and SSH keys members have authorized for SAML single sign-on, and which members
+/// have a linked identity. Nothing is asked for where GitHub has no such list: GitHub
+/// Enterprise Server, and the Free and Team plans. `list` reads every page of a REST path
+/// (adding `per_page=100`), and `graphql` sends [`SSO_QUERY`] with the variables given.
+fn sso_access(
+    c: &Collector,
+    snap: &Snapshot,
+    kind: Option<&str>,
+    list: &mut dyn FnMut(&str) -> Resp,
+    graphql: &mut dyn FnMut(Value) -> Resp,
+) -> SsoAccess {
+    use crate::checks::{sso_skip, AREA_SSO_CREDENTIALS};
+    if let Some(skip) = sso_skip(c.gh.api_url(), snap.org.get("plan").and_then(Value::as_str)) {
+        return SsoAccess { skipped: Some(skip), ..Default::default() };
+    }
+    let resp = list(&c.org_path("credential-authorizations"));
+    let mut out = SsoAccess::default();
+    let Some(list) = c.list_from("", AREA_SSO_CREDENTIALS, resp) else { return out };
+    // A last page of exactly 100 may be a list GitHub did not link onward from.
+    if !list.is_empty() && list.len() % 100 == 0 {
+        c.unread(
+            AREA_SSO_CREDENTIALS,
+            0,
+            &format!(
+                "GitHub listed exactly {} authorizations; the list may continue past what GitHub linked, so it was not read as complete",
+                list.len()
+            ),
+        );
+        return out;
+    }
+    let mut kept = Vec::new();
+    for v in &list {
+        match sso_credential(v) {
+            Listed::Kept(k) => kept.push(k),
+            Listed::Dropped => {}
+            Listed::Unrecognised => out.unrecognised += 1,
+        }
+    }
+    out.credentials = Some(kept);
+    // GitHub documents who may see the identity provider: owners' classic tokens with
+    // `read:org` or `admin:org`, and App installations with members access. An OAuth token
+    // (the GitHub CLI's) carries the same scopes; its null answer is left unread.
+    if matches!(kind, Some("classic" | "oauth" | "installation")) {
+        let sure_if_none = kind == Some("classic") && snap.viewer.role.as_deref() == Some("admin");
+        (out.org_idp, out.linked) = linked_identities(c, sure_if_none, graphql);
+    }
+    out
+}
+
+/// (org_idp, linked) from [`SSO_QUERY`], a page at a time. A missing identity provider is
+/// `Some(false)` only when `sure_if_none`.
+fn linked_identities(c: &Collector, sure_if_none: bool, graphql: &mut dyn FnMut(Value) -> Resp) -> (Option<bool>, Option<Vec<String>>) {
+    use crate::checks::AREA_SSO_LINKED;
+    let mut logins: Vec<String> = Vec::new();
+    let mut after = Value::Null;
+    for page in 0..SSO_PAGE_LIMIT {
+        let resp = graphql(json!({ "org": c.org, "after": after }));
+        if !resp.ok() {
+            c.gap("", AREA_SSO_LINKED, &resp);
+            return (None, None);
+        }
+        let org = &resp.data["data"]["organization"];
+        let idp = &org["samlIdentityProvider"];
+        if !org.is_object() || (idp.is_null() && page > 0) {
+            c.unread(AREA_SSO_LINKED, 200, "GitHub's answer did not hold the organization's SAML identity provider.");
+            return (None, None);
+        }
+        if idp.is_null() {
+            return (sure_if_none.then_some(false), None);
+        }
+        let conn = &idp["externalIdentities"];
+        let Some(nodes) = conn["nodes"].as_array() else {
+            c.unread(AREA_SSO_LINKED, 200, "GitHub's answer did not hold the list of linked SAML identities.");
+            return (Some(true), None);
+        };
+        logins.extend(nodes.iter().filter_map(|n| n["user"]["login"].as_str()).filter(|l| !l.is_empty()).map(str::to_string));
+        match (conn["pageInfo"]["hasNextPage"].as_bool(), conn["pageInfo"]["endCursor"].as_str()) {
+            (Some(false), _) => {
+                logins.sort();
+                logins.dedup();
+                return (Some(true), Some(logins));
+            }
+            (Some(true), Some(cursor)) if after.as_str() != Some(cursor) => after = json!(cursor),
+            _ => {
+                c.unread(AREA_SSO_LINKED, 200, "GitHub's answer did not say how to read the rest of the linked SAML identities.");
+                return (Some(true), None);
+            }
+        }
+    }
+    c.unread(AREA_SSO_LINKED, 0, &format!("more than {} linked SAML identities; the list was not read in full", SSO_PAGE_LIMIT * 100));
+    (Some(true), None)
+}
+
+/// What one entry of GitHub's list of SAML single sign-on authorizations is to Shipshape.
+#[derive(Debug, PartialEq)]
+enum Listed {
+    Kept(SsoCredential),
+    /// An OAuth app or GitHub App token: no check reads them.
+    Dropped,
+    /// A credential type Shipshape does not know, or an entry without its login or id.
+    Unrecognised,
+}
+
+/// One authorization, keeping only ids, the login, scopes, dates and an SSH key's fingerprint.
+/// The token's last eight characters, its note and the key's title are never kept.
+fn sso_credential(v: &Value) -> Listed {
+    let kind = match v["credential_type"].as_str() {
+        Some("personal access token") => "token",
+        Some("SSH key") => "ssh_key",
+        Some("OAuth app token" | "GitHub app token") => return Listed::Dropped,
+        _ => return Listed::Unrecognised,
+    };
+    let (Some(login), Some(credential_id)) = (v["login"].as_str().filter(|l| !l.is_empty()), v["credential_id"].as_u64()) else {
+        return Listed::Unrecognised;
+    };
+    // Present and null means "none"; left out means GitHub did not say.
+    let dated = |key: &str| match v.get(key) {
+        Some(Value::String(at)) => (Some(at.clone()), Some(false)),
+        Some(Value::Null) => (None, Some(true)),
+        _ => (None, None),
+    };
+    let (last_used, no_use_recorded) = dated("credential_accessed_at");
+    let (expires_at, no_expiry) = if kind == "token" { dated("authorized_credential_expires_at") } else { (None, None) };
+    // GitHub calls it a "unique string to distinguish the credential": kept only when short and plain.
+    let fingerprint = v["fingerprint"]
+        .as_str()
+        .filter(|f| kind == "ssh_key" && !f.is_empty() && f.len() <= 128 && f.chars().all(|ch| ch.is_ascii_graphic() && ch != '`'))
+        .map(str::to_string);
+    Listed::Kept(SsoCredential {
+        login: login.to_string(),
+        credential_id,
+        key_id: v["authorized_credential_id"].as_u64(),
+        kind: kind.into(),
+        scopes: v["scopes"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
+        authorized_at: s(v, "credential_authorized_at"),
+        last_used,
+        no_use_recorded,
+        expires_at,
+        no_expiry,
+        fingerprint,
+    })
+}
+
 /// A role's name, base role and source, without its holders.
 fn org_role(v: &Value) -> OrgRole {
     OrgRole { name: s(v, "name"), base_role: s(v, "base_role"), source: s(v, "source"), users: None, teams: None }
@@ -231,6 +389,9 @@ fn org_settings(c: &Collector, snap: &mut Snapshot) {
         snap.members = Some(all);
     }
     snap.org_roles = org_roles(c);
+    snap.sso = Some(sso_access(c, snap, c.gh.token_kind(), &mut |path| c.gh.paginate(path, None, ALERT_LIMIT), &mut |vars| {
+        c.gh.graphql(SSO_QUERY, vars)
+    }));
     let logins = |v: Vec<Value>| v.iter().map(|m| s(m, "login")).collect::<Vec<_>>();
     snap.two_factor_disabled =
         c.list("", "Members without two-factor authentication", &c.org_path("members?filter=2fa_disabled"), None).map(logins);
@@ -1715,6 +1876,241 @@ mod tests {
         assert!(snap.org_roles.is_none(), "a refused role list is unread, not empty");
         for unused in RETIRED_AREAS {
             assert!(!areas.iter().any(|a| a == unused), "{unused} is still read: {areas:?}");
+        }
+    }
+
+    /// A recorded page of `GET /orgs/{org}/credential-authorizations`, in GitHub's documented
+    /// shape, for a fictional organization. Every value that must never be kept is marked.
+    fn recorded_authorizations() -> Value {
+        json!([
+            {"login": "kai_fictional", "credential_id": 9101, "credential_type": "personal access token",
+             "token_last_eight": "LASTEIGHT", "credential_authorized_at": "2025-03-10T09:00:00Z", "scopes": ["repo", "admin:org"],
+             "credential_accessed_at": "2026-10-30T08:00:00Z", "authorized_credential_id": 5501,
+             "authorized_credential_note": "NOTE-TEXT", "authorized_credential_expires_at": null},
+            {"login": "robin_fictional", "credential_id": 9102, "credential_type": "personal access token",
+             "token_last_eight": "LASTEIGHT", "credential_authorized_at": "2026-09-01T09:00:00Z", "scopes": [],
+             "credential_accessed_at": null, "authorized_credential_id": 5502,
+             "authorized_credential_note": "NOTE-TEXT", "authorized_credential_expires_at": "2027-03-01T00:00:00Z"},
+            {"login": "lee_fictional", "credential_id": 9103, "credential_type": "SSH key", "fingerprint": "fictional-fp-old-laptop",
+             "credential_authorized_at": "2024-10-15T09:00:00Z", "credential_accessed_at": null, "authorized_credential_id": 5503,
+             "authorized_credential_title": "TITLE-TEXT"},
+            {"login": "sam_fictional", "credential_id": 9104, "credential_type": "OAuth app token", "token_last_eight": "LASTEIGHT",
+             "credential_authorized_at": "2026-01-01T00:00:00Z", "credential_accessed_at": null, "authorized_credential_id": 5504},
+            {"login": "sam_fictional", "credential_id": 9105, "credential_type": "GitHub app token", "token_last_eight": "LASTEIGHT",
+             "credential_authorized_at": "2026-01-01T00:00:00Z", "credential_accessed_at": null, "authorized_credential_id": 5505},
+            {"login": "sam_fictional", "credential_id": 9106, "credential_type": "passkey of the future",
+             "credential_authorized_at": "2026-01-01T00:00:00Z", "credential_accessed_at": null, "authorized_credential_id": 5506}
+        ])
+    }
+
+    /// Runs `sso_access` with recorded answers; returns it, the gaps, and the REST paths and
+    /// GraphQL variables asked for. Nothing is sent: the client is offline and both reads are
+    /// served from the recorded answers.
+    fn sso_with(
+        api_url: &str,
+        plan: Option<&str>,
+        kind: Option<&str>,
+        role: &str,
+        rest: Resp,
+        pages: Vec<Resp>,
+    ) -> (SsoAccess, Vec<Gap>, Vec<String>, Vec<Value>) {
+        let gh =
+            if api_url == "https://api.github.com" { GitHub::offline() } else { GitHub::new("t".into(), api_url).unwrap().quiet(true) };
+        let c = Collector { gh: &gh, org: "acme_fictional", gaps: Mutex::new(Vec::new()) };
+        let mut snap = Snapshot::default();
+        snap.viewer.role = Some(role.into());
+        if let Some(p) = plan {
+            snap.org = json!({"plan": p});
+        }
+        let (mut paths, mut sent) = (Vec::new(), Vec::new());
+        let mut pages = pages.into_iter();
+        let mut rest = Some(rest);
+        let out = sso_access(
+            &c,
+            &snap,
+            kind,
+            &mut |path| {
+                paths.push(path.to_string());
+                rest.take().expect("the list is read once")
+            },
+            &mut |vars| {
+                sent.push(vars);
+                pages.next().expect("no more recorded pages")
+            },
+        );
+        assert_eq!(gh.calls(), 0, "nothing reaches the network");
+        (out, c.gaps.into_inner().unwrap(), paths, sent)
+    }
+
+    fn idp_page(logins: &[&str], next: Option<&str>) -> Resp {
+        let nodes: Vec<Value> = logins.iter().map(|l| json!({"user": {"login": l}})).collect();
+        let info = json!({"hasNextPage": next.is_some(), "endCursor": next});
+        Resp::answer(
+            200,
+            json!({"data": {"organization": {"samlIdentityProvider": {"externalIdentities": {"pageInfo": info, "nodes": nodes}}}}}),
+            "",
+        )
+    }
+
+    const DOTCOM: &str = "https://api.github.com";
+
+    #[test]
+    fn sso_authorizations_keep_only_ids_logins_scopes_dates_and_fingerprints() {
+        let rest = Resp::answer(200, recorded_authorizations(), "");
+        let pages = vec![idp_page(&["kai_fictional", "lee_fictional"], Some("Y3Vyc29yMQ==")), idp_page(&["robin_fictional"], None)];
+        let (out, gaps, paths, sent) = sso_with(DOTCOM, Some("enterprise"), Some("classic"), "admin", rest, pages);
+        assert!(gaps.is_empty(), "{gaps:?}");
+        assert_eq!(paths, ["orgs/acme_fictional/credential-authorizations"], "paginate adds per_page; it is not asked for twice");
+        assert_eq!(sent, [json!({"org": "acme_fictional", "after": null}), json!({"org": "acme_fictional", "after": "Y3Vyc29yMQ=="})]);
+        assert_eq!(out.org_idp, Some(true));
+        assert_eq!(out.linked.as_deref(), Some(&["kai_fictional".to_string(), "lee_fictional".into(), "robin_fictional".into()][..]));
+        assert_eq!(out.unrecognised, 1, "an unknown credential type is unread, not dropped");
+        let list = out.credentials.clone().unwrap();
+        assert_eq!(
+            list.iter().map(|k| (k.login.as_str(), k.kind.as_str())).collect::<Vec<_>>(),
+            [("kai_fictional", "token"), ("robin_fictional", "token"), ("lee_fictional", "ssh_key")]
+        );
+        let classic = &list[0];
+        assert_eq!(
+            (classic.credential_id, classic.key_id, classic.no_expiry, classic.expires_at.as_deref()),
+            (9101, Some(5501), Some(true), None)
+        );
+        assert_eq!((classic.last_used.as_deref(), classic.no_use_recorded), (Some("2026-10-30T08:00:00Z"), Some(false)));
+        assert_eq!(classic.scopes, ["repo", "admin:org"]);
+        let expiring = &list[1];
+        assert_eq!((expiring.no_expiry, expiring.expires_at.as_deref()), (Some(false), Some("2027-03-01T00:00:00Z")));
+        assert_eq!((expiring.last_used.as_deref(), expiring.no_use_recorded), (None, Some(true)));
+        let key = &list[2];
+        assert_eq!((key.fingerprint.as_deref(), key.no_expiry, key.no_use_recorded), (Some("fictional-fp-old-laptop"), None, Some(true)));
+        let snap = Snapshot { sso: Some(out), ..Default::default() };
+        let text = serde_json::to_string(&snap).unwrap();
+        for never in ["LASTEIGHT", "NOTE-TEXT", "TITLE-TEXT", "token_last_eight", "note", "title", "9104", "9105"] {
+            assert!(!text.contains(never), "{never} kept: {text}");
+        }
+    }
+
+    #[test]
+    fn a_left_out_date_is_unsaid_and_a_null_one_is_none() {
+        let entry = |extra: Value| {
+            let mut v = json!({"login": "kai_fictional", "credential_id": 1, "credential_type": "personal access token",
+                "credential_authorized_at": "2026-01-01T00:00:00Z"});
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            match sso_credential(&v) {
+                Listed::Kept(k) => k,
+                other => panic!("{other:?}"),
+            }
+        };
+        let absent = entry(json!({}));
+        assert_eq!((absent.no_expiry, absent.no_use_recorded), (None, None), "GitHub did not say");
+        let null = entry(json!({"authorized_credential_expires_at": null, "credential_accessed_at": null}));
+        assert_eq!((null.no_expiry, null.no_use_recorded), (Some(true), Some(true)));
+        let odd = entry(json!({"authorized_credential_expires_at": 5, "credential_accessed_at": false}));
+        assert_eq!((odd.no_expiry, odd.no_use_recorded), (None, None), "not a date and not null: unsaid");
+        // An SSH key has no expiry to judge, whatever GitHub sends.
+        let mut key =
+            json!({"login": "lee_fictional", "credential_id": 2, "credential_type": "SSH key", "authorized_credential_expires_at": null});
+        let Listed::Kept(k) = sso_credential(&key) else { panic!() };
+        assert_eq!(k.no_expiry, None);
+        // A hostile fingerprint is not kept; the key is still listed by its id.
+        key["fingerprint"] = json!("fp`<script>");
+        let Listed::Kept(k) = sso_credential(&key) else { panic!() };
+        assert_eq!(k.fingerprint, None);
+        for broken in [
+            json!({"credential_type": "SSH key", "credential_id": 3}),
+            json!({"credential_type": "SSH key", "login": "x"}),
+            json!({"login": "x", "credential_id": 4}),
+        ] {
+            assert_eq!(sso_credential(&broken), Listed::Unrecognised, "{broken}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_asked_for_off_enterprise_cloud() {
+        for (api, plan, want) in [
+            (DOTCOM, Some("free"), SsoSkip::Plan),
+            (DOTCOM, Some("team"), SsoSkip::Plan),
+            ("https://ghe.example.com/api/v3", Some("enterprise"), SsoSkip::Server),
+            ("https://ghe.example.com/api/v3", None, SsoSkip::Server),
+        ] {
+            let (out, gaps, paths, sent) = sso_with(api, plan, Some("classic"), "admin", Resp::answer(500, Value::Null, ""), vec![]);
+            assert_eq!(out.skipped, Some(want), "{api} {plan:?}");
+            assert!(paths.is_empty() && sent.is_empty() && gaps.is_empty(), "{api} {plan:?}: {paths:?} {sent:?}");
+        }
+        // An unknown plan, and GHE.com, are asked.
+        for (api, plan) in [(DOTCOM, None), (DOTCOM, Some("business_plus")), ("https://api.octocorp.ghe.com", Some("enterprise"))] {
+            let (out, _, paths, _) = sso_with(api, plan, None, "admin", Resp::answer(200, json!([]), ""), vec![]);
+            assert_eq!((out.skipped, paths.len()), (None, 1), "{api} {plan:?}");
+        }
+    }
+
+    #[test]
+    fn linked_identities_are_asked_for_only_where_github_documents_them() {
+        let rest = || Resp::answer(200, json!([]), "");
+        for kind in [Some("fine-grained"), Some("app-user"), Some("actions"), None] {
+            let (out, gaps, _, sent) = sso_with(DOTCOM, Some("enterprise"), kind, "admin", rest(), vec![]);
+            assert!(sent.is_empty(), "{kind:?}: no GraphQL");
+            assert_eq!((out.org_idp, out.linked.is_none(), gaps.len()), (None, true, 0), "{kind:?}");
+        }
+        // No identity provider: sure only for an owner's classic token.
+        let none = || vec![Resp::answer(200, json!({"data": {"organization": {"samlIdentityProvider": null}}}), "")];
+        let (out, gaps, _, _) = sso_with(DOTCOM, Some("enterprise"), Some("classic"), "admin", rest(), none());
+        assert_eq!((out.org_idp, out.linked.is_none(), gaps.len()), (Some(false), true, 0), "never Some(empty)");
+        for (kind, role) in [("classic", "member"), ("installation", "admin"), ("oauth", "admin")] {
+            let (out, _, _, sent) = sso_with(DOTCOM, Some("enterprise"), Some(kind), role, rest(), none());
+            assert_eq!((out.org_idp, sent.len()), (None, 1), "{kind} {role}");
+        }
+        // A GraphQL error is a gap, and leaves both unread.
+        let error = vec![Resp::answer(422, Value::Null, "Resource not accessible by integration")];
+        let (out, gaps, _, _) = sso_with(DOTCOM, Some("enterprise"), Some("installation"), "admin", rest(), error);
+        assert_eq!((out.org_idp, out.linked.is_none()), (None, true));
+        assert_eq!(gaps.iter().map(|g| (g.area.as_str(), g.status)).collect::<Vec<_>>(), [(crate::checks::AREA_SSO_LINKED, 422)]);
+        // A refused list sends no GraphQL at all.
+        let (out, gaps, _, sent) = sso_with(
+            DOTCOM,
+            Some("enterprise"),
+            Some("classic"),
+            "member",
+            Resp::answer(403, Value::Null, "Must be an organization owner"),
+            vec![],
+        );
+        assert!(out.credentials.is_none() && sent.is_empty());
+        assert_eq!(gaps.iter().map(|g| (g.status, g.message.as_str())).collect::<Vec<_>>(), [(403, "Must be an organization owner")]);
+    }
+
+    #[test]
+    fn linked_identities_stop_at_their_page_limit_and_say_so() {
+        let pages: Vec<Resp> = (0..SSO_PAGE_LIMIT).map(|i| idp_page(&["kai_fictional"], Some(&format!("c{i}")))).collect();
+        let (out, gaps, _, sent) = sso_with(DOTCOM, Some("enterprise"), Some("classic"), "admin", Resp::answer(200, json!([]), ""), pages);
+        assert_eq!(sent.len(), SSO_PAGE_LIMIT);
+        assert_eq!((out.org_idp, out.linked.is_none()), (Some(true), true));
+        assert!(gaps.iter().any(|g| g.area == crate::checks::AREA_SSO_LINKED && g.message.contains("not read in full")), "{gaps:?}");
+        // A cursor that does not move is not followed again.
+        let stuck = vec![idp_page(&["kai_fictional"], Some("same")), idp_page(&["lee_fictional"], Some("same"))];
+        let (out, gaps, _, sent) = sso_with(DOTCOM, Some("enterprise"), Some("classic"), "admin", Resp::answer(200, json!([]), ""), stuck);
+        assert_eq!((sent.len(), out.linked.is_none(), gaps.len()), (2, true, 1));
+    }
+
+    #[test]
+    fn a_list_that_may_be_incomplete_is_a_gap_not_a_short_list() {
+        let read = |rest: Resp| sso_with(DOTCOM, Some("enterprise"), Some("fine-grained"), "admin", rest, vec![]);
+        // Exactly 100 with no link onward: GitHub may not have linked the next page.
+        let hundred: Vec<Value> =
+            (0..100).map(|i| json!({"login": "kai_fictional", "credential_id": i, "credential_type": "SSH key"})).collect();
+        let (out, gaps, _, _) = read(Resp::answer(200, Value::Array(hundred.clone()), ""));
+        assert!(out.credentials.is_none());
+        assert!(gaps[0].area == crate::checks::AREA_SSO_CREDENTIALS && gaps[0].message.contains("may continue"), "{gaps:?}");
+        let (out, gaps, _, _) = read(Resp::answer(200, Value::Array(hundred[..99].to_vec()), ""));
+        assert_eq!((out.credentials.map(|l| l.len()), gaps.len()), (Some(99), 0));
+        // Cut off at the list limit.
+        let mut cut = Resp::answer(200, json!([{"login": "kai_fictional", "credential_id": 1, "credential_type": "SSH key"}]), "");
+        cut.truncated = true;
+        let (out, gaps, _, _) = read(cut);
+        assert!(out.credentials.is_none() && gaps[0].message.contains("not read in full"), "{gaps:?}");
+        // GitHub's own answer for an organization without the list is passed on as it is.
+        for (status, message) in [(404, "Not Found"), (422, "SAML SSO is not enabled")] {
+            let (out, gaps, _, _) = read(Resp::answer(status, Value::Null, message));
+            assert!(out.credentials.is_none());
+            assert_eq!((gaps[0].status, gaps[0].message.as_str()), (status, message));
         }
     }
 

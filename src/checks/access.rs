@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use super::{Category, Check, Ctx, Item, Outcome, Severity, V};
 use crate::dates::human_age;
-use crate::model::OrgRole;
+use crate::model::{OrgRole, SsoAccess, SsoCredential, SsoSkip};
 
 const DOC_2FA: &str = "https://docs.github.com/en/organizations/keeping-your-organization-secure/managing-two-factor-authentication-for-your-organization/requiring-two-factor-authentication-in-your-organization";
 const DOC_DEVICE: &str =
@@ -26,6 +26,10 @@ const DOC_ORG_ROLES: &str =
     "https://docs.github.com/en/organizations/managing-peoples-access-to-your-organization-with-roles/permissions-of-predefined-organization-roles";
 const DOC_USING_ORG_ROLES: &str =
     "https://docs.github.com/en/organizations/managing-peoples-access-to-your-organization-with-roles/using-organization-roles";
+const DOC_SSO_ACCESS: &str = "https://docs.github.com/en/enterprise-cloud@latest/organizations/granting-access-to-your-organization-with-saml-single-sign-on/viewing-and-managing-a-members-saml-access-to-your-organization";
+const DOC_PAT_LIFETIME: &str = "https://docs.github.com/en/organizations/managing-programmatic-access-to-your-organization/setting-a-personal-access-token-policy-for-your-organization#enforcing-a-maximum-lifetime-policy-for-personal-access-tokens";
+const DOC_TOKEN_EXPIRY: &str =
+    "https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/token-expiration-and-revocation";
 const DOC_PAGES: &str = "https://docs.github.com/en/organizations/managing-organization-settings/managing-the-publication-of-github-pages-sites-for-your-organization";
 
 pub fn checks() -> Vec<Check> {
@@ -204,6 +208,26 @@ pub fn checks() -> Vec<Check> {
             fix: "Organization settings → Organization roles → Role assignments: remove each listed assignment that is no longer needed. Where people need admin on some repositories, give their team the admin role on those repositories instead of an organization-wide role.",
             refs: &[DOC_ORG_ROLES, DOC_USING_ORG_ROLES],
             run: org_role_admins,
+        },
+        Check {
+            id: "IAM-011",
+            title: "Personal access tokens authorized for single sign-on with no expiry date",
+            severity: Severity::Medium,
+            category: Category::Access,
+            why: "A token with no expiry date keeps working until someone revokes it, or until it goes a year without use and GitHub revokes it. If it leaks from the script, laptop or CI job it was made for, it stays useful to whoever has it. A token acts with its owner's rights, so a classic token with `admin:org` or `delete_repo` held by an owner or a repository admin can change organization settings or delete repositories.",
+            fix: "Ask each listed member to replace the token with one that expires, then revoke its authorization: People → the member → SAML identity linked → Authorized credentials (with enterprise-level SAML, the enterprise's People page). Revoking removes the authorization; it does not delete the token. To block such tokens from the organization, set a maximum lifetime: Organization settings → Personal access tokens → Tokens (classic) tab → Set maximum lifetimes for personal access tokens. If your organization or enterprise already has such a policy, these tokens are already blocked from the organization even though they are still listed; Shipshape cannot read that policy. Fine-grained tokens have a default maximum of 366 days unless that policy was changed.",
+            refs: &[DOC_PAT_LIFETIME, DOC_SSO_ACCESS, DOC_TOKEN_EXPIRY],
+            run: sso_no_expiry,
+        },
+        Check {
+            id: "IAM-012",
+            title: "Authorized tokens and SSH keys with no recent use",
+            severity: Severity::Low,
+            category: Category::Access,
+            why: "Each authorized token or SSH key is a way into the organization's repositories. One that has not been used here for months is often forgotten, and if it leaks, nobody is watching for it to be used. GitHub revokes a token after a year without use anywhere, but an authorization can sit unused here while the token is used elsewhere.",
+            fix: "People → the member → SAML identity linked → Authorized credentials: revoke each listed one and tell the member. Revoking does not delete the token or key; the member can authorize it again or create a new one if they still need it.",
+            refs: &[DOC_SSO_ACCESS, DOC_TOKEN_EXPIRY],
+            run: sso_unused,
         },
         // Organization settings
         Check {
@@ -543,6 +567,227 @@ fn org_role_admins(c: &Ctx) -> Outcome {
         out.note = String::new();
     }
     out.note = format!("{} {}", out.note, notes.join(" ")).trim().to_string();
+    out
+}
+
+/// Why the collector did not ask for the SAML single sign-on authorizations, from the API root
+/// and the plan: GitHub lists them only on Enterprise Cloud (github.com and GHE.com). An unknown
+/// plan is asked about. A snapshot without an API root was written against github.com.
+pub(crate) fn sso_skip(api_url: &str, plan: Option<&str>) -> Option<SsoSkip> {
+    let cloud = api_url.is_empty() || crate::github::is_dotcom(api_url) || crate::github::is_ghe_com(api_url);
+    if !cloud {
+        return Some(SsoSkip::Server);
+    }
+    matches!(plan, Some("free" | "team")).then_some(SsoSkip::Plan)
+}
+
+fn sso_not_applicable(skip: SsoSkip) -> Outcome {
+    let note = match skip {
+        SsoSkip::Plan => "GitHub lists the tokens and SSH keys members have authorized only for organizations that use SAML single sign-on, which needs GitHub Enterprise Cloud. On this plan it offers no such list to an organization; see Not covered by Shipshape under Coverage.",
+        SsoSkip::Server => "GitHub Enterprise Server offers no list of the tokens and SSH keys members have authorized; see Not covered by Shipshape under Coverage.",
+    };
+    Outcome::from_items(Vec::new(), 0, 0, note)
+}
+
+/// The SAML single sign-on authorizations IAM-011 and IAM-012 judge, or the outcome to give
+/// when there are none to judge.
+fn sso_list<'a>(c: &'a Ctx) -> Result<(&'a SsoAccess, &'a [SsoCredential]), Outcome> {
+    let Some(sso) = c.snap.sso.as_ref() else {
+        // The collector's rule, applied to a snapshot written before it was read.
+        if let Some(skip) = sso_skip(&c.snap.api_url, c.plan()) {
+            return Err(sso_not_applicable(skip));
+        }
+        return Err(Outcome::unknown(format!(
+            "The tokens and SSH keys members have authorized for single sign-on are not in this snapshot, which was {}. Scan again to assess them (see Coverage).",
+            super::OLDER_SHIPSHAPE
+        )));
+    };
+    if let Some(skip) = sso.skipped {
+        return Err(sso_not_applicable(skip));
+    }
+    let Some(list) = sso.credentials.as_deref() else {
+        let note = match super::recorded_gap(c.snap, super::AREA_SSO_CREDENTIALS, "") {
+            Some(g) if matches!(g.status, 0 | 200) => "GitHub's list of the tokens and SSH keys members have authorized could not be read in full (see Coverage).",
+            _ => "The tokens and SSH keys members have authorized for single sign-on could not be read. GitHub lists them only to organization owners, and only for organizations that use SAML single sign-on; a classic token needs `read:org` (see Coverage).",
+        };
+        return Err(Outcome::unknown(note));
+    };
+    if list.is_empty() && sso.unrecognised == 0 && sso.org_idp != Some(true) {
+        return Err(Outcome::unknown("GitHub listed no authorized tokens or SSH keys, and Shipshape could not confirm that the organization has a SAML identity provider of its own. The organization may not use SAML single sign-on, or it may be set up for the enterprise; either way an empty list does not show that no tokens are in use."));
+    }
+    Ok((sso, list))
+}
+
+/// What the list cannot show, added to the note; a pass becomes partly assessed when part of
+/// the organization is outside what GitHub lists. Where the members without a linked identity
+/// are known, a pass counts members: those linked were assessed, the others not, so with half
+/// or more of them unlinked it is not called clear.
+fn sso_coverage(c: &Ctx, sso: &SsoAccess, out: &mut Outcome) {
+    let mut notes: Vec<String> = Vec::new();
+    let mut partial = false;
+    let mut members_seen: Option<(usize, usize)> = None;
+    match (sso.linked.as_deref(), c.snap.members.as_deref()) {
+        (Some(linked), Some(members)) => {
+            let unlinked: Vec<String> = members
+                .iter()
+                .filter(|m| !linked.iter().any(|l| l.eq_ignore_ascii_case(&m.login)))
+                .map(|m| super::repos::plain_name(&m.login))
+                .collect();
+            members_seen = Some((members.len() - unlinked.len(), unlinked.len()));
+            if !unlinked.is_empty() {
+                partial = true;
+                let (have, n) = if unlinked.len() == 1 { ("has", "1 member") } else { ("have", "") };
+                let n = if n.is_empty() { format!("{} members", unlinked.len()) } else { n.to_string() };
+                notes.push(format!("{n} {have} no linked SAML identity: {}.", short_list(&unlinked)));
+            }
+        }
+        (Some(_), None) => {
+            partial = true;
+            notes.push("The member list could not be read, so members without a linked SAML identity could not be counted.".into());
+        }
+        (None, _) => {
+            partial = true;
+            let kind = c.snap.viewer.token_kind.as_deref();
+            notes.push(if sso.org_idp == Some(false) {
+                "The organization has no SAML identity provider of its own, so any single sign-on is set for its enterprise, and Shipshape cannot read which members it covers.".into()
+            } else if matches!(kind, Some("fine-grained" | "app-user" | "actions")) {
+                "Which members have a linked SAML identity was not read: GitHub documents that only for classic tokens and GitHub App installations.".into()
+            } else {
+                "Which members have a linked SAML identity could not be read (see Coverage).".into()
+            });
+        }
+    }
+    if crate::github::is_ghe_com(&c.snap.api_url) {
+        partial = true;
+        notes.push("What this list covers on GHE.com has not been confirmed.".into());
+    }
+    if partial {
+        notes.push("Members without a linked SAML identity can use tokens GitHub does not list here unless single sign-on is enforced, and Shipshape cannot read whether it is. Outside collaborators' tokens are never listed.".into());
+        if out.status == super::Status::Pass {
+            match members_seen {
+                Some((linked, unlinked)) if unlinked > 0 && !crate::github::is_ghe_com(&c.snap.api_url) => {
+                    out.unknown += unlinked;
+                    out.assessed = linked;
+                }
+                _ => out.unknown += 1,
+            }
+        }
+    }
+    out.note = format!("{} {}", out.note, notes.join(" ")).trim().to_string();
+}
+
+/// Admin and organization scopes first, then the rest as GitHub listed them, each as a code span.
+fn scope_list(scopes: &[String]) -> String {
+    const FIRST: [&str; 7] = ["admin:org", "write:org", "admin:enterprise", "delete_repo", "admin:org_hook", "admin:repo_hook", "workflow"];
+    let mut ordered: Vec<&String> = FIRST.iter().filter_map(|f| scopes.iter().find(|s| s.as_str() == *f)).collect();
+    ordered.extend(scopes.iter().filter(|s| !FIRST.contains(&s.as_str())));
+    ordered.iter().map(|s| format!("`{}`", super::repos::plain_name(s))).collect::<Vec<_>>().join(", ")
+}
+
+/// "classic token (scopes: `admin:org`, `repo`)", "token" or "SSH key `fingerprint`".
+fn credential_what(k: &SsoCredential) -> String {
+    match (k.kind.as_str(), k.fingerprint.as_deref()) {
+        ("ssh_key", Some(fp)) if !super::repos::plain_name(fp).is_empty() => format!("SSH key `{}`", super::repos::plain_name(fp)),
+        ("ssh_key", _) => "SSH key".into(),
+        _ if k.scopes.is_empty() => "token".into(),
+        _ => format!("classic token (scopes: {})", scope_list(&k.scopes)),
+    }
+}
+
+/// "3 days ago"; None when the date does not parse.
+fn ago(c: &Ctx, ts: &str) -> Option<String> {
+    c.age(ts).map(|d| format!("{} ago", human_age(d.max(0))))
+}
+
+/// "last used 3 days ago", "no use recorded" or "last use not given".
+fn last_use(c: &Ctx, k: &SsoCredential) -> String {
+    match (k.last_used.as_deref().and_then(|t| ago(c, t)), k.no_use_recorded) {
+        (Some(when), _) => format!("last used {when}"),
+        (None, Some(true)) => "no use recorded".into(),
+        _ => "last use not given".into(),
+    }
+}
+
+fn credential_item(c: &Ctx, k: &SsoCredential, detail: String) -> Item {
+    let what = if k.kind == "ssh_key" { "SSH key" } else { "token" };
+    let login = super::repos::plain_name(&k.login);
+    Item {
+        name: format!("{login} {what} {}", k.key_id.unwrap_or(k.credential_id)),
+        url: format!("{}/{login}", web_base(c)),
+        detail,
+        repo: String::new(),
+        ..Default::default()
+    }
+}
+
+/// "2 of these could not be judged: ..." for the entries not assessed; empty when none.
+fn unread_note(n: usize, why: &str) -> String {
+    match n {
+        0 => String::new(),
+        1 => format!("1 authorization could not be judged: {why}."),
+        n => format!("{n} authorizations could not be judged: {why}."),
+    }
+}
+
+/// IAM-011: authorized personal access tokens that GitHub says have no expiry date.
+fn sso_no_expiry(c: &Ctx) -> Outcome {
+    let (sso, list) = match sso_list(c) {
+        Ok(found) => found,
+        Err(out) => return out,
+    };
+    let tokens: Vec<&SsoCredential> = list.iter().filter(|k| k.kind == "token").collect();
+    let read = tokens.iter().filter(|t| t.no_expiry.is_some()).count();
+    let unread = tokens.len() - read + sso.unrecognised;
+    let items: Vec<Item> = tokens
+        .iter()
+        .filter(|t| t.no_expiry == Some(true))
+        .map(|t| {
+            let authorized = ago(c, &t.authorized_at).map(|a| format!(", authorized {a}")).unwrap_or_default();
+            credential_item(c, t, format!("{}{authorized}, {}", credential_what(t), last_use(c, t)))
+        })
+        .collect();
+    // The list was read: with no token in it, none can lack an expiry date.
+    let assessed = if read == 0 && unread == 0 { 1 } else { read };
+    let mut out = Outcome::from_items(items, assessed, unread, "");
+    out.note = unread_note(unread, "GitHub did not say whether the token expires, or listed a kind of credential Shipshape does not know");
+    sso_coverage(c, sso, &mut out);
+    out
+}
+
+/// IAM-012: authorized tokens and SSH keys last used more than 180 days ago, or never used and
+/// authorized more than 90 days ago.
+fn sso_unused(c: &Ctx) -> Outcome {
+    let (sso, list) = match sso_list(c) {
+        Ok(found) => found,
+        Err(out) => return out,
+    };
+    let mut items = Vec::new();
+    let (mut read, mut unread) = (0, sso.unrecognised);
+    for k in list {
+        let authorized = c.age(&k.authorized_at);
+        let stale = match (k.last_used.as_deref(), k.no_use_recorded) {
+            (Some(ts), _) => c.age(ts).map(|d| d > 180),
+            (None, Some(true)) => authorized.map(|d| d > 90),
+            _ => None,
+        };
+        match stale {
+            None => unread += 1,
+            Some(stale) => {
+                read += 1;
+                if stale {
+                    let when = authorized.map(|d| format!(", authorized {} ago", human_age(d.max(0)))).unwrap_or_default();
+                    items.push(credential_item(c, k, format!("{}{when}, {}", credential_what(k), last_use(c, k))));
+                }
+            }
+        }
+    }
+    let assessed = if read == 0 && unread == 0 { 1 } else { read };
+    let mut out = Outcome::from_items(items, assessed, unread, "");
+    out.note = unread_note(
+        unread,
+        "GitHub did not give a date of last use that Shipshape could read, or listed a kind of credential Shipshape does not know",
+    );
+    sso_coverage(c, sso, &mut out);
     out
 }
 
@@ -1116,5 +1361,261 @@ mod org_role_tests {
         assert_eq!(f.items[0].detail, "team: All-repository admin; 1 member holds it through this team");
         assert!(f.note.contains("owner list could not be read"), "{}", f.note);
         assert!(!f.note.contains("left out"), "{}", f.note);
+    }
+
+    mod sso {
+        use crate::checks::{derived_gaps, run, Finding, Status, AREA_SSO_CREDENTIALS, NOT_IN_SNAPSHOT};
+        use crate::demo::snapshot;
+        use crate::model::{Gap, Snapshot, SsoAccess, SsoCredential, SsoSkip};
+
+        fn finding(snap: &Snapshot, id: &str) -> Finding {
+            run(snap).findings.into_iter().find(|f| f.id == id).expect("the check runs")
+        }
+
+        fn both(snap: &Snapshot) -> [Finding; 2] {
+            [finding(snap, "IAM-011"), finding(snap, "IAM-012")]
+        }
+
+        fn names(f: &Finding) -> Vec<&str> {
+            f.items.iter().map(|i| i.name.as_str()).collect()
+        }
+
+        fn sso(snap: &mut Snapshot) -> &mut SsoAccess {
+            snap.sso.as_mut().expect("the demo has SSO data")
+        }
+
+        /// The demo with every member linked and only fresh, expiring tokens.
+        fn clean() -> Snapshot {
+            let mut snap = snapshot();
+            let logins = snap.members.as_ref().unwrap().iter().map(|m| m.login.clone()).collect();
+            let s = sso(&mut snap);
+            s.linked = Some(logins);
+            let list = s.credentials.as_mut().unwrap();
+            list.retain(|k| k.login == "robin_fictional");
+            for id in [2, 3] {
+                list.push(SsoCredential { credential_id: id, key_id: None, ..list[0].clone() });
+            }
+            snap
+        }
+
+        #[test]
+        fn the_demo_fails_both_and_names_the_unlinked_member() {
+            let [iam011, iam012] = both(&snapshot());
+            assert_eq!((iam011.status, iam012.status), (Status::Fail, Status::Fail));
+            assert_eq!(names(&iam011), ["kai_fictional token 5501"]);
+            assert_eq!(
+                iam011.items[0].detail, "classic token (scopes: `admin:org`, `repo`), authorized 20 months ago, last used 2 days ago",
+                "admin scopes first"
+            );
+            assert_eq!(iam011.items[0].url, "https://github.example/kai_fictional");
+            assert_eq!(names(&iam012), ["lee_fictional SSH key 5503"]);
+            assert_eq!(iam012.items[0].detail, "SSH key `fictional-fp-old-laptop`, authorized 2.0 years ago, no use recorded");
+            for f in [&iam011, &iam012] {
+                assert!(f.note.contains("1 member has no linked SAML identity: noor_fictional."), "{}", f.note);
+                assert!(f.note.contains("Outside collaborators' tokens are never listed"), "{}", f.note);
+            }
+        }
+
+        #[test]
+        fn a_clean_list_passes_only_when_every_member_is_linked() {
+            let [a, b] = both(&clean());
+            assert_eq!((a.status, b.status), (Status::Pass, Status::Pass));
+            assert!(!a.partly_assessed() && !b.partly_assessed(), "{} / {}", a.note, b.note);
+            // One member without a linked identity: a pass on part of the organization.
+            let mut snap = clean();
+            sso(&mut snap).linked.as_mut().unwrap().retain(|l| l != "sam_fictional");
+            for f in both(&snap) {
+                assert!(f.status == Status::Pass && f.partly_assessed(), "{}", f.id);
+                assert!(f.note.contains("sam_fictional"), "{}", f.note);
+            }
+            // Linked identities not read, as for a fine-grained token.
+            let mut snap = clean();
+            snap.viewer.token_kind = Some("fine-grained".into());
+            sso(&mut snap).linked = None;
+            for f in both(&snap) {
+                assert!(f.partly_assessed(), "{}", f.id);
+                assert!(f.note.contains("only for classic tokens and GitHub App installations"), "{}", f.note);
+            }
+            // Half or more of the members unlinked is too little to call clear.
+            let mut snap = clean();
+            sso(&mut snap).linked = Some(vec!["robin_fictional".into(), "sam_fictional".into()]);
+            assert!(both(&snap).iter().all(|f| f.status == Status::Unknown));
+            // GHE.com: not confirmed.
+            let mut snap = clean();
+            snap.api_url = "https://api.octocorp.ghe.com".into();
+            assert!(both(&snap).iter().all(|f| f.partly_assessed()));
+        }
+
+        #[test]
+        fn no_tokens_listed_with_an_organization_idp_is_a_pass_not_not_applicable() {
+            let mut snap = clean();
+            sso(&mut snap).credentials = Some(vec![]);
+            for f in both(&snap) {
+                assert_eq!((f.status, f.assessed), (Status::Pass, 1), "{}", f.id);
+            }
+        }
+
+        #[test]
+        fn an_empty_list_without_an_organization_idp_is_unknown() {
+            for idp in [None, Some(false)] {
+                let mut snap = clean();
+                let s = sso(&mut snap);
+                s.credentials = Some(vec![]);
+                s.org_idp = idp;
+                for f in both(&snap) {
+                    assert_eq!(f.status, Status::Unknown, "{} {idp:?}", f.id);
+                    assert!(f.note.contains("empty list does not show"), "{}", f.note);
+                }
+            }
+        }
+
+        #[test]
+        fn plans_and_servers_without_the_list_are_not_applicable() {
+            for skip in [SsoSkip::Plan, SsoSkip::Server] {
+                let mut snap = snapshot();
+                snap.sso = Some(SsoAccess { skipped: Some(skip), ..Default::default() });
+                for f in both(&snap) {
+                    assert_eq!(f.status, Status::NotApplicable, "{} {skip:?}", f.id);
+                    assert!(f.note.contains("Not covered by Shipshape"), "{}", f.note);
+                }
+            }
+        }
+
+        #[test]
+        fn an_older_snapshot_is_unknown_unless_its_plan_rules_the_list_out() {
+            let mut snap = snapshot();
+            snap.sso = None;
+            // The demo is on Team: GitHub has no list there.
+            assert!(both(&snap).iter().all(|f| f.status == Status::NotApplicable));
+            assert!(!derived_gaps(&snap).iter().any(|g| g.area == AREA_SSO_CREDENTIALS));
+            for (plan, api) in [("enterprise", "https://api.github.com"), ("business_plus", ""), ("", "https://api.github.com")] {
+                snap.org["plan"] = serde_json::json!(plan);
+                snap.api_url = api.into();
+                for f in both(&snap) {
+                    assert_eq!(f.status, Status::Unknown, "{} {plan}", f.id);
+                    assert!(f.note.contains("older version of Shipshape"), "{}", f.note);
+                }
+                let gaps = derived_gaps(&snap);
+                let row = gaps.iter().find(|g| g.area == AREA_SSO_CREDENTIALS).expect("a Coverage row");
+                assert_eq!(row.message, NOT_IN_SNAPSHOT);
+            }
+            snap.api_url = "https://ghe.example.com/api/v3".into();
+            assert!(both(&snap).iter().all(|f| f.status == Status::NotApplicable));
+            // A snapshot file without the field loads.
+            let mut json = serde_json::to_value(snapshot()).unwrap();
+            json.as_object_mut().unwrap().remove("sso");
+            assert!(serde_json::from_value::<Snapshot>(json).unwrap().sso.is_none());
+        }
+
+        #[test]
+        fn a_list_that_was_not_read_is_unknown_with_the_reason() {
+            let mut snap = snapshot();
+            sso(&mut snap).credentials = None;
+            snap.gaps.push(Gap {
+                area: AREA_SSO_CREDENTIALS.into(),
+                status: 403,
+                message: "Must be an organization owner".into(),
+                ..Default::default()
+            });
+            for f in both(&snap) {
+                assert_eq!(f.status, Status::Unknown);
+                assert!(f.note.contains("only to organization owners"), "{}", f.note);
+            }
+            snap.gaps.last_mut().unwrap().status = 0;
+            assert!(both(&snap).iter().all(|f| f.note.contains("could not be read in full")));
+        }
+
+        fn token(id: u64, no_expiry: Option<bool>) -> SsoCredential {
+            SsoCredential {
+                login: "kai_fictional".into(),
+                credential_id: id,
+                kind: "token".into(),
+                authorized_at: "2026-10-01T00:00:00Z".into(),
+                last_used: Some("2026-10-30T00:00:00Z".into()),
+                no_use_recorded: Some(false),
+                no_expiry,
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn unread_expiry_and_unknown_kinds_are_not_assessed() {
+            let mut snap = clean();
+            let s = sso(&mut snap);
+            s.credentials = Some(vec![token(1, None)]);
+            let f = finding(&snap, "IAM-011");
+            assert_eq!(f.status, Status::Unknown, "an expiry GitHub left out is not a pass");
+            assert!(f.note.contains("did not say whether the token expires"), "{}", f.note);
+            let s = sso(&mut snap);
+            s.credentials = Some(vec![token(1, Some(false)), token(2, Some(false)), token(3, Some(false))]);
+            s.unrecognised = 2;
+            for f in both(&snap) {
+                assert!(f.status == Status::Pass && f.unknown == 2, "{} {}", f.id, f.unknown);
+                assert!(f.note.contains("2 authorizations could not be judged"), "{}", f.note);
+            }
+        }
+
+        #[test]
+        fn names_follow_the_key_id_not_the_authorization() {
+            let mut snap = clean();
+            let mut first = token(700, Some(true));
+            first.key_id = Some(42);
+            sso(&mut snap).credentials = Some(vec![first.clone()]);
+            let before = names(&finding(&snap, "IAM-011")).join("");
+            first.credential_id = 701; // authorized again
+            sso(&mut snap).credentials = Some(vec![first]);
+            assert_eq!(names(&finding(&snap, "IAM-011")).join(""), before);
+            assert_eq!(before, "kai_fictional token 42");
+            sso(&mut snap).credentials = Some(vec![token(9, Some(true))]);
+            assert_eq!(names(&finding(&snap, "IAM-011")), ["kai_fictional token 9"], "the authorization id when GitHub gave no key id");
+        }
+
+        #[test]
+        fn recent_use_thresholds() {
+            let mut snap = clean();
+            let mut k = |last: Option<&str>, never: Option<bool>, authorized: &str| {
+                let mut t = token(1, Some(false));
+                t.last_used = last.map(str::to_string);
+                t.no_use_recorded = never;
+                t.authorized_at = authorized.into();
+                sso(&mut snap).credentials = Some(vec![t]);
+                finding(&snap, "IAM-012").status
+            };
+            // Collected 2026-11-01.
+            assert_eq!(k(Some("2026-05-01T00:00:00Z"), Some(false), "2025-01-01T00:00:00Z"), Status::Fail, "184 days");
+            assert_eq!(k(Some("2026-06-01T00:00:00Z"), Some(false), "2025-01-01T00:00:00Z"), Status::Pass, "153 days");
+            assert_eq!(k(None, Some(true), "2026-07-01T00:00:00Z"), Status::Fail, "never used, 123 days");
+            assert_eq!(k(None, Some(true), "2026-09-01T00:00:00Z"), Status::Pass, "never used, 61 days");
+            assert_eq!(k(None, None, "2024-01-01T00:00:00Z"), Status::Unknown, "last use not said");
+            assert_eq!(k(Some("yesterday"), Some(false), "2024-01-01T00:00:00Z"), Status::Unknown, "a date that does not parse");
+        }
+
+        #[test]
+        fn hostile_values_stay_plain_text() {
+            let mut snap = clean();
+            let mut t = token(1, Some(true));
+            t.login = "x`<img src=y onerror=alert(1)>".into();
+            t.scopes = vec!["admin:org`<b>".into(), "repo".into()];
+            let mut key = token(2, None);
+            key.kind = "ssh_key".into();
+            key.fingerprint = Some("fp`</td><script>".into());
+            key.last_used = None;
+            key.no_use_recorded = Some(true);
+            key.authorized_at = "2020-01-01T00:00:00Z".into();
+            sso(&mut snap).credentials = Some(vec![t, key]);
+            let audit = run(&snap);
+            for id in ["IAM-011", "IAM-012"] {
+                let f = audit.findings.iter().find(|f| f.id == id).unwrap();
+                assert_eq!(f.status, Status::Fail, "{id}");
+                for i in &f.items {
+                    let outside_code: String = i.detail.split('`').step_by(2).collect();
+                    assert!(!outside_code.contains('<'), "{id}: {}", i.detail);
+                    assert_eq!(i.detail.matches('`').count() % 2, 0, "{id}: {}", i.detail);
+                }
+            }
+            let html = crate::report::render(&snap, &audit, &crate::report::Meta::default());
+            assert!(!html.contains("<img src=y") && !html.contains("<b>") && !html.contains("</td><script>"));
+            assert_eq!(html.matches("<script>").count(), 1, "only the report's own script");
+        }
     }
 }

@@ -332,6 +332,12 @@ pub fn is_dotcom(api_url: &str) -> bool {
     api_host(api_url) == "api.github.com"
 }
 
+/// Whether this API root is a GHE.com (data residency) one, `api.SUBDOMAIN.ghe.com`.
+pub fn is_ghe_com(api_url: &str) -> bool {
+    let host = api_host(api_url).to_ascii_lowercase();
+    host.strip_prefix("api.").and_then(|rest| rest.strip_suffix(".ghe.com")).is_some_and(|sub| !sub.is_empty() && !sub.contains('.'))
+}
+
 /// Where [`discover_token`] looks for a token for this API root, in words for the
 /// no-token and 401 messages.
 pub fn token_sources(api_url: &str) -> String {
@@ -792,7 +798,7 @@ fn next_link<S: AsRef<str>>(values: &[S]) -> Option<String> {
 
 #[cfg(test)]
 mod token_tests {
-    use super::{discover_token_with, gh_answer, gh_host, is_dotcom, token_sources, GhAnswer};
+    use super::{discover_token_with, gh_answer, gh_host, is_dotcom, is_ghe_com, token_sources, GhAnswer};
     use std::cell::RefCell;
 
     const DOTCOM: &str = "https://api.github.com";
@@ -934,6 +940,16 @@ mod token_tests {
         assert_eq!(gh_host("https://api.octocorp.ghe.com"), "octocorp.ghe.com");
         assert_eq!(gh_host("https://api.example.com/api/v3"), "api.example.com");
         assert!(token_sources("https://api.octocorp.ghe.com").contains("--hostname octocorp.ghe.com"));
+        assert!(is_ghe_com("https://api.octocorp.ghe.com") && is_ghe_com("https://API.Octocorp.GHE.com/"));
+        for other in [
+            "https://api.github.com",
+            "https://ghe.example.com/api/v3",
+            "https://api.ghe.com",
+            "https://api.a.b.ghe.com",
+            "https://x.ghe.com",
+        ] {
+            assert!(!is_ghe_com(other), "{other}");
+        }
     }
 
     #[test]

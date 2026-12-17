@@ -1764,7 +1764,7 @@ fn coverage(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, inspect
         r###"<div class="card"><h3>Not covered by Shipshape</h3><ul class="plain">
 <li>OAuth app access policy, SAML single sign-on and enterprise-level settings. Shipshape does not read them.</li>
 <li>The audit log, and therefore dormant members and unusual activity.</li>
-<li>Personal access tokens and SSH keys that members have authorized.</li>
+<li>Personal access tokens and SSH keys, except in organizations that use SAML single sign-on: there GitHub lists the ones members have authorized for the organization, and Shipshape checks them for no expiry date and no recent use. Outside collaborators' tokens are never listed. Elsewhere GitHub offers no such list to an organization-level token: fine-grained tokens can be listed only by a GitHub App, and the full inventory is an enterprise-owner export. Token policies (restricting classic tokens, approving fine-grained ones, maximum lifetimes) and SSH certificate authorities have no API to read.</li>
 <li>The contents of your code. Shipshape reads settings and workflow files; it does not scan source for secrets or vulnerabilities. It reports whether GitHub's scanners are on and what they have found.</li>
 <li>Workflow files are read line by line, not parsed as YAML. Unusual formatting can hide a pattern; a dedicated workflow linter goes deeper.</li>
 <li>Ruleset bypass lists are read where GitHub shows them (to repository admins for repository rulesets and to organization owners for organization rulesets). Elsewhere the administrator-bypass check is marked not assessed for that repository, unless another rule on the branch already shows a bypass. Bypass by enterprise owners is not considered.</li>

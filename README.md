@@ -44,10 +44,10 @@ listed under Coverage with how to include it.
 ## What you get
 
 Shipshape reads your organization's settings, people, repositories, workflows, apps, keys and
-webhooks through the GitHub API, runs 66 checks, and tells you what to fix first and how. It
+webhooks through the GitHub API, runs 68 checks, and tells you what to fix first and how. It
 never writes to GitHub.
 
-- **66 checks in seven areas**, from two-factor and branch protection to workflow injection and
+- **68 checks in seven areas**, from two-factor and branch protection to workflow injection and
   self-hosted runners ([what it checks](#what-it-checks)). Every finding says what is wrong, why
   it matters, exactly what is affected and how to fix it.
 - **Attack paths**: where separate findings add up to one route an attacker could take, such as
@@ -363,7 +363,9 @@ to do next. Tokens are never accepted on the command line.
 | Add `admin:org_hook` | Organization webhooks |
 
 The `admin:` scopes are optional. They would also let a token change settings, which Shipshape
-never does; for a token that cannot, use a fine-grained one. A link that prefills a classic token
+never does; for a token that cannot, use a fine-grained one. On Enterprise Cloud with SAML single
+sign-on, `read:org` and an organization owner are enough to read the tokens and SSH keys members
+have authorized and which members have a linked SAML identity; `admin:org` is not needed for them. A link that prefills a classic token
 with `repo` and `read:org` only:
 [new classic token](https://github.com/settings/tokens/new?scopes=repo,read:org&description=shipshape) (not documented by GitHub; it may change).
 
@@ -393,8 +395,8 @@ cap how long tokens may live or block personal access tokens altogether.
 
 | Permission | What it reads |
 |---|---|
-| Members (organization): read | Owners, members and their two-factor status, outside collaborators, invitations, who holds each organization role |
-| Administration (organization): read | Installed GitHub Apps, organization Actions policy and its list of allowed actions, workflow token and fork pull request defaults, code security configuration defaults |
+| Members (organization): read | Owners, members and their two-factor status, outside collaborators, invitations, who holds each organization role; for a GitHub App, which members have a linked SAML identity |
+| Administration (organization): read | Installed GitHub Apps, organization Actions policy and its list of allowed actions, workflow token and fork pull request defaults, code security configuration defaults; on Enterprise Cloud with SAML single sign-on, the tokens and SSH keys members have authorized |
 | Custom organization roles (organization): read | The list of organization roles |
 | Webhooks (organization): read | Organization webhooks |
 | Secrets (organization): read | Organization Actions secret names |
@@ -522,7 +524,13 @@ one organization over time. It is not a certification.
 
 - OAuth app policy, SAML single sign-on and enterprise-level settings. Shipshape does not
   read them.
-- Personal access tokens and SSH keys that members hold.
+- Personal access tokens and SSH keys, except in organizations that use SAML single sign-on:
+  there GitHub lists the ones members have authorized for the organization, and Shipshape
+  checks them for no expiry date and no recent use. Outside collaborators' tokens are never
+  listed. Elsewhere GitHub offers no such list to an organization-level token: fine-grained
+  tokens can be listed only by a GitHub App, and the full inventory is an enterprise-owner
+  export. Token policies (restricting classic tokens, approving fine-grained ones, maximum
+  lifetimes) and SSH certificate authorities have no API to read.
 - The audit log, so no dormant-member or anomaly detection.
 - Scanning your code. Shipshape reports whether GitHub's scanners are on and what they found.
 - Full workflow analysis. Workflow files are read line by line, not parsed as YAML. It catches
