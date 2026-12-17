@@ -4,11 +4,12 @@
 
 mod access;
 mod actions;
+pub(crate) mod audit;
 pub mod code;
 pub(crate) mod integrations;
 pub mod repos;
 
-pub(crate) use access::{role_kind, RoleKind};
+pub(crate) use access::{plan_without_saml, role_kind, sso_skip, RoleKind};
 pub(crate) use actions::org_actions_off;
 
 use std::collections::{HashMap, HashSet};
@@ -387,10 +388,13 @@ const REQUIREMENTS: &[(&str, Needs, bool, &str)] = &[
     ("SEC-008", Needs::CodeSecurity, true, "A workflow that runs another scanner and fails the build on findings works on any plan, but this finding stays open because its results cannot be uploaded to GitHub code scanning."),
     ("ORG-005", Needs::SecretProtection, false, "Dependabot alerts are free everywhere and can be made the default now. The GitHub recommended configuration also turns on code scanning, which is billed as GitHub Code Security on private repositories; a custom configuration can leave it off."),
     ("IAM-008", Needs::Plan("enterprise"), false, "Limiting these invitations to owners needs GitHub Enterprise Cloud. On this plan, review outside collaborators by hand (see the People section)."),
+    ("IAM-011", Needs::Plan("enterprise"), false, "SAML single sign-on needs GitHub Enterprise Cloud. On this plan, require two-factor authentication (IAM-001) and remove people promptly when they leave."),
     ("ORG-001", Needs::Plan("enterprise"), false, "Letting members create private repositories but not public ones needs GitHub Enterprise Cloud. On this plan the alternative is to turn member repository creation off."),
     ("ORG-006", Needs::Plan("enterprise"), false, "Private Pages sites need GitHub Enterprise Cloud. On this plan every Pages site is public, so the alternative is to stop members creating Pages sites."),
     ("ACT-012", Needs::Environments, true, ""),
     ("BP-010", Needs::Plan("team"), true, "Required code owner review on private repositories needs GitHub Team or higher."),
+    ("IAM-012", Needs::Plan("enterprise"), false, "On this plan, review the owner list by hand (Organization → People, filtered by role)."),
+    ("ORG-007", Needs::Plan("enterprise"), false, "On this plan, an owner can review the audit log in the web interface: Organization settings → Archive → Logs → Audit log."),
     ("SEC-012", Needs::DelegatedBypass, false, "Until then, have someone review each secret pushed past push protection soon after it happens: the repository's secret scanning alerts can be filtered to bypassed ones."),
 ];
 
@@ -535,6 +539,42 @@ pub(crate) const AREA_ACTION_REPOS: &str = "Action repositories";
 pub(crate) const AREA_ACTION_TAGS: &str = "Action release tags";
 /// Uses whose version could not be matched against the advisories naming the action.
 pub(crate) const AREA_ACTION_VERSIONS: &str = "Action versions";
+/// The tokens and SSH keys members have authorized for SAML single sign-on (IAM-013, IAM-014).
+pub(crate) const AREA_SSO_CREDENTIALS: &str = "SAML single sign-on authorizations";
+/// The organization's own SAML identity provider (IAM-011). github.com only.
+pub(crate) const AREA_SAML: &str = "Single sign-on (SAML)";
+/// Which members have linked an identity on that provider (IAM-011).
+pub(crate) const AREA_SAML_IDENTITIES: &str = "Single sign-on identities of members";
+/// Whether the organization's IP allow list is on. Coverage only; no check reads it.
+pub(crate) const AREA_IP_ALLOW_LIST: &str = "Organization IP allow list";
+/// How many owners the organization's enterprise account has. Coverage only.
+pub(crate) const AREA_ENTERPRISE_OWNERS: &str = "Enterprise account owners";
+
+/// The kind of GitHub a snapshot was read from. A snapshot without an API root was written
+/// against github.com.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Host {
+    DotCom,
+    /// A GHE.com (data residency) tenant, where every enterprise uses Enterprise Managed Users.
+    GheCom,
+    /// GitHub Enterprise Server.
+    Server,
+}
+
+pub(crate) fn host(snap: &Snapshot) -> Host {
+    let api = snap.api_url.as_str();
+    if api.is_empty() || crate::github::is_dotcom(api) {
+        Host::DotCom
+    } else if crate::github::is_ghe_com(api) {
+        Host::GheCom
+    } else {
+        Host::Server
+    }
+}
+
+/// The message on the single sign-on Coverage row when github.com showed no identity provider
+/// at organization level and the plan does not rule one out.
+pub(crate) const NO_ORG_PROVIDER: &str = "No organization-level identity provider was shown. SAML set on the enterprise account and Enterprise Managed Users are not visible to an organization's token; single sign-on may also not be set up.";
 
 /// Whether any inspected workflow uses an action from another repository.
 fn uses_actions(snap: &Snapshot) -> bool {
@@ -641,8 +681,11 @@ pub(crate) fn org_not_in_snapshot(snap: &Snapshot) -> Vec<&'static str> {
         (AREA_BYPASSED_CLOSED, snap.bypassed_closed.is_none() && snap.secret_alerts.is_some()),
         (AREA_ACTION_ADVISORIES, supply && snap.action_advisories.is_none()),
         (AREA_ACTION_REPOS, supply && snap.action_repos.is_none()),
+        (AREA_SSO_CREDENTIALS, snap.sso.is_none() && sso_skip(&snap.api_url, snap.org.get("plan").and_then(|p| p.as_str())).is_none()),
+        (AREA_SAML, snap.saml.is_none() && host(snap) == Host::DotCom && !plan_without_saml(snap)),
     ]
     .into_iter()
+    .chain(audit::missing(snap))
     .filter(|(area, missing)| *missing && recorded_gap(snap, area, "").is_none())
     .map(|(area, _)| area)
     .collect()
@@ -879,6 +922,12 @@ pub fn derived_gaps(snap: &Snapshot) -> Vec<Gap> {
             ..Default::default()
         });
     }
+    // No identity provider at organization level, on a plan that may have one elsewhere: no call
+    // failed, but whether single sign-on is set up could not be seen.
+    let no_provider = snap.saml.as_ref().is_some_and(|s| !s.provider) && !plan_without_saml(snap);
+    if no_provider && host(snap) == Host::DotCom && !has_gap(AREA_SAML, "") {
+        out.push(Gap { area: AREA_SAML.into(), status: 200, message: NO_ORG_PROVIDER.into(), ..Default::default() });
+    }
     if let Some((total, seen)) = private_repos_hidden(snap) {
         if !has_gap(AREA_PRIVATE, "") {
             out.push(Gap {
@@ -908,11 +957,17 @@ pub fn add_derived_gaps(snap: &mut Snapshot) {
     snap.gaps.sort_by(|a, b| (&a.area, &a.repo).cmp(&(&b.area, &b.repo)));
 }
 
+/// Checks that do not apply on a lower plan because GitHub offers their data only on a higher
+/// one, not because nothing is wrong. `upgrade` tags them there too.
+const DATA_NEEDS_PLAN: &[&str] = &["ORG-007", "IAM-012"];
+
 /// Whether fixing a failing check needs more than the organization has.
 /// Nothing is claimed when the plan is unknown or the API is not github.com's
 /// (plans and billing work differently on GitHub Enterprise Server).
 fn upgrade(c: &Ctx, id: &str, o: &Outcome) -> Option<Upgrade> {
-    if o.status != Status::Fail || c.snap.api_url.trim_end_matches('/') != "https://api.github.com" {
+    // A check whose data only a higher plan offers is tagged where it does not apply for that reason.
+    let shown = o.status == Status::Fail || (o.status == Status::NotApplicable && DATA_NEEDS_PLAN.contains(&id));
+    if !shown || c.snap.api_url.trim_end_matches('/') != "https://api.github.com" {
         return None;
     }
     let (_, needs, private_only, meanwhile) = REQUIREMENTS.iter().find(|(check, ..)| *check == id)?;
