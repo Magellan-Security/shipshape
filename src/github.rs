@@ -335,8 +335,7 @@ pub fn is_dotcom(api_url: &str) -> bool {
 /// Whether this API root is a GHE.com (data residency) tenant's, `api.octocorp.ghe.com`. Every
 /// enterprise there uses Enterprise Managed Users.
 pub fn is_ghe_com(api_url: &str) -> bool {
-    let host = api_host(api_url).to_ascii_lowercase();
-    host.starts_with("api.") && host.ends_with(".ghe.com")
+    api_host(api_url).to_ascii_lowercase().strip_prefix("api.").is_some_and(crate::lockfile::ghe_tenant)
 }
 
 /// Where [`discover_token`] looks for a token for this API root, in words for the
@@ -959,7 +958,14 @@ mod token_tests {
         }
         assert!(!is_dotcom("https://ghe.example.com/api/v3"));
         assert!(super::is_ghe_com("https://api.octocorp.ghe.com") && super::is_ghe_com("https://API.Octocorp.GHE.com/"));
-        for other in ["https://api.github.com", "https://ghe.example.com/api/v3", "https://api.octocorp.ghe.com.evil.example"] {
+        for other in [
+            "https://api.github.com",
+            "https://ghe.example.com/api/v3",
+            "https://api.octocorp.ghe.com.evil.example",
+            "https://api.ghe.com",
+            "https://api..ghe.com",
+            "https://api.a.b.ghe.com",
+        ] {
             assert!(!super::is_ghe_com(other), "{other}");
         }
         assert!(!is_dotcom("https://api.github.com.evil.example/api/v3"));

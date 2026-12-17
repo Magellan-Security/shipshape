@@ -214,7 +214,7 @@ pub fn checks() -> Vec<Check> {
             title: "Members without a linked single sign-on identity",
             severity: Severity::Medium,
             category: Category::Access,
-            why: "Until single sign-on is required, members who have not linked their GitHub account to the organization's identity provider can reach the organization's resources without signing in there, so its sign-in rules and second factor do not apply to them, and blocking them at the identity provider does not stop them. A member with a linked identity needs a session with the identity provider, and tokens and SSH keys authorized for it, even before the requirement is turned on. Turning on the requirement removes everyone without a linked identity, so anyone listed here most likely means it is off; GitHub's API does not show the setting itself. Even with it on, unless SCIM is set up, removing someone at the identity provider does not remove them from the organization, and tokens they authorized keep working until they are revoked.",
+            why: "Until single sign-on is required, members who have not linked their GitHub account to the organization's identity provider can reach the organization's resources without signing in there, so its sign-in rules and second factor do not apply to them, and blocking them at the identity provider does not stop them. A member with a linked identity needs a session with the identity provider, and tokens and SSH keys authorized for it, even before the requirement is turned on. Turning on the requirement removes everyone without a linked identity, so anyone listed here most likely means it is off, unless the organization's enterprise account requires SAML, which overrides the organization's own configuration and is not visible to an organization's token; GitHub's API does not show either setting. Even with it on, unless SCIM is set up, removing someone at the identity provider does not remove them from the organization, and tokens they authorized keep working until they are revoked.",
             fix: "Ask each listed member to sign in through the identity provider (Organization → People → the member → SAML identity linked shows whether they have), and remove anyone who should no longer have access. Then Organization settings → Authentication security → tick Require SAML SSO authentication for all members; GitHub lists anyone it would remove before you confirm. Store the single sign-on recovery codes first. For removals at the identity provider to take effect on GitHub, set up SCIM.",
             refs: &[DOC_SAML_ENFORCE, DOC_SAML_ACCESS, DOC_SCIM],
             run: saml_unlinked,
@@ -562,7 +562,7 @@ fn org_role_admins(c: &Ctx) -> Outcome {
 
 /// Whether the plan rules out SAML single sign-on: `free` and `team` do not have it. A legacy
 /// or unread plan name is not taken to rule it out.
-pub(super) fn plan_without_saml(snap: &crate::model::Snapshot) -> bool {
+pub(crate) fn plan_without_saml(snap: &crate::model::Snapshot) -> bool {
     matches!(snap.org.get("plan").and_then(|v| v.as_str()), Some("free" | "team"))
 }
 
@@ -588,6 +588,10 @@ fn saml_unlinked(c: &Ctx) -> Outcome {
         }
         super::Host::DotCom => {}
     }
+    // The plan rules SAML out unless GitHub showed a provider all the same.
+    if plan_without_saml(c.snap) && !c.snap.saml.as_ref().is_some_and(|s| s.provider) {
+        return not_applicable("SAML single sign-on needs GitHub Enterprise Cloud. On this plan, require two-factor authentication (IAM-001) and remove people promptly when they leave.");
+    }
     let enterprise = c.snap.in_enterprise();
     let with_note = |mut out: Outcome| {
         if enterprise {
@@ -603,18 +607,19 @@ fn saml_unlinked(c: &Ctx) -> Outcome {
         return with_note(Outcome::unknown(why));
     };
     if !saml.provider {
-        if plan_without_saml(c.snap) {
-            return not_applicable("SAML single sign-on needs GitHub Enterprise Cloud. On this plan, require two-factor authentication (IAM-001) and remove people promptly when they leave.");
-        }
         return with_note(Outcome::unknown(format!("{} Check Organization settings → Authentication security.", super::NO_ORG_PROVIDER)));
     }
-    // Someone who is not a member is shown public members only: not a list to clear anyone on.
-    let members = c.snap.members.as_ref().filter(|_| c.snap.viewer.role.is_some());
-    let (Some(linked), Some(members)) = (saml.linked.as_ref(), members) else {
-        let why = if saml.linked.is_none() {
-            "The organization has its own identity provider, but which members have linked to it could not be read in full (see Coverage)."
+    let Some(linked) = saml.linked_logins() else {
+        return with_note(Outcome::unknown(
+            "The organization has its own identity provider, but which members have linked to it could not be read in full (see Coverage).",
+        ));
+    };
+    let Some(members) = crate::model::full_member_list(c.snap) else {
+        let why = if c.snap.members.is_some() {
+            // Someone who is not a member, or an App's token, is shown public members only.
+            "The organization has its own identity provider, but the scan did not run as a member of the organization (a GitHub App's token never does), and GitHub lists concealed members only to members, so who has not linked to it is not known. Run the scan as an organization owner."
         } else {
-            "The organization has its own identity provider, but the full member list could not be read, so who has not linked to it is not known (see Coverage)."
+            "The organization has its own identity provider, but the member list could not be read, so who has not linked to it is not known (see Coverage)."
         };
         return with_note(Outcome::unknown(why));
     };
@@ -622,7 +627,7 @@ fn saml_unlinked(c: &Ctx) -> Outcome {
     let mut items: Vec<Item> = Vec::new();
     for owner in [true, false] {
         for m in members.iter().filter(|m| (m.role == "admin") == owner) {
-            if linked.iter().any(|l| l.eq_ignore_ascii_case(&m.login)) {
+            if linked.contains(&m.login.to_ascii_lowercase()) {
                 continue;
             }
             let detail = if owner { "owner, no linked identity" } else { "member, no linked identity" };
@@ -633,7 +638,7 @@ fn saml_unlinked(c: &Ctx) -> Outcome {
     out.note = if out.status == super::Status::Pass {
         "Every member has a linked identity. Whether single sign-on is required is not shown by GitHub's API.".into()
     } else {
-        "Whether single sign-on is required is not shown by GitHub's API; turning the requirement on would remove the people listed.".into()
+        "Whether single sign-on is required is not shown by GitHub's API, and SAML required on an enterprise account, which overrides the organization's own, is not visible to an organization's token. If neither is on, turning the requirement on would remove the people listed.".into()
     };
     with_note(out)
 }
@@ -1247,7 +1252,12 @@ mod saml_tests {
             ]
         );
         assert_eq!(f.items[0].url, "https://github.example/sam_fictional");
-        assert!(f.note.contains("not shown by GitHub's API") && !f.note.contains("enterprise account"), "{}", f.note);
+        assert!(f.note.contains("not shown by GitHub's API"), "{}", f.note);
+        assert!(
+            f.note.contains("not visible to an organization's token") && !f.note.contains("belongs to an enterprise account"),
+            "{}",
+            f.note
+        );
         assert!(f.upgrade.is_none(), "Enterprise Cloud has the feature");
 
         let member = iam011(&ghec(&["robin_fictional", "sam_fictional", "lee_fictional", "kai_fictional"]));
@@ -1275,7 +1285,12 @@ mod saml_tests {
         assert_eq!(iam011(&snap).status, Status::Unknown);
         let mut snap = ghec(&["robin_fictional"]);
         snap.viewer.role = None;
-        assert_eq!(iam011(&snap).status, Status::Unknown);
+        let f = iam011(&snap);
+        assert_eq!(f.status, Status::Unknown);
+        assert!(f.note.contains("concealed members only to members"), "{}", f.note);
+        // A GitHub App's token is never a member, so the same holds for it: the real reason is given.
+        snap.viewer.token_kind = Some("installation".into());
+        assert!(iam011(&snap).note.contains("a GitHub App's token never does"));
         // Single sign-on was refused.
         let mut snap = ghec(&[]);
         snap.saml = None;
@@ -1289,6 +1304,7 @@ mod saml_tests {
     #[test]
     fn an_older_snapshot_says_so_and_gets_a_coverage_row_on_github_com_only() {
         let mut snap = snapshot();
+        snap.org["plan"] = json!("enterprise");
         snap.saml = None;
         let f = iam011(&snap);
         assert_eq!(f.status, Status::Unknown);
@@ -1305,6 +1321,23 @@ mod saml_tests {
         // GitHub Enterprise Server never reads it: no row.
         snap.api_url = "https://ghe.example.com/api/v3".into();
         assert!(!derived_gaps(&snap).iter().any(|g| g.area == AREA_SAML));
+    }
+
+    #[test]
+    fn free_and_team_are_not_applicable_even_when_unread() {
+        for plan in ["free", "team"] {
+            // An older snapshot, or a read that was refused: the plan already rules SAML out.
+            let mut snap = snapshot();
+            snap.org["plan"] = json!(plan);
+            snap.saml = None;
+            assert_eq!(iam011(&snap).status, Status::NotApplicable, "{plan}");
+            assert!(!derived_gaps(&snap).iter().any(|g| g.area == AREA_SAML), "{plan}");
+            snap.gaps.push(Gap { area: AREA_SAML.into(), status: 422, message: "Something went wrong".into(), ..Default::default() });
+            assert_eq!(iam011(&snap).status, Status::NotApplicable, "{plan}");
+            // A provider GitHub showed all the same is assessed.
+            snap.saml = Some(Saml { provider: true, linked: Some(vec![]) });
+            assert_eq!(iam011(&snap).status, Status::Fail, "{plan}");
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@ pub mod code;
 pub(crate) mod integrations;
 pub mod repos;
 
-pub(crate) use access::{role_kind, RoleKind};
+pub(crate) use access::{plan_without_saml, role_kind, RoleKind};
 pub(crate) use actions::org_actions_off;
 
 use std::collections::{HashMap, HashSet};
@@ -663,7 +663,7 @@ pub(crate) fn org_not_in_snapshot(snap: &Snapshot) -> Vec<&'static str> {
         (AREA_BYPASSED_CLOSED, snap.bypassed_closed.is_none() && snap.secret_alerts.is_some()),
         (AREA_ACTION_ADVISORIES, supply && snap.action_advisories.is_none()),
         (AREA_ACTION_REPOS, supply && snap.action_repos.is_none()),
-        (AREA_SAML, snap.saml.is_none() && host(snap) == Host::DotCom),
+        (AREA_SAML, snap.saml.is_none() && host(snap) == Host::DotCom && !plan_without_saml(snap)),
     ]
     .into_iter()
     .filter(|(area, missing)| *missing && recorded_gap(snap, area, "").is_none())
@@ -889,7 +889,7 @@ pub fn derived_gaps(snap: &Snapshot) -> Vec<Gap> {
     }
     // No identity provider at organization level, on a plan that may have one elsewhere: no call
     // failed, but whether single sign-on is set up could not be seen.
-    let no_provider = snap.saml.as_ref().is_some_and(|s| !s.provider) && !access::plan_without_saml(snap);
+    let no_provider = snap.saml.as_ref().is_some_and(|s| !s.provider) && !plan_without_saml(snap);
     if no_provider && host(snap) == Host::DotCom && !has_gap(AREA_SAML, "") {
         out.push(Gap { area: AREA_SAML.into(), status: 200, message: NO_ORG_PROVIDER.into(), ..Default::default() });
     }

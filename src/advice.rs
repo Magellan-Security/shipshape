@@ -172,7 +172,7 @@ pub fn is_refusal(gap: &Gap) -> bool {
     gap.message != crate::checks::NOT_IN_SNAPSHOT
         && !message.contains("rate limit")
         && !sso_unauthorized(&message)
-        && !message.contains("ip allow list")
+        && !ip_not_allowed(&message)
         && !matches!(gap.status, 0 | 200)
         && gap.status < 500
         && no_token_fix(&gap.area).is_none()
@@ -184,6 +184,14 @@ pub fn is_refusal(gap: &Gap) -> bool {
 /// `samlIdentityProvider` is not taken for one.
 pub fn sso_unauthorized(message: &str) -> bool {
     message.contains("saml enforcement")
+}
+
+/// Whether a lowercased GitHub message says the request came from an address outside the
+/// organization's IP allow list ("has an IP allow list enabled, and your IP address is not
+/// permitted"). Matched on that wording, so a refusal that only names the allow list, such as
+/// one to read the setting itself, is not taken for one.
+pub fn ip_not_allowed(message: &str) -> bool {
+    message.contains("ip allow list enabled") || message.contains("ip address is not permitted")
 }
 
 /// The fine-grained permission sets that would have allowed a refused read, any one of them

@@ -353,8 +353,9 @@ fn org_settings(c: &Collector, snap: &mut Snapshot) {
 
 /// Single sign-on, the IP allow list and the enterprise account, over GraphQL: three separate
 /// queries, since one refused field turns a whole answer into an error. Single sign-on is read
-/// on github.com only (a GHE.com tenant uses Enterprise Managed Users); GitHub Enterprise Server
-/// sets these for the whole instance, so nothing is asked there.
+/// on github.com only (a GHE.com tenant uses Enterprise Managed Users), and not on a Free or Team
+/// plan, which cannot have it; GitHub Enterprise Server sets these for the whole instance, so
+/// nothing is asked there.
 fn org_identity(c: &Collector, snap: &mut Snapshot) {
     use crate::checks::{AREA_ENTERPRISE_OWNERS, AREA_IP_ALLOW_LIST};
     let api = c.gh.api_url();
@@ -362,7 +363,7 @@ fn org_identity(c: &Collector, snap: &mut Snapshot) {
     if !dotcom && !crate::github::is_ghe_com(api) {
         return;
     }
-    if dotcom {
+    if dotcom && !crate::checks::plan_without_saml(snap) {
         let (saml, gap) = read_saml(|after| c.gh.graphql(SAML_QUERY, json!({ "login": c.org, "after": after })));
         snap.saml = saml;
         if let Some((area, resp)) = gap {
@@ -405,7 +406,10 @@ fn enterprise_owners(data: &Value) -> Option<u64> {
 /// Single sign-on as GitHub shows it to this token, page by page: `fetch` sends the query for the
 /// page after a cursor (None for the first). Returns what was read and the gap to record. A list
 /// of linked identities that could not be read in full is not kept: a short list would list
-/// linked members as unlinked.
+/// linked members as unlinked. As in `github::paginate_pages`, an empty page that says there is
+/// another, a cursor already read, more than `ALERT_LIMIT` identities or more than
+/// `ALERT_LIMIT / 100 + 2` pages stop the reading, so a misbehaving server cannot keep the scan
+/// sending queries until the GraphQL rate limit runs out.
 fn read_saml(mut fetch: impl FnMut(Option<&str>) -> Resp) -> (Option<Saml>, Option<(&'static str, Resp)>) {
     use crate::checks::{AREA_SAML, AREA_SAML_IDENTITIES};
     let unread_list = |resp: Resp| (Some(Saml { provider: true, linked: None }), Some((AREA_SAML_IDENTITIES, resp)));
@@ -418,7 +422,10 @@ fn read_saml(mut fetch: impl FnMut(Option<&str>) -> Resp) -> (Option<Saml>, Opti
     let mut cursors: HashSet<String> = HashSet::new();
     let mut after: Option<String> = None;
     let mut read = 0usize;
+    let max_pages = ALERT_LIMIT.div_ceil(100) + 2;
+    let mut pages = 0usize;
     loop {
+        pages += 1;
         let first = after.is_none();
         let resp = fetch(after.as_deref());
         if !resp.ok() {
@@ -440,6 +447,10 @@ fn read_saml(mut fetch: impl FnMut(Option<&str>) -> Resp) -> (Option<Saml>, Opti
         let Some(nodes) = page["nodes"].as_array() else {
             return unread_list(said(200, "GitHub's answer did not hold the list of identities."));
         };
+        let more = page["pageInfo"]["hasNextPage"].as_bool();
+        if nodes.is_empty() && more == Some(true) {
+            return unread_list(said(200, "An empty page of identities said there were more; the list was not read in full."));
+        }
         read += nodes.len();
         // Only an identity with SAML attributes is linked; a SCIM-only identity is not.
         linked.extend(
@@ -450,10 +461,13 @@ fn read_saml(mut fetch: impl FnMut(Option<&str>) -> Resp) -> (Option<Saml>, Opti
                 .filter(|l| !l.is_empty())
                 .map(str::to_string),
         );
-        match (page["pageInfo"]["hasNextPage"].as_bool(), page["pageInfo"]["endCursor"].as_str()) {
+        match (more, page["pageInfo"]["endCursor"].as_str()) {
             (Some(false), _) => return (Some(Saml { provider: true, linked: Some(linked) }), None),
             (Some(true), _) if read >= ALERT_LIMIT => {
                 return unread_list(said(0, &format!("more than {ALERT_LIMIT} identities; the list was not read in full")))
+            }
+            (Some(true), _) if pages >= max_pages => {
+                return unread_list(said(0, &format!("more than {max_pages} pages of identities; the list was not read in full")))
             }
             (Some(true), Some(cursor)) if cursors.insert(cursor.to_string()) => after = Some(cursor.to_string()),
             (Some(true), Some(_)) => {
@@ -1944,6 +1958,32 @@ mod tests {
         assert_eq!((area, resp.status), (AREA_SAML_IDENTITIES, 0));
         assert!(resp.message.contains("more than 5000"), "{}", resp.message);
 
+        // Empty pages that each say there is another, with a new cursor every time: stopped at
+        // the first, not followed until the rate limit runs out.
+        let mut pages = 0;
+        let (saml, gap) = read_saml(|_| {
+            pages += 1;
+            assert!(pages <= 20_000, "read_saml did not stop after {pages} empty pages");
+            identities(json!([]), Some(&format!("c{pages}")))
+        });
+        assert_eq!(pages, 1);
+        assert_eq!(saml, Some(Saml { provider: true, linked: None }));
+        let (area, resp) = gap.unwrap();
+        assert_eq!((area, resp.status), (AREA_SAML_IDENTITIES, 200));
+        assert!(resp.message.contains("empty page"), "{}", resp.message);
+        // Short pages with a new cursor every time: no more pages than a full list needs.
+        let mut pages = 0;
+        let (saml, gap) = read_saml(|_| {
+            pages += 1;
+            assert!(pages <= 20_000, "read_saml did not stop after {pages} short pages");
+            identities(json!([identity(Some(&format!("u{pages}_fictional")), true)]), Some(&format!("c{pages}")))
+        });
+        assert_eq!(pages, ALERT_LIMIT / 100 + 2);
+        assert_eq!(saml, Some(Saml { provider: true, linked: None }));
+        let (area, resp) = gap.unwrap();
+        assert_eq!((area, resp.status), (AREA_SAML_IDENTITIES, 0));
+        assert!(resp.message.contains("more than"), "{}", resp.message);
+
         // An answer without its page information, or without the list.
         let bare =
             Resp::answer(200, json!({"data": {"organization": {"samlIdentityProvider": {"externalIdentities": {"nodes": []}}}}}), "");
@@ -1968,16 +2008,25 @@ mod tests {
     #[test]
     fn identity_settings_are_asked_for_by_host() {
         use crate::checks::{AREA_ENTERPRISE_OWNERS, AREA_IP_ALLOW_LIST, AREA_SAML};
-        let areas = |api: &str| {
+        let on_plan = |api: &str, plan: Option<&str>| {
             let gh = GitHub::offline_at(api);
             let c = Collector { gh: &gh, org: "acme_fictional", gaps: Mutex::new(Vec::new()) };
             let mut snap = Snapshot::default();
+            if let Some(plan) = plan {
+                snap.org = json!({ "plan": plan });
+            }
             org_identity(&c, &mut snap);
             assert_eq!(gh.calls(), 0, "nothing is sent");
             assert!(snap.saml.is_none() && snap.ip_allow_list.is_none() && snap.enterprise_owners.is_none(), "refused is unread");
             c.gaps.into_inner().unwrap().into_iter().map(|g| g.area).collect::<Vec<_>>()
         };
+        let areas = |api: &str| on_plan(api, None);
         assert_eq!(areas("https://api.github.com"), [AREA_SAML, AREA_IP_ALLOW_LIST, AREA_ENTERPRISE_OWNERS]);
+        assert_eq!(on_plan("https://api.github.com", Some("enterprise")), [AREA_SAML, AREA_IP_ALLOW_LIST, AREA_ENTERPRISE_OWNERS]);
+        // Free and Team cannot have SAML single sign-on: not asked, so no Coverage row for it.
+        for plan in ["free", "team"] {
+            assert_eq!(on_plan("https://api.github.com", Some(plan)), [AREA_IP_ALLOW_LIST, AREA_ENTERPRISE_OWNERS], "{plan}");
+        }
         // GHE.com uses Enterprise Managed Users: no organization identity provider to read.
         assert_eq!(areas("https://api.octocorp.ghe.com"), [AREA_IP_ALLOW_LIST, AREA_ENTERPRISE_OWNERS]);
         // GitHub Enterprise Server sets these for the whole instance.

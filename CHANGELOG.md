@@ -161,7 +161,8 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   Enterprise Cloud. Coverage gains single sign-on, IP allow list and enterprise account lines.
   "Not covered by Shipshape" now says why the OAuth app policy, the single sign-on requirement
   and enterprise policies are not read. A 403 from the IP allow list no longer suggests adding
-  permissions, and only GitHub's SAML enforcement message gets the single sign-on advice.
+  permissions, and only GitHub's SAML enforcement message gets the single sign-on advice, ahead of
+  any other advice for the area.
 
 ### Fixed
 

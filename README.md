@@ -416,7 +416,10 @@ as `@v1` that may point at an affected release (at most 100 actions in a scan).
 
 Single sign-on identities are shown to organization owners: GitHub documents `read:org` for a
 classic token and Members read for a GitHub App, and does not say whether a fine-grained token
-is shown them. Whether the organization's IP allow list is on, and whether it belongs to an
+is shown them. IAM-011 compares them with the full member list, which GitHub returns, concealed
+members included, only to a member of the organization, so run it as an owner: a GitHub App's
+token is not a member, and the check then says it could not be assessed. They are not asked for
+on Free and Team, which cannot have SAML. Whether the organization's IP allow list is on, and whether it belongs to an
 enterprise account, are read for the Coverage section only; GitHub does not document who can
 read them, and no check depends on them.
 

@@ -398,7 +398,7 @@ fn cycle(deps: &BTreeMap<String, Dep>) -> bool {
 }
 
 /// A lowercase GHE.com tenant host name, `octocorp.ghe.com`.
-fn ghe_tenant(h: &str) -> bool {
+pub(crate) fn ghe_tenant(h: &str) -> bool {
     h.strip_suffix(".ghe.com").is_some_and(|label| {
         let b = label.as_bytes();
         (1..=63).contains(&b.len())

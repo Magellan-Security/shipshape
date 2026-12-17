@@ -115,6 +115,19 @@ pub struct Saml {
     pub linked: Option<Vec<String>>,
 }
 
+impl Saml {
+    /// The linked logins in lower case (GitHub logins are not case-sensitive), when read in full.
+    pub fn linked_logins(&self) -> Option<std::collections::HashSet<String>> {
+        self.linked.as_ref().map(|l| l.iter().map(|login| login.to_ascii_lowercase()).collect())
+    }
+}
+
+/// Whether the organization's full member list, concealed members included, was read: GitHub
+/// returns concealed members only to someone who is a member, which an App's token never is.
+pub fn full_member_list(snap: &Snapshot) -> Option<&[Member]> {
+    snap.members.as_deref().filter(|_| snap.viewer.role.is_some())
+}
+
 /// Whether the organization's own IP allow list is on. The entries (addresses, names) are not
 /// kept, and an enterprise's list or an identity provider's list is not visible here.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
