@@ -171,6 +171,24 @@ pub fn snapshot() -> Snapshot {
         "two_factor_insecure": ["lee_fictional"],
         "outside_collaborators": [{"login": "contractor_fictional", "html_url": "https://github.example/contractor_fictional"}],
         "outside_two_factor_disabled": ["contractor_fictional"],
+        // GitHub lists these only for organizations with SAML single sign-on (Enterprise Cloud).
+        // The demo stays on `team` for its plan tags, and shows this list for illustration: the
+        // checks read the plan only for a snapshot that has no such list. Fingerprints are fictional.
+        // Which members have a linked identity would come from `saml` below, which shows no
+        // provider at organization level (the demo is on Team), so IAM-013 and IAM-014 say so.
+        "sso": {
+            "credentials": [
+                {"login": "kai_fictional", "credential_id": 9101, "key_id": 5501, "kind": "token", "scopes": ["repo", "admin:org"],
+                 "authorized_at": "2025-03-10T09:00:00Z", "last_used": "2026-10-30T08:00:00Z", "no_use_recorded": false, "no_expiry": true},
+                {"login": "robin_fictional", "credential_id": 9102, "key_id": 5502, "kind": "token",
+                 "authorized_at": "2026-09-01T09:00:00Z", "last_used": "2026-10-31T10:00:00Z", "no_use_recorded": false,
+                 "expires_at": "2027-03-01T00:00:00Z", "no_expiry": false},
+                {"login": "lee_fictional", "credential_id": 9103, "key_id": 5503, "kind": "ssh_key", "fingerprint": "fictional-fp-old-laptop",
+                 "authorized_at": "2024-10-15T09:00:00Z", "no_use_recorded": true},
+                {"login": "sam_fictional", "credential_id": 9104, "key_id": 5504, "kind": "ssh_key", "fingerprint": "fictional-fp-workstation",
+                 "authorized_at": "2026-10-20T09:00:00Z", "last_used": "2026-10-31T09:00:00Z", "no_use_recorded": false}
+            ]
+        },
         "secret_protection": {"repositories": 1, "committers": 4},
         "code_security": {"repositories": 0, "committers": 0},
         "invitations": [{"invitee": "former-intern@example.com", "role": "direct_member", "created_at": "2026-07-20T09:00:00Z", "inviter": "robin_fictional"}],
@@ -194,6 +212,9 @@ pub fn snapshot() -> Snapshot {
         ],
         "org_fork_pr_private": {"run_workflows_from_fork_pull_requests": true, "send_write_tokens_to_workflows": false, "send_secrets_and_variables": true, "require_approval_for_fork_pr_workflows": false}, "org_fork_pr_approval": {"approval_policy": "first_time_contributors_new_to_github"},
         "code_security_defaults": [],
+        "saml": {"provider": false},
+        "ip_allow_list": {"enabled": false},
+        "enterprise_owners": 0,
         "dependabot_alerts": [
             {"repo": "api", "severity": "critical", "title": "examplelib: remote code execution in template rendering", "created_at": "2026-03-02T10:00:00Z", "html_url": format!("{hub}/api/security/dependabot/1")},
             {"repo": "api", "severity": "high", "title": "samplehttp: request smuggling", "created_at": "2026-09-12T10:00:00Z", "html_url": format!("{hub}/api/security/dependabot/2")},
@@ -412,8 +433,11 @@ mod tests {
     use crate::report;
 
     /// Checks the demo does not fail: one owner and four owners cannot both be true,
-    /// and organization secrets are left unreadable to show a "could not be assessed" check.
-    const NOT_IN_DEMO: &[&str] = &["IAM-004", "ACT-010"];
+    /// organization secrets are left unreadable to show a "could not be assessed" check, and
+    /// the demo is on the Team plan, which has no audit log API (ORG-007 shows as not
+    /// applicable, tagged "Needs GitHub Enterprise Cloud"; IAM-012 too). SAML single sign-on
+    /// also needs GitHub Enterprise Cloud (IAM-011).
+    const NOT_IN_DEMO: &[&str] = &["IAM-004", "ACT-010", "IAM-011", "ORG-007", "IAM-012"];
 
     #[test]
     fn demo_fails_every_check_it_can() {

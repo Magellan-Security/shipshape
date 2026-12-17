@@ -76,6 +76,27 @@ const FORCE_PUSH_QUERY: &str = r#"query($owner: String!, $name: String!, $ref: S
   }
 }"#;
 
+/// One page of the organization's linked single sign-on identities. Only whether an identity has
+/// SAML attributes (`__typename`) and the member's login are asked for: no name ID, emails or
+/// attributes, and nothing about the identity provider itself.
+const SAML_QUERY: &str = r#"query($login: String!, $after: String) {
+  organization(login: $login) {
+    samlIdentityProvider {
+      externalIdentities(first: 100, after: $after, membersOnly: true) {
+        pageInfo { hasNextPage endCursor }
+        nodes { samlIdentity { __typename } user { login } }
+      }
+    }
+  }
+}"#;
+
+/// Whether the organization's own IP allow list is on; no entries are asked for.
+const IP_ALLOW_LIST_QUERY: &str = r#"query($login: String!) { organization(login: $login) { ipAllowListEnabledSetting } }"#;
+
+/// How many owners the organization's enterprise account has; no logins are asked for.
+const ENTERPRISE_OWNERS_QUERY: &str =
+    r#"query($login: String!) { organization(login: $login) { enterpriseOwners(first: 1) { totalCount } } }"#;
+
 struct Collector<'a> {
     gh: &'a GitHub,
     org: &'a str,
@@ -102,7 +123,11 @@ impl Collector<'_> {
     }
 
     fn list(&self, repo: &str, area: &str, path: &str, key: Option<&str>) -> Option<Vec<Value>> {
-        let resp = self.gh.paginate(path, key, ALERT_LIMIT);
+        self.list_from(repo, area, self.gh.paginate(path, key, ALERT_LIMIT))
+    }
+
+    /// What [`Collector::list`] makes of a paginated answer.
+    fn list_from(&self, repo: &str, area: &str, resp: Resp) -> Option<Vec<Value>> {
         if resp.ok() && resp.truncated {
             // A cut-off list would read as a complete one. Treat it as unread.
             let mut cut = resp.clone();
@@ -126,6 +151,11 @@ impl Collector<'_> {
             self.gap(repo, area, &resp);
             None
         }
+    }
+
+    /// A gap for an answer that came back but could not be used.
+    fn unread(&self, area: &str, status: u16, message: &str) {
+        self.gaps.lock().unwrap().push(Gap { area: area.into(), status, message: message.into(), ..Default::default() });
     }
 
     fn org_path(&self, rest: &str) -> String {
@@ -197,6 +227,92 @@ fn org_roles(c: &Collector) -> Option<Vec<OrgRole>> {
         out.push(role);
     }
     Some(out)
+}
+
+/// The tokens and SSH keys members have authorized for SAML single sign-on. Nothing is asked
+/// for where GitHub has no such list: GitHub Enterprise Server, and the Free and Team plans.
+/// `list` reads every page of a REST path (adding `per_page=100`). Which members have a linked
+/// identity is not asked again here: IAM-013 and IAM-014 use what [`org_identity`] read.
+fn sso_access(c: &Collector, snap: &Snapshot, list: &mut dyn FnMut(&str) -> Resp) -> SsoAccess {
+    use crate::checks::{sso_skip, AREA_SSO_CREDENTIALS};
+    if let Some(skip) = sso_skip(c.gh.api_url(), snap.org.get("plan").and_then(Value::as_str)) {
+        return SsoAccess { skipped: Some(skip), ..Default::default() };
+    }
+    let resp = list(&c.org_path("credential-authorizations"));
+    let mut out = SsoAccess::default();
+    let Some(list) = c.list_from("", AREA_SSO_CREDENTIALS, resp) else { return out };
+    // A last page of exactly 100 may be a list GitHub did not link onward from.
+    if !list.is_empty() && list.len() % 100 == 0 {
+        c.unread(
+            AREA_SSO_CREDENTIALS,
+            0,
+            &format!(
+                "GitHub listed exactly {} authorizations; the list may continue past what GitHub linked, so it was not read as complete",
+                list.len()
+            ),
+        );
+        return out;
+    }
+    let mut kept = Vec::new();
+    for v in &list {
+        match sso_credential(v) {
+            Listed::Kept(k) => kept.push(k),
+            Listed::Dropped => {}
+            Listed::Unrecognised => out.unrecognised += 1,
+        }
+    }
+    out.credentials = Some(kept);
+    out
+}
+
+/// What one entry of GitHub's list of SAML single sign-on authorizations is to Shipshape.
+#[derive(Debug, PartialEq)]
+enum Listed {
+    Kept(SsoCredential),
+    /// An OAuth app or GitHub App token: no check reads them.
+    Dropped,
+    /// A credential type Shipshape does not know, or an entry without its login or id.
+    Unrecognised,
+}
+
+/// One authorization, keeping only ids, the login, scopes, dates and an SSH key's fingerprint.
+/// The token's last eight characters, its note and the key's title are never kept.
+fn sso_credential(v: &Value) -> Listed {
+    let kind = match v["credential_type"].as_str() {
+        Some("personal access token") => "token",
+        Some("SSH key") => "ssh_key",
+        Some("OAuth app token" | "GitHub app token") => return Listed::Dropped,
+        _ => return Listed::Unrecognised,
+    };
+    let (Some(login), Some(credential_id)) = (v["login"].as_str().filter(|l| !l.is_empty()), v["credential_id"].as_u64()) else {
+        return Listed::Unrecognised;
+    };
+    // Present and null means "none"; left out means GitHub did not say.
+    let dated = |key: &str| match v.get(key) {
+        Some(Value::String(at)) => (Some(at.clone()), Some(false)),
+        Some(Value::Null) => (None, Some(true)),
+        _ => (None, None),
+    };
+    let (last_used, no_use_recorded) = dated("credential_accessed_at");
+    let (expires_at, no_expiry) = if kind == "token" { dated("authorized_credential_expires_at") } else { (None, None) };
+    // GitHub calls it a "unique string to distinguish the credential": kept only when short and plain.
+    let fingerprint = v["fingerprint"]
+        .as_str()
+        .filter(|f| kind == "ssh_key" && !f.is_empty() && f.len() <= 128 && f.chars().all(|ch| ch.is_ascii_graphic() && ch != '`'))
+        .map(str::to_string);
+    Listed::Kept(SsoCredential {
+        login: login.to_string(),
+        credential_id,
+        key_id: v["authorized_credential_id"].as_u64(),
+        kind: kind.into(),
+        scopes: v["scopes"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
+        authorized_at: s(v, "credential_authorized_at"),
+        last_used,
+        no_use_recorded,
+        expires_at,
+        no_expiry,
+        fingerprint,
+    })
 }
 
 /// A role's name, base role and source, without its holders.
@@ -326,6 +442,136 @@ fn org_settings(c: &Collector, snap: &mut Snapshot) {
     };
     snap.secret_protection = product_use("secret_protection", "Use of GitHub Secret Protection (billing)");
     snap.code_security = product_use("code_security", "Use of GitHub Code Security (billing)");
+
+    org_identity(c, snap);
+    snap.sso = Some(sso_access(c, snap, &mut |path| c.gh.paginate(path, None, ALERT_LIMIT)));
+}
+
+/// Single sign-on, the IP allow list and the enterprise account, over GraphQL: three separate
+/// queries, since one refused field turns a whole answer into an error. Single sign-on is read
+/// on github.com only (a GHE.com tenant uses Enterprise Managed Users), and not on a Free or Team
+/// plan, which cannot have it; GitHub Enterprise Server sets these for the whole instance, so
+/// nothing is asked there.
+fn org_identity(c: &Collector, snap: &mut Snapshot) {
+    use crate::checks::{AREA_ENTERPRISE_OWNERS, AREA_IP_ALLOW_LIST};
+    let api = c.gh.api_url();
+    let dotcom = crate::github::is_dotcom(api);
+    if !dotcom && !crate::github::is_ghe_com(api) {
+        return;
+    }
+    if dotcom && !crate::checks::plan_without_saml(snap) {
+        let (saml, gap) = read_saml(|after| c.gh.graphql(SAML_QUERY, json!({ "login": c.org, "after": after })));
+        snap.saml = saml;
+        if let Some((area, resp)) = gap {
+            c.gap("", area, &resp);
+        }
+    }
+    let ip = c.gh.graphql(IP_ALLOW_LIST_QUERY, json!({ "login": c.org }));
+    snap.ip_allow_list = graphql_field(c, AREA_IP_ALLOW_LIST, ip, ip_allow_list);
+    let owners = c.gh.graphql(ENTERPRISE_OWNERS_QUERY, json!({ "login": c.org }));
+    snap.enterprise_owners = graphql_field(c, AREA_ENTERPRISE_OWNERS, owners, enterprise_owners);
+}
+
+/// What `parse` makes of a GraphQL answer; a refusal, or an answer without the field, is a gap.
+fn graphql_field<T>(c: &Collector, area: &str, resp: Resp, parse: fn(&Value) -> Option<T>) -> Option<T> {
+    if !resp.ok() {
+        c.gap("", area, &resp);
+        return None;
+    }
+    let out = parse(&resp.data);
+    if out.is_none() {
+        let mut said = resp;
+        said.message = "GitHub's answer did not have the setting.".into();
+        c.gap("", area, &said);
+    }
+    out
+}
+
+fn ip_allow_list(data: &Value) -> Option<IpAllowList> {
+    match data["data"]["organization"]["ipAllowListEnabledSetting"].as_str()? {
+        "ENABLED" => Some(IpAllowList { enabled: true }),
+        "DISABLED" => Some(IpAllowList { enabled: false }),
+        _ => None,
+    }
+}
+
+fn enterprise_owners(data: &Value) -> Option<u64> {
+    data["data"]["organization"]["enterpriseOwners"]["totalCount"].as_u64()
+}
+
+/// Single sign-on as GitHub shows it to this token, page by page: `fetch` sends the query for the
+/// page after a cursor (None for the first). Returns what was read and the gap to record. A list
+/// of linked identities that could not be read in full is not kept: a short list would list
+/// linked members as unlinked. As in `github::paginate_pages`, an empty page that says there is
+/// another, a cursor already read, more than `ALERT_LIMIT` identities or more than
+/// `ALERT_LIMIT / 100 + 2` pages stop the reading, so a misbehaving server cannot keep the scan
+/// sending queries until the GraphQL rate limit runs out.
+fn read_saml(mut fetch: impl FnMut(Option<&str>) -> Resp) -> (Option<Saml>, Option<(&'static str, Resp)>) {
+    use crate::checks::{AREA_SAML, AREA_SAML_IDENTITIES};
+    let unread_list = |resp: Resp| (Some(Saml { provider: true, linked: None }), Some((AREA_SAML_IDENTITIES, resp)));
+    let said = |status: u16, message: &str| {
+        let mut resp = Resp::failed(message.into());
+        resp.status = status;
+        resp
+    };
+    let mut linked: Vec<String> = Vec::new();
+    let mut cursors: HashSet<String> = HashSet::new();
+    let mut after: Option<String> = None;
+    let mut read = 0usize;
+    let max_pages = ALERT_LIMIT.div_ceil(100) + 2;
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        let first = after.is_none();
+        let resp = fetch(after.as_deref());
+        if !resp.ok() {
+            return if first { (None, Some((AREA_SAML, resp))) } else { unread_list(resp) };
+        }
+        let org = &resp.data["data"]["organization"];
+        if !org.is_object() {
+            let resp = said(200, "GitHub's answer did not include the organization.");
+            return if first { (None, Some((AREA_SAML, resp))) } else { unread_list(resp) };
+        }
+        let provider = &org["samlIdentityProvider"];
+        if provider.is_null() {
+            if first {
+                return (Some(Saml { provider: false, linked: None }), None);
+            }
+            return unread_list(said(200, "The identity provider was missing from a later page of identities."));
+        }
+        let page = &provider["externalIdentities"];
+        let Some(nodes) = page["nodes"].as_array() else {
+            return unread_list(said(200, "GitHub's answer did not hold the list of identities."));
+        };
+        let more = page["pageInfo"]["hasNextPage"].as_bool();
+        if nodes.is_empty() && more == Some(true) {
+            return unread_list(said(200, "An empty page of identities said there were more; the list was not read in full."));
+        }
+        read += nodes.len();
+        // Only an identity with SAML attributes is linked; a SCIM-only identity is not.
+        linked.extend(
+            nodes
+                .iter()
+                .filter(|n| n["samlIdentity"].is_object())
+                .filter_map(|n| n["user"]["login"].as_str())
+                .filter(|l| !l.is_empty())
+                .map(str::to_string),
+        );
+        match (more, page["pageInfo"]["endCursor"].as_str()) {
+            (Some(false), _) => return (Some(Saml { provider: true, linked: Some(linked) }), None),
+            (Some(true), _) if read >= ALERT_LIMIT => {
+                return unread_list(said(0, &format!("more than {ALERT_LIMIT} identities; the list was not read in full")))
+            }
+            (Some(true), _) if pages >= max_pages => {
+                return unread_list(said(0, &format!("more than {max_pages} pages of identities; the list was not read in full")))
+            }
+            (Some(true), Some(cursor)) if cursors.insert(cursor.to_string()) => after = Some(cursor.to_string()),
+            (Some(true), Some(_)) => {
+                return unread_list(said(0, "pagination did not advance: the next page's cursor was one already read"))
+            }
+            _ => return unread_list(said(200, "GitHub's answer did not say whether there are more identities.")),
+        }
+    }
 }
 
 pub fn collect(gh: &GitHub, org: &str, opts: &Options) -> Result<Snapshot> {
@@ -523,6 +769,7 @@ pub fn collect(gh: &GitHub, org: &str, opts: &Options) -> Result<Snapshot> {
     snap.repos.sort_by_key(|r| r.name.to_lowercase());
     c.ruleset_bypass(&mut snap.repos, workers, &say);
     actions_supply(&c, &mut snap, &say);
+    audit_log(&c, &mut snap, &opts.only, &say, &|path: &str| gh.get(path));
 
     snap.viewer.scopes = gh.scopes();
     snap.viewer.token_kind = gh.token_kind().map(str::to_string);
@@ -1174,6 +1421,260 @@ fn actions_supply(c: &Collector, snap: &mut Snapshot, say: &dyn Fn(&str)) {
     c.gaps.lock().unwrap().extend(crate::checks::unmatched_versions(snap));
 }
 
+/// What the audit log calls an actor or a person that does not look like a login.
+const NOT_A_LOGIN: &str = "(not a login)";
+
+/// `YYYY-MM-DD` of a day number (days since 1970-01-01). Callers pass days near today, or a
+/// date from GitHub that `audit_event` has bounded first.
+fn day(days: i64) -> String {
+    dates::iso(days.saturating_mul(86_400))[..10].to_string()
+}
+
+/// The latest time an audit log date may have: 9999-12-31T23:59:59Z, the last one `day` writes
+/// in four digits. Anything outside 0 to this is not a date Shipshape keeps.
+const LAST_AUDIT_SECS: f64 = 253_402_300_799.0;
+
+/// Whether a refused audit log query would be refused for every other one too: GitHub turned
+/// the token, role or plan away, or the rate limit is used up. A server error (5xx) or a
+/// network failure (status 0) is about that one request.
+fn audit_refused(resp: &Resp) -> bool {
+    matches!(resp.status, 401 | 403 | 404) || resp.message.to_ascii_lowercase().contains("rate limit")
+}
+
+/// Reads the security-relevant changes of the last `EVENT_DAYS` days from the organization's
+/// audit log for ORG-007: one `GET` per action in `AUDIT_ACTIONS`, one page each, then whether
+/// each owner has any event in the last `OWNER_DAYS` days for IAM-012: one `GET` per owner, at
+/// most `OWNER_LIMIT`. GitHub offers the API on GitHub Enterprise Cloud (and Enterprise
+/// Server) to organization owners only, so nothing is sent on github.com's Free and Team plans
+/// or for a scan that runs as a member, and a refused first query stops the rest. `fetch`
+/// sends one `GET`; tests pass recorded answers.
+fn audit_log(c: &Collector, snap: &mut Snapshot, only: &[String], say: &dyn Fn(&str), fetch: &dyn Fn(&str) -> Resp) {
+    use crate::checks::audit::{audit_log_unavailable, AREA_AUDIT_LOG, AUDIT_ACTIONS, EVENTS_PER_ACTION, EVENT_DAYS};
+    if audit_log_unavailable(snap) {
+        return;
+    }
+    if snap.viewer.role.as_deref().is_some_and(|r| r != "admin") {
+        let message = "Only organization owners can read the audit log, and this scan did not run as one.".to_string();
+        c.gaps.lock().unwrap().push(Gap { area: AREA_AUDIT_LOG.into(), message, ..Default::default() });
+        return;
+    }
+    say("audit log: security-relevant changes");
+    let today = dates::parse_days(&snap.collected_at).unwrap_or_else(|| dates::now_secs() / 86_400);
+    let (since, until) = (day(today - EVENT_DAYS), day(today));
+    let owners: Option<HashSet<String>> =
+        snap.members.as_ref().map(|m| m.iter().filter(|m| m.role == "admin").map(|m| m.login.to_ascii_lowercase()).collect());
+    let wanted = |repo: &str| only.is_empty() || only.iter().any(|o| o.eq_ignore_ascii_case(repo));
+    let mut log = AuditLog { since: since.clone(), ..Default::default() };
+    let mut first = true;
+    for (i, action) in AUDIT_ACTIONS.iter().enumerate() {
+        // Only joins by people who are owners now are kept, which needs the owner list.
+        if action.action == "org.add_member" && owners.is_none() {
+            log.unread.push(action.action.into());
+            continue;
+        }
+        let phrase = crate::advice::percent_encode(&format!("action:{} created:>={since}", action.action));
+        let resp = fetch(&c.org_path(&format!("audit-log?include=web&per_page={EVENTS_PER_ACTION}&phrase={phrase}")));
+        let Some(list) = resp.data.as_array().filter(|_| resp.ok()) else {
+            let mut gap = resp.clone();
+            if resp.ok() {
+                gap.status = 200;
+                gap.message = "the answer was not a list of audit log events".into();
+            }
+            if first && audit_refused(&resp) {
+                // The same token and role would be refused every other query too, the owner
+                // lookups included; this one row says why for both checks. A server error or
+                // a malformed answer is about this query only, and the next one is sent.
+                c.gap("", AREA_AUDIT_LOG, &audit_refusal(gap, snap));
+                return;
+            }
+            if gap.message.to_ascii_lowercase().contains("rate limit") {
+                // The rest would be refused the same way: one row for all of them. A join
+                // left unread for lack of the owner list is not counted as one held back.
+                let rest = &AUDIT_ACTIONS[i..];
+                let held = rest[1..].iter().filter(|a| !(a.action == "org.add_member" && owners.is_none())).count();
+                let kinds = if held == 1 { "kind" } else { "kinds" };
+                gap.message = format!("`{}` and the {held} {kinds} of change after it: {}", action.action, gap.message);
+                c.gap("", AREA_AUDIT_LOG, &gap);
+                log.unread.extend(rest.iter().map(|a| a.action.to_string()));
+                break;
+            }
+            gap.message = format!("`{}`: {}", action.action, gap.message);
+            c.gap("", AREA_AUDIT_LOG, &gap);
+            log.unread.push(action.action.into());
+            continue;
+        };
+        first = false;
+        if list.len() >= EVENTS_PER_ACTION && resp.has_next() {
+            log.truncated.push(action.action.into());
+        }
+        for e in list.iter().filter_map(|v| audit_event(v, action, c.org, &since, &until)) {
+            let kept = match action.target {
+                crate::checks::audit::Target::User if action.action == "org.add_member" => {
+                    owners.as_ref().is_some_and(|o| o.contains(&e.target.to_ascii_lowercase()))
+                }
+                // With --repo, changes to other repositories are left out; one with no usable name stays.
+                crate::checks::audit::Target::Repo | crate::checks::audit::Target::RepoOrOrg => {
+                    e.target.is_empty() || e.target.starts_with('(') || wanted(&e.target)
+                }
+                _ => true,
+            };
+            if kept {
+                log.events.push(e);
+            }
+        }
+    }
+    snap.audit_log = Some(log);
+    snap.owner_activity = owner_activity(c, snap, today, fetch);
+}
+
+/// IAM-012: whether each owner has any event in the audit log since `OWNER_DAYS` days ago, one
+/// `GET` of one event each. Only logins that pass `is_audit_login` go into a search phrase.
+fn owner_activity(c: &Collector, snap: &Snapshot, today: i64, fetch: &dyn Fn(&str) -> Resp) -> Option<OwnerActivity> {
+    use crate::checks::audit::{is_audit_login, AREA_OWNER_ACTIVITY, OWNER_DAYS, OWNER_LIMIT};
+    let note = |status: u16, message: String| {
+        c.gaps.lock().unwrap().push(Gap { area: AREA_OWNER_ACTIVITY.into(), status, message, ..Default::default() });
+    };
+    let Some(members) = snap.members.as_ref().filter(|_| snap.viewer.role.is_some()) else {
+        note(0, "The list of owners could not be read, so no owner was looked up in the audit log.".into());
+        return None;
+    };
+    let since = day(today - OWNER_DAYS);
+    let mut act = OwnerActivity { since: since.clone(), ..Default::default() };
+    let owners: Vec<&str> = members.iter().filter(|m| m.role == "admin").map(|m| m.login.as_str()).collect();
+    let (mut sent, mut over_limit, mut not_login) = (0, 0, 0);
+    for (i, login) in owners.iter().enumerate() {
+        if sent == OWNER_LIMIT {
+            over_limit += 1;
+            act.unread.push(login.to_string());
+            continue;
+        }
+        if !is_audit_login(login) {
+            not_login += 1;
+            act.unread.push(login.to_string());
+            continue;
+        }
+        sent += 1;
+        let phrase = crate::advice::percent_encode(&format!("actor:{login} created:>={since}"));
+        let resp = fetch(&c.org_path(&format!("audit-log?include=all&per_page=1&phrase={phrase}")));
+        match resp.data.as_array().filter(|_| resp.ok()) {
+            Some(list) => {
+                act.checked += 1;
+                if list.is_empty() {
+                    act.inactive.push(login.to_string());
+                }
+            }
+            // Refused before any owner was answered for: the rest would be too.
+            None if act.checked == 0 && audit_refused(&resp) => {
+                c.gap("", AREA_OWNER_ACTIVITY, &audit_refusal(resp, snap));
+                return None;
+            }
+            None if resp.message.to_ascii_lowercase().contains("rate limit") => {
+                let rest = &owners[i..];
+                note(resp.status, format!("{} owners were not looked up: {}", rest.len(), resp.message));
+                act.unread.extend(rest.iter().map(|l| l.to_string()));
+                break;
+            }
+            None => {
+                let mut gap = resp.clone();
+                gap.message =
+                    format!("`{login}`: {}", if resp.ok() { "the answer was not a list of audit log events" } else { &resp.message });
+                c.gap("", AREA_OWNER_ACTIVITY, &gap);
+                act.unread.push(login.to_string());
+            }
+        }
+    }
+    if over_limit > 0 {
+        note(
+            0,
+            format!("{over_limit} of the {} owners were not looked up: Shipshape looks up at most {OWNER_LIMIT} in a scan.", owners.len()),
+        );
+    }
+    if not_login > 0 {
+        let were = if not_login == 1 { "was" } else { "were" };
+        let why = "their login does not have a shape Shipshape puts in an audit log search";
+        note(0, format!("{not_login} of the {} owners {were} not looked up: {why}.", owners.len()));
+    }
+    Some(act)
+}
+
+/// The Coverage row for a refused audit log read: GitHub's answer, with what the API needs.
+fn audit_refusal(mut resp: Resp, snap: &Snapshot) -> Resp {
+    if resp.message.to_ascii_lowercase().contains("rate limit") {
+        return resp;
+    }
+    let plan = snap.org.get("plan").and_then(Value::as_str);
+    let needs = "Only organization owners can read the audit log; a classic token needs the `read:audit_log` scope, a fine-grained token or GitHub App Administration (organization): read.";
+    // Where the API is known to exist: Enterprise Cloud, or a server that is not github.com.
+    let has_api = !crate::github::is_dotcom(&snap.api_url) || plan == Some("enterprise");
+    resp.message = if has_api {
+        format!("{} {needs}", resp.message.trim_end_matches('.')).trim().to_string()
+    } else {
+        format!("The audit log API needs GitHub Enterprise Cloud and an organization owner; if this organization is on Enterprise Cloud, the token needs `read:audit_log` (classic) or Administration (organization): read. GitHub answered: {}", resp.message)
+    };
+    // What GitHub's reference lists for the endpoint, when GitHub's answer did not name it. Not
+    // where the plan is unknown: on Free or Team no scope or permission helps, and a fine-grained
+    // token there most likely already has Administration (organization): read.
+    if has_api && matches!(resp.status, 401 | 403 | 404) {
+        if resp.needed_scopes.is_empty() {
+            resp.needed_scopes = "read:audit_log".into();
+        }
+        if resp.needed_permissions.is_empty() {
+            resp.needed_permissions = "organization_administration=read".into();
+        }
+    }
+    resp
+}
+
+/// One audit log event as ORG-007 keeps it, or None when it is not the action asked for, falls
+/// outside `since..=until`, or is a person's own SSH key. Only four fields are read; every
+/// other one (keys, fingerprints, tokens, locations, IP addresses, old and new values) is left.
+fn audit_event(v: &Value, action: &crate::checks::audit::AuditAction, org: &str, since: &str, until: &str) -> Option<AuditEvent> {
+    use crate::checks::audit::{is_audit_login, Target};
+    if v.get("action").and_then(Value::as_str) != Some(action.action) {
+        return None;
+    }
+    // Unix time, in milliseconds in GitHub's examples; seconds are told apart by size. A value
+    // that is not a time from 1970 to 9999 is hostile or broken: its date is left out.
+    let date = ["created_at", "@timestamp"].iter().find_map(|k| v.get(*k).and_then(Value::as_f64)).and_then(|t| {
+        let secs = if t > 1e11 { t / 1000.0 } else { t };
+        (secs.is_finite() && (0.0..=LAST_AUDIT_SECS).contains(&secs)).then(|| day((secs as i64).div_euclid(86_400)))
+    });
+    if date.as_deref().is_some_and(|d| d < since || d > until) {
+        return None;
+    }
+    let field = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("");
+    let login = |s: &str| if is_audit_login(s) { s.to_string() } else { NOT_A_LOGIN.to_string() };
+    let repo = || {
+        let full = field("repo");
+        let name = match full.split_once('/') {
+            Some((owner, rest)) if owner.eq_ignore_ascii_case(org) => rest,
+            _ => full,
+        };
+        let ok = !name.is_empty()
+            && name.len() <= 140
+            && name.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/'));
+        if ok {
+            name.to_string()
+        } else {
+            "(not a repository name)".to_string()
+        }
+    };
+    let target = match action.target {
+        Target::Org => String::new(),
+        Target::User => login(field("user")),
+        // A person's own SSH key is logged with no repository: not a deploy key.
+        Target::Repo if field("repo").is_empty() && action.action == "public_key.create" => return None,
+        Target::Repo if field("repo").is_empty() => "(repository not given)".to_string(),
+        Target::RepoOrOrg if field("repo").is_empty() => String::new(),
+        Target::Repo | Target::RepoOrOrg => repo(),
+        Target::App(keys) => {
+            let name = keys.iter().map(|k| field(k)).find(|s| !s.trim().is_empty()).unwrap_or("");
+            crate::checks::repos::plain_name(name).chars().take(100).collect()
+        }
+    };
+    Some(AuditEvent { action: action.action.to_string(), actor: login(field("actor")), date: date.unwrap_or_default(), target })
+}
+
 /// Reads the tags of each action in `order` (most used first) that has commit pins or moving
 /// short tags to resolve, at most `ACTION_TAG_LIMIT` of them; a failed or cut-short read and
 /// the actions past the limit are listed under Coverage, and their tags stay unread.
@@ -1736,6 +2237,350 @@ mod tests {
         }
     }
 
+    /// A recorded page of `GET /orgs/{org}/credential-authorizations`, in GitHub's documented
+    /// shape, for a fictional organization. Every value that must never be kept is marked.
+    fn recorded_authorizations() -> Value {
+        json!([
+            {"login": "kai_fictional", "credential_id": 9101, "credential_type": "personal access token",
+             "token_last_eight": "LASTEIGHT", "credential_authorized_at": "2025-03-10T09:00:00Z", "scopes": ["repo", "admin:org"],
+             "credential_accessed_at": "2026-10-30T08:00:00Z", "authorized_credential_id": 5501,
+             "authorized_credential_note": "NOTE-TEXT", "authorized_credential_expires_at": null},
+            {"login": "robin_fictional", "credential_id": 9102, "credential_type": "personal access token",
+             "token_last_eight": "LASTEIGHT", "credential_authorized_at": "2026-09-01T09:00:00Z", "scopes": [],
+             "credential_accessed_at": null, "authorized_credential_id": 5502,
+             "authorized_credential_note": "NOTE-TEXT", "authorized_credential_expires_at": "2027-03-01T00:00:00Z"},
+            {"login": "lee_fictional", "credential_id": 9103, "credential_type": "SSH key", "fingerprint": "fictional-fp-old-laptop",
+             "credential_authorized_at": "2024-10-15T09:00:00Z", "credential_accessed_at": null, "authorized_credential_id": 5503,
+             "authorized_credential_title": "TITLE-TEXT"},
+            {"login": "sam_fictional", "credential_id": 9104, "credential_type": "OAuth app token", "token_last_eight": "LASTEIGHT",
+             "credential_authorized_at": "2026-01-01T00:00:00Z", "credential_accessed_at": null, "authorized_credential_id": 5504},
+            {"login": "sam_fictional", "credential_id": 9105, "credential_type": "GitHub app token", "token_last_eight": "LASTEIGHT",
+             "credential_authorized_at": "2026-01-01T00:00:00Z", "credential_accessed_at": null, "authorized_credential_id": 5505},
+            {"login": "sam_fictional", "credential_id": 9106, "credential_type": "passkey of the future",
+             "credential_authorized_at": "2026-01-01T00:00:00Z", "credential_accessed_at": null, "authorized_credential_id": 5506}
+        ])
+    }
+
+    /// Runs `sso_access` with a recorded answer; returns it, the gaps, and the REST paths asked
+    /// for. Nothing is sent: the client is offline and the list is served from the recorded
+    /// answer. `sso_access` has no GraphQL to send: the linked identities come from `read_saml`.
+    fn sso_with(api_url: &str, plan: Option<&str>, rest: Resp) -> (SsoAccess, Vec<Gap>, Vec<String>) {
+        let gh =
+            if api_url == "https://api.github.com" { GitHub::offline() } else { GitHub::new("t".into(), api_url).unwrap().quiet(true) };
+        let c = Collector { gh: &gh, org: "acme_fictional", gaps: Mutex::new(Vec::new()) };
+        let mut snap = Snapshot::default();
+        if let Some(p) = plan {
+            snap.org = json!({"plan": p});
+        }
+        let mut paths = Vec::new();
+        let mut rest = Some(rest);
+        let out = sso_access(&c, &snap, &mut |path| {
+            paths.push(path.to_string());
+            rest.take().expect("the list is read once")
+        });
+        assert_eq!(gh.calls(), 0, "nothing reaches the network");
+        (out, c.gaps.into_inner().unwrap(), paths)
+    }
+
+    const DOTCOM: &str = "https://api.github.com";
+
+    #[test]
+    fn sso_authorizations_keep_only_ids_logins_scopes_dates_and_fingerprints() {
+        let rest = Resp::answer(200, recorded_authorizations(), "");
+        let (out, gaps, paths) = sso_with(DOTCOM, Some("enterprise"), rest);
+        assert!(gaps.is_empty(), "{gaps:?}");
+        assert_eq!(paths, ["orgs/acme_fictional/credential-authorizations"], "paginate adds per_page; it is not asked for twice");
+        assert_eq!(out.unrecognised, 1, "an unknown credential type is unread, not dropped");
+        let list = out.credentials.clone().unwrap();
+        assert_eq!(
+            list.iter().map(|k| (k.login.as_str(), k.kind.as_str())).collect::<Vec<_>>(),
+            [("kai_fictional", "token"), ("robin_fictional", "token"), ("lee_fictional", "ssh_key")]
+        );
+        let classic = &list[0];
+        assert_eq!(
+            (classic.credential_id, classic.key_id, classic.no_expiry, classic.expires_at.as_deref()),
+            (9101, Some(5501), Some(true), None)
+        );
+        assert_eq!((classic.last_used.as_deref(), classic.no_use_recorded), (Some("2026-10-30T08:00:00Z"), Some(false)));
+        assert_eq!(classic.scopes, ["repo", "admin:org"]);
+        let expiring = &list[1];
+        assert_eq!((expiring.no_expiry, expiring.expires_at.as_deref()), (Some(false), Some("2027-03-01T00:00:00Z")));
+        assert_eq!((expiring.last_used.as_deref(), expiring.no_use_recorded), (None, Some(true)));
+        let key = &list[2];
+        assert_eq!((key.fingerprint.as_deref(), key.no_expiry, key.no_use_recorded), (Some("fictional-fp-old-laptop"), None, Some(true)));
+        let snap = Snapshot { sso: Some(out), ..Default::default() };
+        let text = serde_json::to_string(&snap).unwrap();
+        for never in ["LASTEIGHT", "NOTE-TEXT", "TITLE-TEXT", "token_last_eight", "note", "title", "9104", "9105"] {
+            assert!(!text.contains(never), "{never} kept: {text}");
+        }
+    }
+
+    #[test]
+    fn a_left_out_date_is_unsaid_and_a_null_one_is_none() {
+        let entry = |extra: Value| {
+            let mut v = json!({"login": "kai_fictional", "credential_id": 1, "credential_type": "personal access token",
+                "credential_authorized_at": "2026-01-01T00:00:00Z"});
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            match sso_credential(&v) {
+                Listed::Kept(k) => k,
+                other => panic!("{other:?}"),
+            }
+        };
+        let absent = entry(json!({}));
+        assert_eq!((absent.no_expiry, absent.no_use_recorded), (None, None), "GitHub did not say");
+        let null = entry(json!({"authorized_credential_expires_at": null, "credential_accessed_at": null}));
+        assert_eq!((null.no_expiry, null.no_use_recorded), (Some(true), Some(true)));
+        let odd = entry(json!({"authorized_credential_expires_at": 5, "credential_accessed_at": false}));
+        assert_eq!((odd.no_expiry, odd.no_use_recorded), (None, None), "not a date and not null: unsaid");
+        // An SSH key has no expiry to judge, whatever GitHub sends.
+        let mut key =
+            json!({"login": "lee_fictional", "credential_id": 2, "credential_type": "SSH key", "authorized_credential_expires_at": null});
+        let Listed::Kept(k) = sso_credential(&key) else { panic!() };
+        assert_eq!(k.no_expiry, None);
+        // A hostile fingerprint is not kept; the key is still listed by its id.
+        key["fingerprint"] = json!("fp`<script>");
+        let Listed::Kept(k) = sso_credential(&key) else { panic!() };
+        assert_eq!(k.fingerprint, None);
+        for broken in [
+            json!({"credential_type": "SSH key", "credential_id": 3}),
+            json!({"credential_type": "SSH key", "login": "x"}),
+            json!({"login": "x", "credential_id": 4}),
+        ] {
+            assert_eq!(sso_credential(&broken), Listed::Unrecognised, "{broken}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_asked_for_off_enterprise_cloud() {
+        for (api, plan, want) in [
+            (DOTCOM, Some("free"), SsoSkip::Plan),
+            (DOTCOM, Some("team"), SsoSkip::Plan),
+            ("https://ghe.example.com/api/v3", Some("enterprise"), SsoSkip::Server),
+            ("https://ghe.example.com/api/v3", None, SsoSkip::Server),
+        ] {
+            let (out, gaps, paths) = sso_with(api, plan, Resp::answer(500, Value::Null, ""));
+            assert_eq!(out.skipped, Some(want), "{api} {plan:?}");
+            assert!(paths.is_empty() && gaps.is_empty(), "{api} {plan:?}: {paths:?}");
+        }
+        // An unknown plan, and GHE.com, are asked.
+        for (api, plan) in [(DOTCOM, None), (DOTCOM, Some("business_plus")), ("https://api.octocorp.ghe.com", Some("enterprise"))] {
+            let (out, _, paths) = sso_with(api, plan, Resp::answer(200, json!([]), ""));
+            assert_eq!((out.skipped, paths.len()), (None, 1), "{api} {plan:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_list_is_passed_on_as_github_said_it() {
+        let (out, gaps, _) = sso_with(DOTCOM, Some("enterprise"), Resp::answer(403, Value::Null, "Must be an organization owner"));
+        assert!(out.credentials.is_none());
+        assert_eq!(
+            gaps.iter().map(|g| (g.area.as_str(), g.status, g.message.as_str())).collect::<Vec<_>>(),
+            [(crate::checks::AREA_SSO_CREDENTIALS, 403, "Must be an organization owner")]
+        );
+    }
+
+    #[test]
+    fn a_list_that_may_be_incomplete_is_a_gap_not_a_short_list() {
+        let read = |rest: Resp| sso_with(DOTCOM, Some("enterprise"), rest);
+        // Exactly 100 with no link onward: GitHub may not have linked the next page.
+        let hundred: Vec<Value> =
+            (0..100).map(|i| json!({"login": "kai_fictional", "credential_id": i, "credential_type": "SSH key"})).collect();
+        let (out, gaps, _) = read(Resp::answer(200, Value::Array(hundred.clone()), ""));
+        assert!(out.credentials.is_none());
+        assert!(gaps[0].area == crate::checks::AREA_SSO_CREDENTIALS && gaps[0].message.contains("may continue"), "{gaps:?}");
+        let (out, gaps, _) = read(Resp::answer(200, Value::Array(hundred[..99].to_vec()), ""));
+        assert_eq!((out.credentials.map(|l| l.len()), gaps.len()), (Some(99), 0));
+        // Cut off at the list limit.
+        let mut cut = Resp::answer(200, json!([{"login": "kai_fictional", "credential_id": 1, "credential_type": "SSH key"}]), "");
+        cut.truncated = true;
+        let (out, gaps, _) = read(cut);
+        assert!(out.credentials.is_none() && gaps[0].message.contains("not read in full"), "{gaps:?}");
+        // GitHub's own answer for an organization without the list is passed on as it is.
+        for (status, message) in [(404, "Not Found"), (422, "SAML SSO is not enabled")] {
+            let (out, gaps, _) = read(Resp::answer(status, Value::Null, message));
+            assert!(out.credentials.is_none());
+            assert_eq!((gaps[0].status, gaps[0].message.as_str()), (status, message));
+        }
+    }
+
+    /// A page of identities as GitHub answers the single sign-on query. Constructed from the
+    /// public GraphQL schema; the logins are fictional. Each node also carries fields Shipshape
+    /// does not ask for (a name ID, emails, the provider's issuer), to show they are not kept.
+    fn identities(nodes: Value, next: Option<&str>) -> Resp {
+        let provider = json!({
+            "issuer": "https://idp.example/issuer-fictional",
+            "ssoUrl": "https://idp.example/sso-fictional",
+            "idpCertificate": "MIIC-fictional-certificate",
+            "externalIdentities": {
+                "pageInfo": {"hasNextPage": next.is_some(), "endCursor": next},
+                "nodes": nodes,
+            }
+        });
+        Resp::answer(200, json!({"data": {"organization": {"samlIdentityProvider": provider}}}), "")
+    }
+
+    fn identity(login: Option<&str>, saml: bool) -> Value {
+        let saml = saml.then(|| json!({"__typename": "ExternalIdentitySamlAttributes", "nameId": "secret-name-id@idp.example", "emails": [{"value": "someone@idp.example"}]}));
+        json!({"samlIdentity": saml, "user": login.map(|l| json!({"login": l}))})
+    }
+
+    #[test]
+    fn single_sign_on_keeps_only_whether_there_is_a_provider_and_who_linked() {
+        use crate::checks::{AREA_SAML, AREA_SAML_IDENTITIES};
+        // No provider at organization level.
+        let none = Resp::answer(200, json!({"data": {"organization": {"samlIdentityProvider": null}}}), "");
+        let (saml, gap) = read_saml(|_| none.clone());
+        assert_eq!(saml, Some(Saml { provider: false, linked: None }));
+        assert!(gap.is_none());
+
+        // Two pages: an identity no member has claimed, and a SCIM identity without SAML attributes.
+        let mut asked: Vec<Option<String>> = Vec::new();
+        let (saml, gap) = read_saml(|after| {
+            asked.push(after.map(str::to_string));
+            match after {
+                None => identities(json!([identity(Some("ana_fictional"), true), identity(None, true)]), Some("c1")),
+                Some(_) => identities(json!([identity(Some("ben_fictional"), false), identity(Some("cy_fictional"), true)]), None),
+            }
+        });
+        assert!(gap.is_none());
+        assert_eq!(asked, [None, Some("c1".to_string())]);
+        let saml = saml.unwrap();
+        assert_eq!(saml, Saml { provider: true, linked: Some(vec!["ana_fictional".into(), "cy_fictional".into()]) });
+        let mut snap = Snapshot { saml: Some(saml), ..Default::default() };
+        snap.ip_allow_list = ip_allow_list(
+            &json!({"data": {"organization": {"ipAllowListEnabledSetting": "ENABLED", "ipAllowListEntries": {"nodes": [{"allowListValue": "192.0.2.0/24"}]}}}}),
+        );
+        let stored = serde_json::to_string(&snap).unwrap();
+        for never in ["issuer", "idp.example", "certificate", "name-id", "nameId", "emails", "192.0.2.0", "ssoUrl"] {
+            assert!(!stored.contains(never), "{never} reached the snapshot: {stored}");
+        }
+
+        // Refused outright: not read, with a gap in the provider's area.
+        let refused = Resp::answer(422, Value::Null, "Resource not accessible by integration");
+        let (saml, gap) = read_saml(|_| refused.clone());
+        assert_eq!(saml, None);
+        assert_eq!(gap.map(|(a, r)| (a, r.status)), Some((AREA_SAML, 422)));
+
+        // Refused on a later page: the provider is known, the list is not.
+        let (saml, gap) = read_saml(|after| match after {
+            None => identities(json!([identity(Some("ana_fictional"), true)]), Some("c1")),
+            Some(_) => refused.clone(),
+        });
+        assert_eq!(saml, Some(Saml { provider: true, linked: None }));
+        assert_eq!(gap.map(|(a, r)| (a, r.status)), Some((AREA_SAML_IDENTITIES, 422)));
+    }
+
+    #[test]
+    fn identities_that_could_not_be_read_in_full_are_not_kept() {
+        use crate::checks::AREA_SAML_IDENTITIES;
+        // A cursor GitHub has already given: reading on would loop.
+        let (saml, gap) = read_saml(|_| identities(json!([identity(Some("ana_fictional"), true)]), Some("same")));
+        assert_eq!(saml, Some(Saml { provider: true, linked: None }));
+        let (area, resp) = gap.unwrap();
+        assert_eq!((area, resp.status), (AREA_SAML_IDENTITIES, 0));
+        assert!(resp.message.contains("did not advance"), "{}", resp.message);
+
+        // More identities than are read.
+        let mut pages = 0;
+        let (saml, gap) = read_saml(|_| {
+            pages += 1;
+            let nodes: Vec<Value> = (0..100).map(|i| identity(Some(&format!("u{i}_fictional")), true)).collect();
+            identities(Value::Array(nodes), Some(&format!("c{pages}")))
+        });
+        assert_eq!(pages, ALERT_LIMIT / 100);
+        assert_eq!(saml, Some(Saml { provider: true, linked: None }));
+        let (area, resp) = gap.unwrap();
+        assert_eq!((area, resp.status), (AREA_SAML_IDENTITIES, 0));
+        assert!(resp.message.contains("more than 5000"), "{}", resp.message);
+
+        // Empty pages that each say there is another, with a new cursor every time: stopped at
+        // the first, not followed until the rate limit runs out.
+        let mut pages = 0;
+        let (saml, gap) = read_saml(|_| {
+            pages += 1;
+            assert!(pages <= 20_000, "read_saml did not stop after {pages} empty pages");
+            identities(json!([]), Some(&format!("c{pages}")))
+        });
+        assert_eq!(pages, 1);
+        assert_eq!(saml, Some(Saml { provider: true, linked: None }));
+        let (area, resp) = gap.unwrap();
+        assert_eq!((area, resp.status), (AREA_SAML_IDENTITIES, 200));
+        assert!(resp.message.contains("empty page"), "{}", resp.message);
+        // Short pages with a new cursor every time: no more pages than a full list needs.
+        let mut pages = 0;
+        let (saml, gap) = read_saml(|_| {
+            pages += 1;
+            assert!(pages <= 20_000, "read_saml did not stop after {pages} short pages");
+            identities(json!([identity(Some(&format!("u{pages}_fictional")), true)]), Some(&format!("c{pages}")))
+        });
+        assert_eq!(pages, ALERT_LIMIT / 100 + 2);
+        assert_eq!(saml, Some(Saml { provider: true, linked: None }));
+        let (area, resp) = gap.unwrap();
+        assert_eq!((area, resp.status), (AREA_SAML_IDENTITIES, 0));
+        assert!(resp.message.contains("more than"), "{}", resp.message);
+
+        // An answer without its page information, or without the list.
+        let bare =
+            Resp::answer(200, json!({"data": {"organization": {"samlIdentityProvider": {"externalIdentities": {"nodes": []}}}}}), "");
+        assert_eq!(read_saml(|_| bare.clone()).0, Some(Saml { provider: true, linked: None }));
+        let no_list = Resp::answer(200, json!({"data": {"organization": {"samlIdentityProvider": {}}}}), "");
+        assert_eq!(read_saml(|_| no_list.clone()).0, Some(Saml { provider: true, linked: None }));
+    }
+
+    #[test]
+    fn ip_allow_list_and_enterprise_owners_keep_a_setting_and_a_count() {
+        let ip = |v: Value| ip_allow_list(&json!({"data": {"organization": {"ipAllowListEnabledSetting": v}}}));
+        assert_eq!(ip(json!("ENABLED")), Some(IpAllowList { enabled: true }));
+        assert_eq!(ip(json!("DISABLED")), Some(IpAllowList { enabled: false }));
+        assert_eq!(ip(json!("SOMETHING_NEW")), None, "an unknown value is not read as off");
+        assert_eq!(ip(Value::Null), None);
+        let owners = |v: Value| enterprise_owners(&json!({"data": {"organization": {"enterpriseOwners": {"totalCount": v}}}}));
+        assert_eq!(owners(json!(3)), Some(3));
+        assert_eq!(owners(json!(0)), Some(0));
+        assert_eq!(owners(json!("3")), None);
+    }
+
+    #[test]
+    fn identity_settings_are_asked_for_by_host() {
+        use crate::checks::{AREA_ENTERPRISE_OWNERS, AREA_IP_ALLOW_LIST, AREA_SAML};
+        let on_plan = |api: &str, plan: Option<&str>| {
+            let gh = GitHub::offline_at(api);
+            let c = Collector { gh: &gh, org: "acme_fictional", gaps: Mutex::new(Vec::new()) };
+            let mut snap = Snapshot::default();
+            if let Some(plan) = plan {
+                snap.org = json!({ "plan": plan });
+            }
+            org_identity(&c, &mut snap);
+            assert_eq!(gh.calls(), 0, "nothing is sent");
+            assert!(snap.saml.is_none() && snap.ip_allow_list.is_none() && snap.enterprise_owners.is_none(), "refused is unread");
+            c.gaps.into_inner().unwrap().into_iter().map(|g| g.area).collect::<Vec<_>>()
+        };
+        let areas = |api: &str| on_plan(api, None);
+        assert_eq!(areas("https://api.github.com"), [AREA_SAML, AREA_IP_ALLOW_LIST, AREA_ENTERPRISE_OWNERS]);
+        assert_eq!(on_plan("https://api.github.com", Some("enterprise")), [AREA_SAML, AREA_IP_ALLOW_LIST, AREA_ENTERPRISE_OWNERS]);
+        // Free and Team cannot have SAML single sign-on: not asked, so no Coverage row for it.
+        for plan in ["free", "team"] {
+            assert_eq!(on_plan("https://api.github.com", Some(plan)), [AREA_IP_ALLOW_LIST, AREA_ENTERPRISE_OWNERS], "{plan}");
+        }
+        // GHE.com uses Enterprise Managed Users: no organization identity provider to read.
+        assert_eq!(areas("https://api.octocorp.ghe.com"), [AREA_IP_ALLOW_LIST, AREA_ENTERPRISE_OWNERS]);
+        // GitHub Enterprise Server sets these for the whole instance.
+        assert!(areas("https://ghe.example.com/api/v3").is_empty());
+        for area in [AREA_SAML, AREA_IP_ALLOW_LIST, AREA_ENTERPRISE_OWNERS] {
+            assert!(!RETIRED_AREAS.contains(&area), "{area}");
+        }
+    }
+
+    #[test]
+    fn identity_queries_are_reads_that_ask_for_no_identity_details() {
+        for q in [SAML_QUERY, IP_ALLOW_LIST_QUERY, ENTERPRISE_OWNERS_QUERY] {
+            assert!(q.trim_start().starts_with("query"), "{q}");
+            for field in ["issuer", "ssoUrl", "idpCertificate", "nameId", "emails", "allowListValue", "attributes", "nodes { login"] {
+                assert!(!q.contains(field), "{field} is asked for in {q}");
+            }
+        }
+    }
+
     #[test]
     fn selected_actions_are_read_only_for_a_selected_policy() {
         let gh = GitHub::offline();
@@ -2140,5 +2985,342 @@ mod tests {
         for (o, n) in [("a", ".."), ("", "b"), ("a", "b c"), ("a", "b?x=1"), ("a", "b#c"), ("a\n", "b")] {
             assert!(!repo_name_ok(o, n), "{o}/{n}");
         }
+    }
+}
+
+#[cfg(test)]
+mod audit_log_tests {
+    use super::*;
+    use crate::checks::audit::{AREA_AUDIT_LOG, AUDIT_ACTIONS};
+    use std::cell::RefCell;
+
+    fn owner(login: &str, role: &str) -> Member {
+        Member { login: login.into(), html_url: format!("https://github.example/{login}"), role: role.into() }
+    }
+
+    /// An organization on Enterprise Cloud scanned by an owner, on 2026-11-01.
+    fn enterprise(plan: Option<&str>) -> Snapshot {
+        let mut org = json!({"login": "acme_fictional"});
+        if let Some(p) = plan {
+            org["plan"] = json!(p);
+        }
+        Snapshot {
+            collected_at: "2026-11-01T12:00:00Z".into(),
+            api_url: "https://api.github.com".into(),
+            org,
+            viewer: Viewer { login: "owner_fict".into(), role: Some("admin".into()), ..Default::default() },
+            members: Some(vec![owner("owner_fict", "admin"), owner("dev_fict", "member")]),
+            ..Default::default()
+        }
+    }
+
+    /// Runs the reader with `answer` for every request and returns the paths asked for and the gaps.
+    fn read(snap: &mut Snapshot, only: &[String], answer: impl Fn(&str) -> Resp) -> (Vec<String>, Vec<Gap>) {
+        let gh = GitHub::offline();
+        let c = Collector { gh: &gh, org: "acme_fictional", gaps: Mutex::new(Vec::new()) };
+        let asked = RefCell::new(Vec::new());
+        audit_log(&c, snap, only, &|_| {}, &|path: &str| {
+            asked.borrow_mut().push(path.to_string());
+            answer(path)
+        });
+        (asked.into_inner(), c.gaps.into_inner().unwrap())
+    }
+
+    /// 2026-10-20 at noon UTC, in milliseconds, as GitHub's examples give `created_at`.
+    const OCT_20_MS: i64 = 1_792_497_600_000;
+
+    /// A recorded event in the shape of GitHub's example, with the fields that must never be kept.
+    fn event(action: &str, extra: Value) -> Value {
+        let mut v = json!({
+            "@timestamp": OCT_20_MS, "created_at": OCT_20_MS, "_document_id": "doc-fict", "action": action,
+            "actor": "owner_fict", "actor_id": 1, "actor_location": {"country_name": "Fictionland"},
+            "user_agent": "agent-fict", "request_id": "req-fict", "hashed_token": "hashed-fict", "token_id": 7,
+            "token_scopes": "repo", "key": "ssh-ed25519 AAAAfictionalkey", "openssh_public_key": "ssh-ed25519 AAAAfictional",
+            "fingerprint": "SHA256:fictional", "deploy_key_fingerprint": "SHA256:deployfict", "org": "acme_fictional"
+        });
+        if let (Some(m), Some(e)) = (v.as_object_mut(), extra.as_object()) {
+            m.extend(e.clone());
+        }
+        v
+    }
+
+    /// The action a query asks for, or `actor:LOGIN` for an owner lookup.
+    fn action_of(path: &str) -> String {
+        match path.split("phrase=action%3A").nth(1) {
+            Some(phrase) => phrase.split("%20").next().unwrap().to_string(),
+            None => format!("actor:{}", path.split("phrase=actor%3A").nth(1).unwrap().split("%20").next().unwrap()),
+        }
+    }
+
+    #[test]
+    fn events_keep_four_fields_and_nothing_secret() {
+        let deploy = AUDIT_ACTIONS.iter().find(|a| a.action == "public_key.create").unwrap();
+        let v = event("public_key.create", json!({"repo": "acme_fictional/api", "title": "deploy-fict", "read_only": false}));
+        let e = audit_event(&v, deploy, "acme_fictional", "2026-10-02", "2026-11-01").unwrap();
+        assert_eq!(
+            e,
+            AuditEvent { action: "public_key.create".into(), actor: "owner_fict".into(), date: "2026-10-20".into(), target: "api".into() }
+        );
+        let stored = serde_json::to_string(&e).unwrap();
+        for never in ["AAAA", "SHA256", "Fictionland", "agent-fict", "req-fict", "hashed-fict", "token", "deploy-fict", "doc-fict"] {
+            assert!(!stored.contains(never), "{never} was kept: {stored}");
+        }
+        // A person's own SSH key has no repository and is not a deploy key.
+        assert!(audit_event(&event("public_key.create", json!({})), deploy, "acme_fictional", "2026-10-02", "2026-11-01").is_none());
+        // Another action than the one asked for, and a date outside the window, are dropped.
+        assert!(audit_event(&event("hook.create", json!({})), deploy, "acme_fictional", "2026-10-02", "2026-11-01").is_none());
+        assert!(audit_event(&v, deploy, "acme_fictional", "2026-10-21", "2026-11-01").is_none());
+        // Seconds are read as seconds.
+        let secs = event("public_key.create", json!({"repo": "acme_fictional/api", "created_at": OCT_20_MS / 1000, "@timestamp": null}));
+        assert_eq!(audit_event(&secs, deploy, "acme_fictional", "2026-10-02", "2026-11-01").unwrap().date, "2026-10-20");
+        // A time that is not one from 1970 to 9999 neither panics nor gives a date; the event
+        // stays, as GitHub's search already limited it to the window, with no date.
+        let hook = AUDIT_ACTIONS.iter().find(|a| a.action == "hook.create").unwrap();
+        for t in [json!(-1e300), json!(i64::MIN), json!(1e300), json!(u64::MAX), json!(-1), json!(f64::MAX), json!("2026-10-20")] {
+            let v = json!({"action": "hook.create", "actor": "kai_fict", "created_at": t, "repo": "acme_fictional/api"});
+            let e = audit_event(&v, hook, "acme_fictional", "2026-10-02", "2026-11-01").unwrap();
+            assert_eq!((e.date.as_str(), e.target.as_str()), ("", "api"), "{t}");
+        }
+        assert_eq!(day(i64::MIN).len(), 10, "no overflow on a day far out of range");
+    }
+
+    #[test]
+    fn actors_and_targets_from_github_are_checked() {
+        let member = AUDIT_ACTIONS.iter().find(|a| a.action == "org.update_member").unwrap();
+        let app = AUDIT_ACTIONS.iter().find(|a| a.action == "integration_installation.create").unwrap();
+        let hook = AUDIT_ACTIONS.iter().find(|a| a.action == "hook.create").unwrap();
+        let w = |v: Value, a| audit_event(&v, a, "acme_fictional", "2026-10-02", "2026-11-01").unwrap();
+        let e = w(event("org.update_member", json!({"actor": "a b", "user": "dev_fict"})), member);
+        assert_eq!((e.actor.as_str(), e.target.as_str()), (NOT_A_LOGIN, "dev_fict"));
+        let e = w(event("org.update_member", json!({"actor": "ci-bot_fict[bot]", "user": "<script>"})), member);
+        assert_eq!((e.actor.as_str(), e.target.as_str()), ("ci-bot_fict[bot]", NOT_A_LOGIN));
+        let e = w(event("integration_installation.create", json!({"integration": "", "name": "Tool`\u{202e} fict"})), app);
+        assert_eq!(e.target, "Tool   fict");
+        // An organization webhook has no repository; another owner's prefix is kept whole.
+        assert_eq!(w(event("hook.create", json!({})), hook).target, "");
+        assert_eq!(w(event("hook.create", json!({"repo": "other_fict/x"})), hook).target, "other_fict/x");
+        assert_eq!(w(event("hook.create", json!({"repo": "acme_fictional/a b"})), hook).target, "(not a repository name)");
+    }
+
+    #[test]
+    fn free_and_team_send_nothing_and_a_member_is_told_why() {
+        for plan in ["free", "team"] {
+            let mut snap = enterprise(Some(plan));
+            let (asked, gaps) = read(&mut snap, &[], |_| unreachable!());
+            assert!(asked.is_empty() && gaps.is_empty() && snap.audit_log.is_none(), "{plan}");
+        }
+        for role in ["member", "billing_manager"] {
+            let mut snap = enterprise(None);
+            snap.viewer.role = Some(role.into());
+            let (asked, gaps) = read(&mut snap, &[], |_| unreachable!());
+            assert!(asked.is_empty() && snap.audit_log.is_none(), "{role}");
+            assert_eq!(gaps.len(), 1);
+            assert_eq!((gaps[0].area.as_str(), gaps[0].status), (AREA_AUDIT_LOG, 0));
+            assert!(gaps[0].message.starts_with("Only organization owners"), "{}", gaps[0].message);
+        }
+    }
+
+    #[test]
+    fn a_refused_first_query_stops_with_one_gap() {
+        let refused = || Resp::answer(404, json!({"message": "Not Found"}), "Not Found");
+        let mut snap = enterprise(None);
+        let (asked, gaps) = read(&mut snap, &[], |_| refused());
+        assert_eq!((asked.len(), gaps.len()), (1, 1));
+        assert!(snap.audit_log.is_none());
+        assert!(
+            gaps[0].message.starts_with("The audit log API needs GitHub Enterprise Cloud and an organization owner"),
+            "{}",
+            gaps[0].message
+        );
+        assert_eq!(gaps[0].needed_scopes, "", "no scope is guessed when the plan is not known");
+        let mut snap = enterprise(Some("enterprise"));
+        let (_, gaps) = read(&mut snap, &[], |_| refused());
+        assert_eq!(gaps[0].needed_scopes, "read:audit_log");
+        assert!(crate::advice::gap_permissions(&gaps[0]).iter().flatten().any(|(k, a)| k == "organization_administration" && a == "read"));
+        // No permission is guessed while the plan is unknown: on Free or Team none would help.
+        let mut snap = enterprise(None);
+        let (_, gaps) = read(&mut snap, &[], |_| refused());
+        assert!(crate::advice::gap_permissions(&gaps[0]).is_empty(), "{gaps:?}");
+        // GitHub Enterprise Server has the API: the scope and the permission are named.
+        let mut snap = enterprise(None);
+        snap.api_url = "https://ghe.example.com/api/v3".into();
+        let (_, gaps) = read(&mut snap, &[], |_| refused());
+        assert_eq!(gaps[0].needed_scopes, "read:audit_log");
+        assert!(gaps[0].message.starts_with("Not Found Only organization owners"), "{}", gaps[0].message);
+        // A rate limit is left as GitHub said it, and is still not read.
+        let mut snap = enterprise(Some("enterprise"));
+        let (_, gaps) = read(&mut snap, &[], |_| Resp::answer(403, Value::Null, "API rate limit exceeded"));
+        assert_eq!(gaps[0].message, "API rate limit exceeded");
+        assert!(snap.audit_log.is_none());
+    }
+
+    #[test]
+    fn a_server_error_first_is_not_a_refusal() {
+        // A 502 or a network failure is about that request: it is not blamed on permissions,
+        // and the next query is sent. A refusal after it still stops the rest.
+        for (status, message) in [(502, "Bad Gateway"), (0, "connection reset")] {
+            let mut snap = enterprise(Some("enterprise"));
+            let (asked, gaps) = read(&mut snap, &[], |path| match action_of(path).as_str() {
+                "org.disable_two_factor_requirement" | "actor:owner_fict" => Resp::answer(status, Value::Null, message),
+                _ => Resp::answer(200, json!([]), ""),
+            });
+            assert_eq!(asked.len(), AUDIT_ACTIONS.len() + 1, "{status}");
+            assert_eq!(snap.audit_log.unwrap().unread, ["org.disable_two_factor_requirement"]);
+            let act = snap.owner_activity.unwrap();
+            assert_eq!((act.checked, act.unread.as_slice()), (0, ["owner_fict".to_string()].as_slice()));
+            assert_eq!(gaps.len(), 2, "{gaps:?}");
+            assert_eq!(gaps[0].message, format!("`org.disable_two_factor_requirement`: {message}"));
+            assert!(gaps.iter().all(|g| g.status == status && g.needed_scopes.is_empty() && !g.message.contains("owners can")), "{gaps:?}");
+        }
+        let mut snap = enterprise(Some("enterprise"));
+        let (asked, gaps) = read(&mut snap, &[], |path| match action_of(path).as_str() {
+            "org.disable_two_factor_requirement" => Resp::answer(503, Value::Null, "Service Unavailable"),
+            _ => Resp::answer(403, json!({"message": "Forbidden"}), "Forbidden"),
+        });
+        assert_eq!((asked.len(), gaps.len()), (2, 2));
+        assert!(snap.audit_log.is_none());
+        assert!(gaps[1].message.starts_with("Forbidden Only organization owners"), "{}", gaps[1].message);
+    }
+
+    #[test]
+    fn one_page_per_action_and_a_full_one_is_marked() {
+        let mut snap = enterprise(Some("enterprise"));
+        let (asked, gaps) = read(&mut snap, &[], |path| {
+            let action = action_of(path);
+            let n = if action == "hook.create" { 100 } else { 1 };
+            let list: Vec<Value> = (0..n).map(|_| event(&action, json!({"user": "owner_fict", "repo": "acme_fictional/api"}))).collect();
+            // Every answer links a next page; only a full one is cut off, and none is followed.
+            Resp::answer(200, Value::Array(list), "").with_next("https://api.github.com/next")
+        });
+        assert_eq!(asked.len(), AUDIT_ACTIONS.len() + 1, "one request per action and per owner, no next page");
+        assert!(
+            asked[..AUDIT_ACTIONS.len()]
+                .iter()
+                .all(|p| p.starts_with("orgs/acme_fictional/audit-log?include=web&per_page=100&phrase=action%3A")
+                    && p.ends_with("%20created%3A%3E%3D2026-10-02")),
+            "{asked:?}"
+        );
+        assert!(gaps.is_empty(), "{gaps:?}");
+        let log = snap.audit_log.unwrap();
+        assert_eq!(log.since, "2026-10-02");
+        assert_eq!(log.truncated, ["hook.create"]);
+        assert_eq!(log.events.iter().filter(|e| e.action == "hook.create").count(), 100);
+        assert!(log.events.iter().all(|e| e.date == "2026-10-20"));
+    }
+
+    #[test]
+    fn later_failures_scope_and_owner_joins() {
+        let mut snap = enterprise(Some("enterprise"));
+        let only = vec!["API".to_string()];
+        let (asked, gaps) = read(&mut snap, &only, |path| match action_of(path).as_str() {
+            "hook.create" => Resp::answer(502, Value::Null, "Bad Gateway"),
+            "org.add_member" => Resp::answer(
+                200,
+                json!([event("org.add_member", json!({"user": "owner_fict"})), event("org.add_member", json!({"user": "dev_fict"}))]),
+                "",
+            ),
+            "protected_branch.destroy" => Resp::answer(
+                200,
+                json!([
+                    event("protected_branch.destroy", json!({"repo": "acme_fictional/api"})),
+                    event("protected_branch.destroy", json!({"repo": "acme_fictional/web-app"}))
+                ]),
+                "",
+            ),
+            "repo.access" => Resp::answer(200, json!({"message": "not a list"}), ""),
+            _ => Resp::answer(200, json!([]), ""),
+        });
+        assert_eq!(asked.len(), AUDIT_ACTIONS.len() + 1);
+        let log = snap.audit_log.unwrap();
+        assert_eq!(log.unread, ["repo.access", "hook.create"]);
+        assert_eq!(gaps.len(), 2);
+        assert!(gaps.iter().any(|g| g.message == "`hook.create`: Bad Gateway" && g.status == 502), "{gaps:?}");
+        assert!(gaps.iter().any(|g| g.message.starts_with("`repo.access`: the answer was not a list") && g.status == 200), "{gaps:?}");
+        let targets: Vec<(&str, &str)> = log.events.iter().map(|e| (e.action.as_str(), e.target.as_str())).collect();
+        // Only joins by people who are owners now, and only the scoped repository.
+        assert_eq!(targets, [("org.add_member", "owner_fict"), ("protected_branch.destroy", "api")]);
+
+        // Without the owner list, joins are not judged, and not asked for.
+        let mut snap = enterprise(Some("enterprise"));
+        snap.members = None;
+        let (asked, gaps) = read(&mut snap, &[], |_| Resp::answer(200, json!([]), ""));
+        assert_eq!(asked.len(), AUDIT_ACTIONS.len() - 1);
+        assert_eq!(snap.audit_log.unwrap().unread, ["org.add_member"]);
+        assert!(snap.owner_activity.is_none(), "no owner list, no owner lookups");
+        assert_eq!((gaps.len(), gaps[0].area.as_str(), gaps[0].status), (1, crate::checks::audit::AREA_OWNER_ACTIVITY, 0));
+        // A rate limit then does not count the join it would have skipped as held back.
+        let mut snap = enterprise(Some("enterprise"));
+        snap.members = None;
+        let (_, gaps) = read(&mut snap, &[], |path| match action_of(path).as_str() {
+            "org.disable_two_factor_requirement" => Resp::answer(200, json!([]), ""),
+            _ => Resp::answer(403, Value::Null, "API rate limit exceeded"),
+        });
+        assert!(gaps[0].message.starts_with("`org.update_member` and the 22 kinds of change after it"), "{}", gaps[0].message);
+
+        // A rate limit part way through stops the rest, with one row for them.
+        let mut snap = enterprise(Some("enterprise"));
+        let (asked, gaps) = read(&mut snap, &[], |path| match action_of(path).as_str() {
+            "org.disable_two_factor_requirement" => Resp::answer(200, json!([]), ""),
+            _ => Resp::answer(403, Value::Null, "API rate limit exceeded until 12:00 UTC (request not sent)"),
+        });
+        // The owner lookup after it is held back by the same limit.
+        assert_eq!((asked.len(), gaps.len()), (3, 2));
+        assert_eq!(snap.audit_log.unwrap().unread.len(), AUDIT_ACTIONS.len() - 1);
+        assert!(snap.owner_activity.is_none());
+        assert!(
+            gaps[0].message.starts_with("`org.update_member` and the 23 kinds of change after it: API rate limit"),
+            "{}",
+            gaps[0].message
+        );
+    }
+
+    #[test]
+    fn owners_are_looked_up_one_event_each_up_to_the_limit() {
+        use crate::checks::audit::{AREA_OWNER_ACTIVITY, OWNER_LIMIT};
+        let mut snap = enterprise(Some("enterprise"));
+        let mut members: Vec<Member> = (0..OWNER_LIMIT + 2).map(|i| owner(&format!("own{i}_fict"), "admin")).collect();
+        members.insert(1, owner("a b", "admin"));
+        members.push(owner("dev_fict", "member"));
+        snap.members = Some(members);
+        let (asked, gaps) = read(&mut snap, &[], |path| match action_of(path).as_str() {
+            "actor:own0_fict" => Resp::answer(200, json!([event("git.clone", json!({"actor": "own0_fict"}))]), ""),
+            "actor:own3_fict" => Resp::answer(502, Value::Null, "Bad Gateway"),
+            _ => Resp::answer(200, json!([]), ""),
+        });
+        let lookups: Vec<&String> = asked.iter().filter(|p| p.contains("phrase=actor%3A")).collect();
+        assert_eq!(lookups.len(), OWNER_LIMIT);
+        assert_eq!(
+            lookups[0],
+            "orgs/acme_fictional/audit-log?include=all&per_page=1&phrase=actor%3Aown0_fict%20created%3A%3E%3D2026-08-03"
+        );
+        let act = snap.owner_activity.unwrap();
+        assert_eq!(act.since, "2026-08-03");
+        assert_eq!(act.checked, OWNER_LIMIT - 1);
+        assert_eq!(act.inactive.len(), OWNER_LIMIT - 2, "own0 is active and own3 was not read");
+        assert!(!act.inactive.iter().any(|l| l == "own0_fict" || l == "own3_fict" || l == "dev_fict"));
+        assert_eq!(act.unread, ["a b", "own3_fict", "own25_fict", "own26_fict"]);
+        let owner_gaps: Vec<&str> = gaps.iter().filter(|g| g.area == AREA_OWNER_ACTIVITY).map(|g| g.message.as_str()).collect();
+        assert_eq!(
+            owner_gaps,
+            [
+                "`own3_fict`: Bad Gateway",
+                "2 of the 28 owners were not looked up: Shipshape looks up at most 25 in a scan.",
+                "1 of the 28 owners was not looked up: their login does not have a shape Shipshape puts in an audit log search.",
+            ]
+        );
+
+        // A refused first lookup stops the rest, with one row.
+        let mut snap = enterprise(Some("enterprise"));
+        let (asked, gaps) = read(&mut snap, &[], |path| {
+            if path.contains("actor%3A") {
+                Resp::answer(403, json!({"message": "Forbidden"}), "Forbidden")
+            } else {
+                Resp::answer(200, json!([]), "")
+            }
+        });
+        assert_eq!(asked.len(), AUDIT_ACTIONS.len() + 1);
+        assert!(snap.audit_log.is_some() && snap.owner_activity.is_none());
+        assert_eq!(gaps.len(), 1);
+        assert_eq!((gaps[0].area.as_str(), gaps[0].needed_scopes.as_str()), (AREA_OWNER_ACTIVITY, "read:audit_log"));
     }
 }
