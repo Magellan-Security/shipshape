@@ -196,6 +196,12 @@ fn gap_hint(gap: &Gap, snap: &Snapshot) -> String {
     if message.contains("rate limit") {
         return "GitHub rate-limited the scan. Wait and run it again, or narrow it with <code>--repo</code>.".into();
     }
+    if message.contains("ip allow list") {
+        return "The organization's IP allow list does not include the address this scan ran from. Run it from an allowed address; the token is not the problem.".into();
+    }
+    if let Some(text) = identity_hint(gap) {
+        return text.into();
+    }
     if gap.area == crate::checks::AREA_ACTION_TAGS && gap.status == 0 && message.contains("more than") {
         return "The action has more tags than Shipshape reads, so running the scan again will not help. Find the release that the pinned commit or short tag points at on the action's tags page and compare it with the advisory by hand.".into();
     }
@@ -223,7 +229,7 @@ fn gap_hint(gap: &Gap, snap: &Snapshot) -> String {
     if gap.status == 200 {
         return "Nothing to change on the token; review these files by hand.".into();
     }
-    if message.contains("saml") {
+    if advice::sso_unauthorized(&message) {
         return "Authorize the token for the organization's single sign-on, then run the scan again.".into();
     }
     let Some(has) = advice::classic_scopes(snap) else {
@@ -266,6 +272,28 @@ fn gap_hint(gap: &Gap, snap: &Snapshot) -> String {
         };
     }
     "Run the scan again; this looks like a temporary failure.".into()
+}
+
+/// What to do about a gap in single sign-on, the IP allow list or the enterprise owners when
+/// GitHub answered (a GraphQL error, an answer without the field, a list cut off) rather than
+/// refusing the request; None for other gaps.
+fn identity_hint(gap: &Gap) -> Option<&'static str> {
+    use crate::checks::{AREA_ENTERPRISE_OWNERS, AREA_IP_ALLOW_LIST, AREA_SAML, AREA_SAML_IDENTITIES};
+    let answered = matches!(gap.status, 0 | 200 | 422);
+    let area = gap.area.as_str();
+    if !answered || ![AREA_SAML, AREA_SAML_IDENTITIES, AREA_IP_ALLOW_LIST, AREA_ENTERPRISE_OWNERS].contains(&area) {
+        return None;
+    }
+    if area == AREA_SAML_IDENTITIES && gap.status == 0 && gap.message.contains("more than") {
+        return Some("The organization has more linked identities than Shipshape reads, so running the scan again will not help. Organization → People → a member → SAML identity linked shows each member's identity.");
+    }
+    if area == AREA_SAML || area == AREA_SAML_IDENTITIES {
+        return Some("Run the scan as an organization owner with a classic token that has <code>read:org</code>, or as a GitHub App with Members (organization): read; GitHub does not document whether a fine-grained token is shown it. If single sign-on is set on the enterprise account, nothing on the token will show it; check Organization settings → Authentication security by hand.");
+    }
+    if area == AREA_IP_ALLOW_LIST {
+        return Some("GitHub does not document who can read this, so no change to the token is known to help. Check Organization settings → Authentication security by hand.");
+    }
+    Some("GitHub does not document who can read this, so no change to the token is known to help. Shipshape only uses it to tell whether the organization belongs to an enterprise account.")
 }
 
 fn product_use(name: &str, used: Option<&crate::model::ProductUse>) -> String {
@@ -1601,6 +1629,9 @@ struct GapGroup<'a> {
 /// whose Coverage row says there is nothing to change on the token, and for rate limits.
 fn token_gap(gap: &Gap, snap: &Snapshot) -> bool {
     let hint = gap_hint(gap, snap);
+    if hint.starts_with("GitHub does not document who can read this") || hint.starts_with("The organization's IP allow list") {
+        return false;
+    }
     !hint.starts_with("Nothing to change on the token") && !hint.starts_with("GitHub rate-limited")
 }
 
@@ -1656,6 +1687,48 @@ fn token_card(h: &mut String, snap: &Snapshot) {
     );
 }
 
+/// The Coverage line for single sign-on. Plain text; the caller escapes it.
+fn sso_line(snap: &Snapshot) -> String {
+    use crate::checks::{host, Host};
+    match host(snap) {
+        Host::GheCom => return "not applicable (GHE.com uses Enterprise Managed Users)".into(),
+        Host::Server => return "not applicable (set for the whole GitHub Enterprise Server instance)".into(),
+        Host::DotCom => {}
+    }
+    let plan_lacks = matches!(snap.org.get("plan").and_then(|v| v.as_str()), Some("free" | "team"));
+    match &snap.saml {
+        None => "not read".into(),
+        Some(s) if !s.provider && plan_lacks => "needs GitHub Enterprise Cloud".into(),
+        Some(s) if !s.provider => "none shown at organization level (enterprise SAML and Enterprise Managed Users are not visible)".into(),
+        Some(s) => {
+            let members = snap.members.as_ref().filter(|_| snap.viewer.role.is_some());
+            match (&s.linked, members) {
+                (Some(linked), Some(members)) => {
+                    let n = members.iter().filter(|m| linked.iter().any(|l| l.eq_ignore_ascii_case(&m.login))).count();
+                    format!(
+                        "organization identity provider; {n} of {} linked (whether it is required is not shown by GitHub's API)",
+                        plural(members.len(), "member", "members")
+                    )
+                }
+                _ => "organization identity provider; which members have linked to it was not read".into(),
+            }
+        }
+    }
+}
+
+/// The Coverage line for the IP allow list. Plain text; the caller escapes it.
+fn ip_allow_line(snap: &Snapshot) -> String {
+    use crate::checks::{host, Host};
+    let plan_lacks = matches!(snap.org.get("plan").and_then(|v| v.as_str()), Some("free" | "team"));
+    match (&snap.ip_allow_list, host(snap)) {
+        (_, Host::Server) => "not read on GitHub Enterprise Server".into(),
+        (None, _) => "not read".into(),
+        (Some(ip), _) if ip.enabled => "on at organization level".into(),
+        (Some(_), Host::DotCom) if plan_lacks => "GitHub Enterprise Cloud only".into(),
+        (Some(_), _) => "off at organization level (an enterprise list or an identity provider's list is not visible)".into(),
+    }
+}
+
 /// What the demo report says instead of a change to the token.
 const DEMO_HINT: &str = "Nothing to change: this is the fictional demo organization. On a real organization, this column says which scope or permission to add, if any.";
 
@@ -1675,6 +1748,8 @@ fn coverage(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, inspect
 <dt>Token scopes</dt><dd>{scopes}</dd>
 <dt>Plan</dt><dd>{plan}</dd>
 <dt>Paid security features</dt><dd>{paid_secret}<br>{paid_code}</dd>
+<dt>Single sign-on</dt><dd>{sso}</dd>
+<dt>IP allow list</dt><dd>{ip}</dd>{enterprise}
 <dt>Repositories</dt><dd>{inspected} inspected of {total}{skipped}</dd>
 <dt>Collected</dt><dd>{when}{calls}</dd>
 <dt>API</dt><dd><code>{api}</code>, read-only requests</dd>
@@ -1690,6 +1765,13 @@ fn coverage(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, inspect
         },
         paid_secret = product_use("Secret Protection", snap.secret_protection.as_ref()),
         paid_code = product_use("Code Security", snap.code_security.as_ref()),
+        sso = esc(&sso_line(snap)),
+        ip = esc(&ip_allow_line(snap)),
+        enterprise = if snap.in_enterprise() {
+            "\n<dt>Enterprise</dt><dd>part of an enterprise account (its settings are shown only to enterprise owners)</dd>"
+        } else {
+            ""
+        },
         total = snap.repos.len(),
         skipped = if !snap.scoped_to.is_empty() {
             " (limited with --repo; the others are listed but not inspected)"
@@ -1762,7 +1844,9 @@ fn coverage(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, inspect
 
     h.push_str(
         r###"<div class="card"><h3>Not covered by Shipshape</h3><ul class="plain">
-<li>OAuth app access policy, SAML single sign-on and enterprise-level settings. Shipshape does not read them.</li>
+<li>OAuth app access restrictions. GitHub's API does not show this setting. On GitHub Enterprise Cloud the audit log records when it changes, but only within its retention period. Check Organization settings → Third-party Access → OAuth app policy by hand. New organizations have it on by default.</li>
+<li>Whether SAML single sign-on is required. GitHub's API shows whether the organization has its own identity provider and which members have linked to it, not the requirement itself. Shipshape lists members without a linked identity (IAM-011). SAML set on an enterprise account and Enterprise Managed Users are not visible to an organization's token.</li>
+<li>Enterprise policies. GitHub shows enterprise settings only to enterprise owners. Where an enterprise setting appears in the organization's own data (inherited runner groups, enterprise organization roles, enterprise rulesets), Shipshape reads it there. An enterprise IP allow list or an identity provider's allow list is not visible.</li>
 <li>The audit log, and therefore dormant members and unusual activity.</li>
 <li>Personal access tokens and SSH keys that members have authorized.</li>
 <li>The contents of your code. Shipshape reads settings and workflow files; it does not scan source for secrets or vulnerabilities. It reports whether GitHub's scanners are on and what they have found.</li>
@@ -1777,6 +1861,131 @@ fn coverage(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, inspect
 mod tests {
     use super::*;
     use crate::baseline;
+
+    #[test]
+    fn identity_gaps_get_their_own_advice_never_a_temporary_failure() {
+        use crate::checks::{AREA_ENTERPRISE_OWNERS, AREA_IP_ALLOW_LIST, AREA_SAML, AREA_SAML_IDENTITIES};
+        let with = |scopes: Option<&str>| Snapshot {
+            viewer: crate::model::Viewer { scopes: scopes.map(str::to_string), role: Some("admin".into()), ..Default::default() },
+            ..Default::default()
+        };
+        for scopes in [None, Some("read:org, repo")] {
+            for area in [AREA_SAML, AREA_SAML_IDENTITIES, AREA_IP_ALLOW_LIST, AREA_ENTERPRISE_OWNERS] {
+                for status in [200, 422] {
+                    // GitHub's error names the field it refused; it is not a single sign-on authorization problem.
+                    let gap = Gap {
+                        area: area.into(),
+                        status,
+                        message: "Resource not accessible by integration: 'samlIdentityProvider'".into(),
+                        ..Default::default()
+                    };
+                    let hint = gap_hint(&gap, &with(scopes));
+                    assert!(!hint.contains("temporary failure") && !hint.contains("Authorize the token"), "{area} {status}: {hint}");
+                    assert!(hint.contains("by hand") || hint.contains("enterprise account"), "{area} {status}: {hint}");
+                    assert!(!hint.contains("admin:org"), "{area}: admin:org is not known to help");
+                }
+            }
+        }
+        let saml = Gap { area: AREA_SAML.into(), status: 422, ..Default::default() };
+        assert!(gap_hint(&saml, &with(None)).contains("<code>read:org</code>"));
+        let cut = Gap {
+            area: AREA_SAML_IDENTITIES.into(),
+            status: 0,
+            message: "more than 5000 identities; the list was not read in full".into(),
+            ..Default::default()
+        };
+        assert!(gap_hint(&cut, &with(None)).contains("SAML identity linked"));
+        // Nothing on the token is known to help these two, so the banner does not blame it.
+        for area in [AREA_IP_ALLOW_LIST, AREA_ENTERPRISE_OWNERS] {
+            assert!(!token_gap(&Gap { area: area.into(), status: 422, ..Default::default() }, &with(None)), "{area}");
+        }
+        // The SSO authorization message still gets its advice, whatever the area.
+        let sso = Gap {
+            area: "Organization webhooks".into(),
+            status: 403,
+            message: "Resource protected by organization SAML enforcement. You must grant your Personal Access token access to this organization.".into(),
+            ..Default::default()
+        };
+        assert!(gap_hint(&sso, &with(Some("read:org"))).starts_with("Authorize the token"));
+        assert!(!advice::is_refusal(&sso));
+    }
+
+    #[test]
+    fn an_ip_allow_list_refusal_is_not_blamed_on_the_token() {
+        // Constructed: the wording GitHub uses for this 403 is not in its documentation, so the
+        // match is on "IP allow list" alone.
+        let gap = Gap {
+            area: "Organization webhooks".into(),
+            status: 403,
+            message: "Although you appear to have the correct authorization credentials, the `acme_fictional` organization has an IP allow list enabled, and your IP address is not permitted to access this resource.".into(),
+            needed_permissions: "organization_hooks=read".into(),
+            ..Default::default()
+        };
+        assert!(!advice::is_refusal(&gap));
+        assert!(advice::gap_permissions(&gap).is_empty());
+        let snap = Snapshot { viewer: crate::model::Viewer { role: Some("admin".into()), ..Default::default() }, ..Default::default() };
+        assert!(gap_hint(&gap, &snap).contains("not include the address this scan ran from"));
+        assert!(!token_gap(&gap, &snap));
+    }
+
+    #[test]
+    fn coverage_lines_for_single_sign_on_and_the_ip_allow_list() {
+        use crate::model::{IpAllowList, Saml};
+        let mut snap = crate::demo::snapshot();
+        assert_eq!(sso_line(&snap), "needs GitHub Enterprise Cloud");
+        assert_eq!(ip_allow_line(&snap), "GitHub Enterprise Cloud only");
+        snap.org["plan"] = serde_json::json!("enterprise");
+        assert!(sso_line(&snap).starts_with("none shown at organization level"));
+        assert!(ip_allow_line(&snap).starts_with("off at organization level"));
+        snap.saml = Some(Saml { provider: true, linked: Some(vec!["robin_fictional".into(), "noor_fictional".into()]) });
+        snap.ip_allow_list = Some(IpAllowList { enabled: true });
+        assert_eq!(
+            sso_line(&snap),
+            "organization identity provider; 2 of 5 members linked (whether it is required is not shown by GitHub's API)"
+        );
+        assert_eq!(ip_allow_line(&snap), "on at organization level");
+        snap.saml.as_mut().unwrap().linked = None;
+        assert!(sso_line(&snap).contains("was not read"));
+        snap.saml = None;
+        snap.ip_allow_list = None;
+        assert_eq!((sso_line(&snap), ip_allow_line(&snap)), ("not read".to_string(), "not read".to_string()));
+        snap.api_url = "https://ghe.example.com/api/v3".into();
+        assert!(sso_line(&snap).starts_with("not applicable"));
+        snap.api_url = "https://api.octocorp.ghe.com".into();
+        assert!(sso_line(&snap).contains("GHE.com"));
+
+        // The rows are in the report, and the enterprise row only with a positive sign.
+        let mut snap = crate::demo::snapshot();
+        let html = render(&snap, &crate::checks::run(&snap), &Meta::default());
+        assert!(html.contains("<dt>Single sign-on</dt><dd>needs GitHub Enterprise Cloud</dd>"));
+        assert!(html.contains("<dt>IP allow list</dt><dd>GitHub Enterprise Cloud only</dd>"));
+        assert!(!html.contains("<dt>Enterprise</dt>"));
+        snap.enterprise_owners = Some(1);
+        let html = render(&snap, &crate::checks::run(&snap), &Meta::default());
+        assert!(html.contains("<dt>Enterprise</dt><dd>part of an enterprise account"));
+        // What is not read says why, in the card and the README alike.
+        for text in [html.as_str(), include_str!("../README.md")] {
+            assert!(text.contains("OAuth app access restrictions. GitHub's API does not show this setting."));
+            assert!(text.contains("Whether SAML single sign-on is required."));
+            assert!(text.contains("Enterprise policies. GitHub shows enterprise settings only to enterprise owners."));
+            assert!(!text.contains("Shipshape does not read them"));
+        }
+    }
+
+    #[test]
+    fn unlinked_members_with_hostile_logins_stay_escaped() {
+        use crate::model::Saml;
+        let mut snap = crate::demo::snapshot();
+        snap.org["plan"] = serde_json::json!("enterprise");
+        snap.members.as_mut().unwrap()[4].login = "<img src=x onerror=alert(1)>".into();
+        snap.saml = Some(Saml { provider: true, linked: Some(vec!["robin_fictional".into()]) });
+        let audit = crate::checks::run(&snap);
+        let f = audit.findings.iter().find(|f| f.id == "IAM-011").unwrap();
+        assert_eq!(f.status, Status::Fail);
+        let html = render(&snap, &audit, &Meta::default());
+        assert!(!html.contains("<img src=x"));
+        assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
+    }
 
     #[test]
     fn scope_advice_fits_the_token() {

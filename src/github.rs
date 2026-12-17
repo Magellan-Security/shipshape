@@ -332,6 +332,13 @@ pub fn is_dotcom(api_url: &str) -> bool {
     api_host(api_url) == "api.github.com"
 }
 
+/// Whether this API root is a GHE.com (data residency) tenant's, `api.octocorp.ghe.com`. Every
+/// enterprise there uses Enterprise Managed Users.
+pub fn is_ghe_com(api_url: &str) -> bool {
+    let host = api_host(api_url).to_ascii_lowercase();
+    host.starts_with("api.") && host.ends_with(".ghe.com")
+}
+
 /// Where [`discover_token`] looks for a token for this API root, in words for the
 /// no-token and 401 messages.
 pub fn token_sources(api_url: &str) -> String {
@@ -399,7 +406,13 @@ impl GitHub {
     /// call is refused. For tests of what the collector asks for.
     #[cfg(test)]
     pub(crate) fn offline() -> Self {
-        let gh = GitHub::new("t".into(), "https://api.github.com").unwrap().quiet(true);
+        Self::offline_at("https://api.github.com")
+    }
+
+    /// The same, for another API root.
+    #[cfg(test)]
+    pub(crate) fn offline_at(api_url: &str) -> Self {
+        let gh = GitHub::new("t".into(), api_url).unwrap().quiet(true);
         gh.rest_exhausted_until.store(u64::MAX, Ordering::Relaxed);
         gh.graphql_exhausted_until.store(u64::MAX, Ordering::Relaxed);
         gh
@@ -945,6 +958,10 @@ mod token_tests {
             assert!(token_sources(url).contains("GH_TOKEN or GITHUB_TOKEN"), "{url}");
         }
         assert!(!is_dotcom("https://ghe.example.com/api/v3"));
+        assert!(super::is_ghe_com("https://api.octocorp.ghe.com") && super::is_ghe_com("https://API.Octocorp.GHE.com/"));
+        for other in ["https://api.github.com", "https://ghe.example.com/api/v3", "https://api.octocorp.ghe.com.evil.example"] {
+            assert!(!super::is_ghe_com(other), "{other}");
+        }
         assert!(!is_dotcom("https://api.github.com.evil.example/api/v3"));
     }
 
