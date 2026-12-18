@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::dates;
 use crate::lockfile::{Lock, Locked};
 use crate::model::{Gap, Repo, Snapshot, WorkflowFile};
-use crate::workflows::{analyze, analyze_with, calls_local_workflow, json_style, Analysis};
+use crate::workflows::{analyze_read, calls_local_workflow, Analysis, Reading, Unread};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -271,27 +271,33 @@ pub struct Ctx<'a> {
     pub today: i64,
     pub org_login: String,
     analyses: HashMap<String, Vec<(String, Analysis)>>,
+    /// How each workflow file of those repositories was read, in the same order.
+    readings: HashMap<String, Vec<Reading>>,
     /// The advisories and action repositories, looked up by name.
     pub supply: crate::actions_supply::Supply<'a>,
 }
 
 impl<'a> Ctx<'a> {
     pub fn new(snap: &'a Snapshot) -> Self {
-        let analyses = snap
-            .repos
-            .iter()
-            // A JSON-style workflow cannot be read line by line: leave the
-            // repository's workflows unassessed rather than misread one.
-            .filter(|r| r.workflows.iter().flatten().all(|f| !json_style(&f.text)))
-            .filter_map(|r| {
-                r.workflows.as_ref().map(|w| (r.name.clone(), w.iter().map(|f| (f.path.clone(), analyze_file(r, f))).collect()))
-            })
-            .collect();
+        let (mut analyses, mut readings) = (HashMap::new(), HashMap::new());
+        for r in &snap.repos {
+            let Some(files) = &r.workflows else { continue };
+            // Each file is parsed once. One that is not assessed (over the parser's limits, or
+            // JSON it does not accept) leaves the repository's workflows unassessed rather than
+            // half read: see `derived_gaps`.
+            let read: Vec<Reading> = files.iter().map(|f| crate::workflows::read(&f.text)).collect();
+            let Some(done) = files.iter().zip(&read).map(|(f, rd)| analyze_file(r, f, rd).map(|a| (f.path.clone(), a))).collect() else {
+                continue;
+            };
+            analyses.insert(r.name.clone(), done);
+            readings.insert(r.name.clone(), read);
+        }
         Ctx {
             snap,
             today: dates::parse_days(&snap.collected_at).unwrap_or_else(|| dates::now_secs() / 86_400),
             org_login: snap.org.get("login").and_then(|v| v.as_str()).unwrap_or("").to_string(),
             analyses,
+            readings,
             supply: crate::actions_supply::Supply::new(snap),
         }
     }
@@ -299,6 +305,12 @@ impl<'a> Ctx<'a> {
     /// Workflow analyses for a repository; None when its files could not be read.
     pub fn workflows(&self, repo: &Repo) -> Option<&Vec<(String, Analysis)>> {
         self.analyses.get(&repo.name)
+    }
+
+    /// How each workflow file of a repository was read, in the order of its files; None when its
+    /// workflows are not analysed.
+    pub fn readings(&self, repo: &Repo) -> Option<&Vec<Reading>> {
+        self.readings.get(&repo.name)
     }
 
     /// The organization's GitHub plan (`free`, `team`, `enterprise`), when GitHub returned it.
@@ -495,6 +507,7 @@ pub(crate) const OLDER_SHIPSHAPE: &str = "most likely written by an older versio
 
 /// Coverage areas, named as the collector names them, for data an older snapshot may lack.
 pub(crate) const AREA_RENOVATE: &str = "Renovate configuration";
+pub(crate) const AREA_WORKFLOW_FILES: &str = "Workflow files";
 pub(crate) const AREA_FORK_PRIVATE: &str = "Fork pull request settings";
 pub(crate) const AREA_FORK_APPROVAL: &str = "Fork pull request approval policy";
 pub(crate) const AREA_BYPASS: &str = "Ruleset bypass lists";
@@ -816,7 +829,8 @@ pub(crate) fn failing_repo_unread_demo() -> Snapshot {
 
 /// A workflow's analysis, with `actions/checkout` judged by the commit the repository's
 /// workflow dependency lockfile makes it run, where it locks it.
-fn analyze_file(r: &Repo, f: &WorkflowFile) -> Analysis {
+fn analyze_file(r: &Repo, f: &WorkflowFile, reading: &Reading) -> Option<Analysis> {
+    let analyze_with = |checkout: &dyn Fn(&str) -> Option<String>| analyze_read(&f.text, reading, checkout);
     match Lock::of(r) {
         // Not onboarded itself, but called by a workflow that is: GitHub does not document which
         // commits it then runs, so no release of actions/checkout is counted on.
@@ -824,14 +838,14 @@ fn analyze_file(r: &Repo, f: &WorkflowFile) -> Analysis {
             if !lock.workflows.contains_key(&f.path)
                 && r.workflows.iter().flatten().any(|w| lock.workflows.contains_key(&w.path) && calls_local_workflow(&w.text, &f.path)) =>
         {
-            analyze_with(&f.text, &|_| None)
+            analyze_with(&|_| None)
         }
-        Lock::Read(lock) => analyze_with(&f.text, &|reference| match lock.lookup(&f.path, "actions/checkout", reference) {
+        Lock::Read(lock) => analyze_with(&|reference| match lock.lookup(&f.path, "actions/checkout", reference) {
             Locked::NotOnboarded => Some(reference.to_string()),
             Locked::Commit(commit) => Some(commit.to_string()),
             Locked::Missing => None,
         }),
-        Lock::Absent | Lock::Unknown => analyze(&f.text),
+        Lock::Absent | Lock::Unknown => analyze_with(&|reference| Some(reference.to_string())),
     }
 }
 
@@ -842,9 +856,8 @@ pub(crate) fn lockfile_unread(why: &str) -> String {
     )
 }
 
-/// Gaps the checks will run into that the snapshot does not record: a snapshot
-/// from `report` may hold JSON-style workflow files or come from an older
-/// Shipshape, and a fine-grained token can be shown fewer private repositories
+/// Gaps the checks will run into that the snapshot does not record: workflow files the YAML
+/// parser does not accept or limits, a snapshot from an older Shipshape, and a fine-grained token can be shown fewer private repositories
 /// than the organization has, or not be told how many there are.
 pub fn derived_gaps(snap: &Snapshot) -> Vec<Gap> {
     let has_gap = |area: &str, repo: &str| snap.gaps.iter().any(|g| g.area == area && g.repo == repo);
@@ -863,18 +876,33 @@ pub fn derived_gaps(snap: &Snapshot) -> Vec<Gap> {
     out.extend(org_not_in_snapshot(snap).into_iter().filter(|a| !has_gap(a, "")).map(|a| missing(a, "")));
     for r in snap.repos.iter().filter(|r| r.active()) {
         let Some(files) = &r.workflows else { continue };
-        let n = files.iter().filter(|f| json_style(&f.text)).count();
-        if n > 0 && !has_gap("Workflow files", &r.name) {
-            out.push(Gap {
-                area: "Workflow files".into(),
-                repo: r.name.clone(),
-                status: 200,
-                message: format!(
-                    "{n} workflow file(s) were too large, not text or written as JSON, so this repository's workflows were not analysed."
-                ),
-                needed_scopes: String::new(),
-                ..Default::default()
-            });
+        if has_gap(AREA_WORKFLOW_FILES, &r.name) {
+            continue;
+        }
+        let read: Vec<(&str, Reading)> = files.iter().map(|f| (f.path.as_str(), crate::workflows::read(&f.text))).collect();
+        let count = |u: Unread| read.iter().filter(|(_, rd)| matches!(rd, Reading::Unread(x) if *x == u)).count();
+        let (limits, json) = (count(Unread::Limits), count(Unread::Json));
+        let lines: Vec<&str> = read.iter().filter(|(_, rd)| matches!(rd, Reading::Lines)).map(|(p, _)| *p).collect();
+        let gap = |message: String| Gap {
+            area: AREA_WORKFLOW_FILES.into(),
+            repo: r.name.clone(),
+            status: 200,
+            message,
+            needed_scopes: String::new(),
+            ..Default::default()
+        };
+        if limits > 0 {
+            out.push(gap(format!("{limits} workflow file(s) were too large, too deeply nested or expanded too far through aliases to read safely, so this repository's workflows were not analysed.")));
+        }
+        if json > 0 {
+            out.push(gap(format!("{json} workflow file(s) are written as JSON in a form Shipshape's parser does not accept, so this repository's workflows were not analysed.")));
+        }
+        if limits == 0 && json == 0 && !lines.is_empty() {
+            out.push(gap(format!(
+                "{} workflow file(s) are not YAML that Shipshape's parser accepts. GitHub refuses a workflow it cannot parse, but parsers can differ, so they were read line by line, where unusual formatting can hide a pattern: {}.",
+                lines.len(),
+                lines.join(", ")
+            )));
         }
     }
     // SEC-012 is unknown where push protection is on and GitHub left the setting out. No call
@@ -1579,11 +1607,14 @@ mod tests {
         assert_eq!(score(&a.findings).0, Some(99));
     }
 
+    /// A JSON-style workflow the parser refuses (a key defined twice). JSON it accepts is read.
     fn infra_with_json_workflow() -> Snapshot {
         let mut snap = crate::demo::snapshot();
         assert_eq!(snap.repos[2].name, "infra");
-        snap.repos[2].workflows =
-            Some(vec![crate::model::WorkflowFile { path: ".github/workflows/x.yml".into(), text: "{\"on\":\"push\"}".into() }]);
+        snap.repos[2].workflows = Some(vec![crate::model::WorkflowFile {
+            path: ".github/workflows/x.yml".into(),
+            text: "{\"on\":\"push\",\"on\":\"push\"}".into(),
+        }]);
         snap
     }
 
@@ -1596,7 +1627,7 @@ mod tests {
         assert_eq!((g.area.as_str(), g.repo.as_str(), g.status), ("Workflow files", "infra", 200));
         assert_eq!(
             g.message,
-            "1 workflow file(s) were too large, not text or written as JSON, so this repository's workflows were not analysed."
+            "1 workflow file(s) are written as JSON in a form Shipshape's parser does not accept, so this repository's workflows were not analysed."
         );
         assert!(g.needed_scopes.is_empty());
 
@@ -1630,6 +1661,48 @@ mod tests {
         let mut shallow = snap.clone();
         shallow.repos[2].deep = false;
         assert!(derived_gaps(&shallow).is_empty());
+    }
+
+    #[test]
+    fn workflow_files_the_parser_refuses_or_limits() {
+        use crate::model::WorkflowFile;
+        let file = |path: &str, text: String| WorkflowFile { path: path.into(), text };
+        let infra = |snap: &Snapshot| snap.repos.iter().find(|r| r.name == "infra").unwrap().clone();
+
+        // Over a limit: the repository's workflows are not analysed, and checks that read them
+        // are unknown for it, never clear.
+        let mut snap = crate::demo::snapshot();
+        let big = format!("on: push\nx: '{}'\n", "a".repeat(crate::yaml::MAX_BYTES));
+        snap.repos[2].workflows.as_mut().unwrap().push(file(".github/workflows/big.yml", big));
+        assert!(Ctx::new(&snap).workflows(&infra(&snap)).is_none());
+        let gaps = derived_gaps(&snap);
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert_eq!(gaps[0].message, "1 workflow file(s) were too large, too deeply nested or expanded too far through aliases to read safely, so this repository's workflows were not analysed.");
+        let act004 = run(&snap).findings.into_iter().find(|f| f.id == "ACT-004").unwrap();
+        assert!(act004.unread.contains(&"infra".to_string()), "{:?}", act004.unread);
+
+        // Refused, not JSON: read line by line, its findings count, and Coverage names the file.
+        let mut snap = crate::demo::snapshot();
+        let hostile = ".github/workflows/<b>x</b>.yml";
+        let twice = "on: push\npermissions: read-all\npermissions: write-all\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make\n";
+        snap.repos[2].workflows.as_mut().unwrap().push(file(hostile, twice.into()));
+        let ctx = Ctx::new(&snap);
+        let read = ctx.workflows(&infra(&snap)).expect("assessed");
+        assert!(read.iter().any(|(p, a)| p == hostile && a.write_all));
+        let gaps = derived_gaps(&snap);
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert_eq!(gaps[0].message, format!("1 workflow file(s) are not YAML that Shipshape's parser accepts. GitHub refuses a workflow it cannot parse, but parsers can differ, so they were read line by line, where unusual formatting can hide a pattern: {hostile}."));
+        let act = run(&snap).findings.into_iter().find(|f| f.id == "ACT-008").unwrap();
+        assert!(act.items.iter().any(|i| i.repo == "infra"), "write-all from the line reader counts");
+        add_derived_gaps(&mut snap);
+        let html = crate::report::render(&snap, &run(&snap), &Default::default());
+        assert!(html.contains("&lt;b&gt;x&lt;/b&gt;.yml") && !html.contains("<b>x</b>"), "the file name is escaped");
+
+        // JSON the parser accepts is read like any other workflow: no row.
+        let mut snap = crate::demo::snapshot();
+        snap.repos[2].workflows.as_mut().unwrap().push(file(".github/workflows/j.yml", "{\"on\": \"push\", \"jobs\": {}}".into()));
+        assert!(Ctx::new(&snap).workflows(&infra(&snap)).is_some());
+        assert!(derived_gaps(&snap).is_empty());
     }
 
     /// The demo with every repository public and a fine-grained token (no scopes).

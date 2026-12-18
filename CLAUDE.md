@@ -37,7 +37,8 @@ build.rs           the Git commit for --version and findings.json (none without 
 src/github.rs      read-only API client (ureq)
 src/collect.rs     organization -> Snapshot; records what it could not read as gaps
 src/model.rs       the Snapshot types
-src/workflows.rs   line-based workflow file analysis
+src/yaml.rs        workflow files parsed as YAML (saphyr-parser) and written out in one plain form
+src/workflows.rs   workflow file analysis: a line reader over that form, or over the file itself
 src/lockfile.rs    workflow dependency lockfiles (.github/workflows/actions.lock) for ACT-004 and ACT-001
 src/actions_supply.rs  advisory version matching and the Actions inventory (ACT-017, ACT-018)
 src/checks/        the checks (pure functions of a Snapshot) and the score

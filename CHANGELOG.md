@@ -183,12 +183,25 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   say which members the list cannot cover. IAM-013 lists tokens with no expiry date; IAM-014
   lists tokens and keys GitHub last recorded as accessed more than 180 days ago, or with no
   access recorded 90 days after they were authorized. Only ids, logins, scopes, dates and SSH
-  fingerprints are kept, never a token's last characters, note or a key's title. On Free and Team, and on GitHub Enterprise
-  Server, nothing is asked for and both checks are not applicable. A pass is marked partly
-  assessed when some members have no linked identity, since GitHub does not list their tokens.
+  fingerprints are kept, never a token's last characters, note or a key's title. On Free and
+  Team, and on GitHub Enterprise Server, nothing is asked for and both checks are not
+  applicable. A pass is marked partly assessed when some members have no linked identity, since
+  GitHub does not list their tokens.
   When GitHub lists nothing and the organization's own identity provider could not be
   confirmed (for example, SAML set at enterprise level), both checks are not assessed. Both
   checks are new, so a `--baseline` from before them counts their failures as new.
+- Workflow files are parsed as YAML (with `saphyr-parser`) before they are read, so flow
+  collections over several lines, quoted and folded scripts, explicit keys, comments in odd places
+  and YAML anchors and aliases no longer hide a pattern, and a JSON-style workflow is read
+  instead of leaving the repository's workflows unassessed. Line numbers are still the file's
+  own; what an alias brings in is reported at the alias, and an aliased step in the same job is
+  listed once, where it is written, when it is listed there (one in another job is that job's
+  own). A file the parser does not accept, or with a script or multi-line value holding a control
+  or invisible character such as U+2028, is read line by line as before, and a file over its
+  size, depth or alias limits, or JSON it does not accept, is
+  not assessed; Coverage lists each. Comparing with a `--baseline` from before this change can
+  show findings that aliases used to hide as new (for example an aliased list of steps that hands
+  secrets to another job), and some `file:line` details can move.
 
 ### Changed
 

@@ -1013,22 +1013,19 @@ impl Collector<'_> {
                     s(e, "type") == "blob" && (n.ends_with(".yml") || n.ends_with(".yaml"))
                 })
                 .collect();
-            // A file GitHub cut short or would not return as text cannot be judged.
+            // A file GitHub cut short or would not return as text cannot be judged. What the YAML
+            // parser refuses or limits is found when the checks run (`checks::derived_gaps`).
             let unreadable = files
                 .iter()
-                .filter(|e| {
-                    // JSON-style (flow) workflow files are valid YAML that a line reader gets wrong.
-                    e["object"]["text"].as_str().is_none_or(|t| t.trim_start_matches('\u{feff}').trim_start().starts_with('{'))
-                        || e["object"]["isTruncated"].as_bool() == Some(true)
-                })
+                .filter(|e| e["object"]["text"].as_str().is_none() || e["object"]["isTruncated"].as_bool() == Some(true))
                 .count();
             if unreadable > 0 {
                 self.gaps.lock().unwrap().push(Gap {
-                    area: "Workflow files".into(),
+                    area: crate::checks::AREA_WORKFLOW_FILES.into(),
                     repo: name.clone(),
                     status: 200,
                     message: format!(
-                        "{unreadable} workflow file(s) were too large, not text or written as JSON, so this repository's workflows were not analysed."
+                        "{unreadable} workflow file(s) were too large or not text, so this repository's workflows were not analysed."
                     ),
                     needed_scopes: String::new(),
                     ..Default::default()

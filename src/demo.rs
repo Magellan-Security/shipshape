@@ -37,6 +37,10 @@ jobs:
       - run: |
           echo "Building ${{ github.event.pull_request.title }}"
           npm ci && npm run build
+      # A script in quotes: Shipshape parses the YAML, so the checkout in it is read too.
+      - run: "gh pr checkout ${{ github.event.pull_request.number }} && npm run lint"
+        env:
+          GH_TOKEN: ${{ github.token }}
 "#;
 
 const WF_CI_UNPINNED: &str = r#"name: CI
@@ -1106,6 +1110,16 @@ mod tests {
         let login = snapshot().org["login"].as_str().unwrap().to_ascii_lowercase();
         let action = include_str!("../action.yml");
         assert!(action.contains(&format!("then expect={login}; else")), "action.yml must expect {login} as a demo baseline's organization");
+    }
+
+    #[test]
+    fn the_demo_shows_a_checkout_only_the_yaml_parser_reads() {
+        // The quoted one-line script in preview.yml: the line reader alone did not read it.
+        assert!(matches!(crate::workflows::read(WF_PR_TARGET), crate::workflows::Reading::Parsed(_)));
+        assert_eq!(crate::workflows::analyze(WF_PR_TARGET).pr_head_checkouts, [12, 19]);
+        let act001 = crate::checks::run(&snapshot()).findings.into_iter().find(|f| f.id == "ACT-001").unwrap();
+        let web = act001.items.iter().find(|i| i.repo == "web-app").unwrap();
+        assert!(web.hits.iter().any(|h| h.line == 19 && h.path == ".github/workflows/preview.yml"), "{:?}", web.hits);
     }
 
     #[test]

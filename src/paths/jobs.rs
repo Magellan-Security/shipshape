@@ -2,9 +2,13 @@
 //!
 //! `workflows::analyze` reads a workflow file as a whole. An attack path needs more: the job that
 //! runs a stranger's code must be the job that holds the token or runs on the shared machine. This
-//! reads the structure by indentation alone, which is enough for workflows in YAML's block style.
-//! A file whose jobs it cannot tell apart is `None`, and a path never rests on it. One pass over
-//! the lines, so a large file costs no more than its size.
+//! reads the structure by indentation alone, on the plain block form the YAML parser writes out
+//! (`workflows::read`), and maps the lines back to the file's; a file the parser does not accept
+//! is read as it is. A file whose jobs it cannot tell apart (two jobs written on one line, for
+//! example) is `None`, and a path never rests on it. One pass over the lines, so a large file
+//! costs no more than its size.
+
+use crate::workflows::Reading;
 
 /// What a `permissions:` key gives the job's token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,8 +214,44 @@ fn runner(value: &str, under: &[&str]) -> Runner {
     }
 }
 
-/// None when the jobs cannot be told apart.
+/// [`read_with`] on a file not yet read.
+#[cfg(test)]
 pub fn read(text: &str) -> Option<File> {
+    read_with(text, &crate::workflows::read(text))
+}
+
+/// None when the jobs cannot be told apart, or the file is not assessed.
+pub fn read_with(text: &str, reading: &Reading) -> Option<File> {
+    match reading {
+        Reading::Parsed(n) => {
+            let mut f = read_lines(&n.text)?;
+            let at = |line: usize| n.origin(line).report;
+            for job in f.jobs.iter_mut() {
+                (job.first, job.last) = (at(job.first), at(job.last));
+                // Steps written on one line become one step, conditional only if each of them is.
+                let mut steps: Vec<(usize, usize, bool)> = Vec::with_capacity(job.steps.len());
+                for &(first, last, own_if) in &job.steps {
+                    let (first, last) = (at(first), at(last));
+                    match steps.last_mut() {
+                        Some(prev) if first <= prev.1 => *prev = (prev.0, prev.1.max(last), prev.2 && own_if),
+                        _ => steps.push((first, last, own_if)),
+                    }
+                }
+                job.steps = steps;
+            }
+            // Jobs that share a line cannot be told apart.
+            if f.jobs.windows(2).any(|w| w[0].last >= w[1].first) {
+                return None;
+            }
+            Some(f)
+        }
+        Reading::Lines => read_lines(text),
+        Reading::Unread(_) => None,
+    }
+}
+
+/// The reader itself, on text as it is.
+fn read_lines(text: &str) -> Option<File> {
     let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n");
     let text = crate::workflows::dedent_root(&text);
     let lines: Vec<&str> = text.lines().collect();
@@ -412,9 +452,14 @@ jobs:
 
     #[test]
     fn what_cannot_be_told_apart_is_none() {
-        assert!(read("on: push\njobs: { a: { runs-on: x } }\n").is_none());
-        assert!(read("on: push\njobs:\n  a: &a\n    runs-on: x\n  b: *a\n").is_none());
+        // Updated for the YAML parser: one job on a line is told apart, two are not.
+        assert_eq!(read("on: push\njobs: { a: { runs-on: x } }\n").unwrap().jobs.len(), 1);
+        assert!(read("on: push\njobs: { a: { runs-on: x }, b: { runs-on: y } }\n").is_none());
+        // Updated for the YAML parser: a job written as an alias of another is read as that job.
+        let f = read("on: push\njobs:\n  a: &a\n    runs-on: [self-hosted]\n  b: *a\n").unwrap();
+        assert_eq!((f.jobs.len(), f.jobs[1].first, f.jobs[1].runner), (2, 5, Runner::SelfHosted));
         assert!(read("").is_none());
+        assert!(read("{\"on\": \"push\", \"on\": \"push\"}").is_none(), "not assessed");
     }
 
     #[test]
@@ -455,6 +500,25 @@ mod reader_tests {
         assert_eq!(runs("${{ matrix.os }}"), Runner::Unknown);
         assert_eq!(runs("${{ 'self-hosted' }}"), Runner::Unknown, "text inside an expression is not a label");
         assert_eq!(without_expressions("a${{ x }}b${{ y"), ("a\u{1}b\u{1}".to_string(), true));
+    }
+
+    #[test]
+    fn parsed_jobs_keep_the_file_s_lines() {
+        // A list of steps given to another job through an alias brings its secrets with it.
+        let text = "on: issue_comment\njobs:\n  a:\n    runs-on: x\n    steps: &s\n      - run: echo ${{ secrets.TOKEN_FICTIONAL }}\n\n  b:\n    runs-on: [self-hosted]\n    steps: *s\n";
+        let f = read(text).unwrap();
+        assert_eq!(f.jobs.iter().map(|j| (j.first, j.last, j.secrets)).collect::<Vec<_>>(), [(3, 6, true), (8, 10, true)]);
+        assert!(!read_lines(text).unwrap().jobs[1].secrets, "the line reader alone missed it");
+        assert_eq!(f.job_at(10), Some(1));
+        // Steps on one line are one step, conditional only if each of them is.
+        let flow = "on: push\njobs:\n  a:\n    runs-on: x\n    steps: [{run: a}, {if: x, run: b}]\n";
+        let f = read(flow).unwrap();
+        assert!(!f.jobs[0].conditional_at(5));
+        let both = "on: push\njobs:\n  a:\n    runs-on: x\n    steps: [{if: y, run: a}, {if: x, run: b}]\n";
+        assert!(read(both).unwrap().jobs[0].conditional_at(5));
+        // A comment is not a condition.
+        let comment = "on: push\njobs:\n  a:\n    runs-on: x\n    steps:\n      - run: make # needs the label\n";
+        assert!(!read(comment).unwrap().jobs[0].gated);
     }
 
     #[test]
