@@ -1955,8 +1955,13 @@ mod saml_tests {
         let mut by_rule = ghec(&[]);
         by_rule.repos[0].rules = Some(vec![json!({"type": "deletion", "ruleset_source_type": "Enterprise"})]);
         let mut by_bypass = ghec(&[]);
-        by_bypass.repos[0].ruleset_bypass =
-            Some(vec![RulesetBypass { id: 9, name: "enterprise-main".into(), source_type: "Enterprise".into(), actors: None }]);
+        by_bypass.repos[0].ruleset_bypass = Some(vec![RulesetBypass {
+            id: 9,
+            name: "enterprise-main".into(),
+            source_type: "Enterprise".into(),
+            actors: None,
+            ..Default::default()
+        }]);
         for (what, snap) in
             [("owners", by_owners), ("runner group", by_runners), ("role", by_role), ("rule", by_rule), ("bypass", by_bypass)]
         {

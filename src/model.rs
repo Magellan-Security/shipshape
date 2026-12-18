@@ -582,16 +582,26 @@ pub enum Protection {
 pub struct RulesetBypass {
     pub id: u64,
     pub name: String,
-    /// `Repository`, `Organization` or `Enterprise`.
+    /// `Repository`, `Organization` or `Enterprise` (the last only on GitHub.com with an
+    /// enterprise account).
     pub source_type: String,
     /// None when GitHub left the bypass list out (it shows it only to people who can edit the ruleset).
     pub actors: Option<Vec<BypassActor>>,
+    /// What GitHub said the account behind the token may do with this ruleset
+    /// (`current_user_can_bypass`): `always`, `pull_requests_only`, `never` or `exempt`. None
+    /// when GitHub did not say, or said something else, and in older snapshots. It describes
+    /// that one account, not the bypass list.
+    pub viewer_bypass: Option<String>,
+    /// True only on the entry of the repository the ruleset was read through, where
+    /// `viewer_bypass` is GitHub's answer for that repository. False in older snapshots.
+    pub read_here: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BypassActor {
-    /// `OrganizationAdmin`, `RepositoryRole`, `Team`, `Integration`, `DeployKey`, `User`, ...
+    /// `OrganizationAdmin`, `RepositoryRole`, `Team`, `Integration`, `DeployKey`, `EnterpriseOwner`,
+    /// `EnterpriseRole` or `User`.
     pub actor_type: String,
     pub actor_id: Option<u64>,
     /// `always`, `pull_request` or `exempt`.

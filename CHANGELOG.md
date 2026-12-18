@@ -190,6 +190,21 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   confirmed (for example, SAML set at enterprise level), both checks are not assessed. Both
   checks are new, so a `--baseline` from before them counts their failures as new.
 
+### Changed
+
+- BP-005 counts enterprise owners: a ruleset whose bypass list lets enterprise owners through at
+  any time (Always or Exempt) now fails it, as organization owners and repository admins already
+  did. Before, such a ruleset passed BP-005 and BP-004 named enterprise owners as an exemption;
+  BP-004 now leaves them to BP-005, and names enterprise roles and users on a bypass list by ID.
+  A `--baseline` comparison can show these as new BP-005 items.
+- Where GitHub hides a ruleset's bypass list, BP-005's note repeats what GitHub said about the
+  account that ran the scan (`current_user_can_bypass`, which arrives with the ruleset Shipshape
+  already reads): that an organization owner cannot bypass it, or that the account can bypass it
+  at any time. With `admin:org` and an enterprise ruleset, the note adds that organization
+  owners are not on its list. None of this makes a repository pass; it stays not assessed. The
+  snapshot keeps the answer (`viewer_bypass`) and which repository it was asked through
+  (`read_here`); older snapshots load without them.
+
 ### Fixed
 
 - A check that passes on only part of what it looks at is no longer shown as clear. Before, when

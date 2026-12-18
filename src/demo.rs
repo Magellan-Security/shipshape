@@ -134,7 +134,7 @@ pub fn snapshot() -> Snapshot {
         "tool_version": env!("CARGO_PKG_VERSION"),
         "collected_at": "2026-11-01T12:00:00Z",
         "api_url": "https://api.github.com",
-        "viewer": {"login": "robin_fictional", "role": "admin", "scopes": "admin:org_hook, read:org, repo"},
+        "viewer": {"login": "robin_fictional", "role": "admin", "scopes": "admin:org_hook, read:org, repo", "token_kind": "oauth"},
         "org": {
             "login": "acme_fictional",
             "plan": "team",
@@ -234,7 +234,8 @@ pub fn snapshot() -> Snapshot {
             {"repo": "web-app", "severity": "high", "title": "Database query built from user-controlled sources", "created_at": "2026-08-15T10:00:00Z", "html_url": format!("{hub}/web-app/security/code-scanning/1")}
         ],
         "gaps": [
-            {"area": "Organization Actions secrets", "repo": "", "status": 403, "message": "You must be an org admin or have the actions secrets fine-grained permission.", "needed_scopes": "admin:org"}
+            {"area": "Organization Actions secrets", "repo": "", "status": 403, "message": "You must be an org admin or have the actions secrets fine-grained permission.", "needed_scopes": "admin:org"},
+            {"area": "Ruleset bypass lists", "repo": "billing", "status": 403, "message": "GitHub returned an organization ruleset without its bypass list; it shows that list only to organization owners.", "needed_scopes": "admin:org"}
         ],
         "repos": [
             {
@@ -312,9 +313,15 @@ pub fn snapshot() -> Snapshot {
                 "rules": [
                     {"type": "pull_request", "ruleset_id": 4101, "parameters": {"required_approving_review_count": 1, "dismiss_stale_reviews_on_push": false}},
                     {"type": "required_status_checks", "ruleset_id": 4101, "parameters": {"required_status_checks": [{"context": "ci"}]}},
-                    {"type": "non_fast_forward", "ruleset_id": 4101}, {"type": "deletion", "ruleset_id": 4101}
+                    {"type": "non_fast_forward", "ruleset_id": 4101}, {"type": "deletion", "ruleset_id": 4101},
+                    {"type": "deletion", "ruleset_id": 4102}
                 ],
-                "ruleset_bypass": [{"id": 4101, "name": "protect-main", "source_type": "Repository", "actors": [{"actor_type": "RepositoryRole", "actor_id": 5, "bypass_mode": "always"}, {"actor_type": "Integration", "actor_id": 1001, "bypass_mode": "pull_request"}]}],
+                // `org-baseline` is an organization ruleset. The token has no `admin:org`, so GitHub
+                // hid its bypass list and only said that this account cannot bypass it.
+                "ruleset_bypass": [
+                    {"id": 4101, "name": "protect-main", "source_type": "Repository", "actors": [{"actor_type": "RepositoryRole", "actor_id": 5, "bypass_mode": "always"}, {"actor_type": "Integration", "actor_id": 1001, "bypass_mode": "pull_request"}], "viewer_bypass": "always", "read_here": true},
+                    {"id": 4102, "name": "org-baseline", "source_type": "Organization", "viewer_bypass": "never", "read_here": true}
+                ],
                 "deploy_keys": [], "hooks": [], "outside_collaborators": [],
                 "vulnerability_alerts": true, "code_scanning_default_setup": "unavailable",
                 "actions_permissions": strict_actions, "actions_workflow": read_token,
@@ -681,7 +688,7 @@ mod tests {
         );
         let bp5 = get("BP-005");
         assert_eq!(bp5.unknown, 1);
-        assert!(!bp5.note.contains("only to people who can edit it"), "{}", bp5.note);
+        assert!(!bp5.note.contains("only to people who can edit that ruleset"), "{}", bp5.note);
         assert!(bp5.note.contains("not in this snapshot"), "{}", bp5.note);
 
         let html = report::render(&snap, &audit, &report::Meta::default());
@@ -740,6 +747,21 @@ mod tests {
         assert_eq!(detail.matches('`').count(), 4, "{detail:?}");
         assert!(detail.chars().all(|c| crate::terminal_safe(&c)), "{detail:?}");
         assert!(detail.contains("ruleset `x y  [31mRED ]8;;http://evil link`: repository admins can always bypass it"), "{detail:?}");
+    }
+
+    #[test]
+    fn a_hidden_rulesets_name_is_escaped_in_the_partial_note() {
+        let mut snap = snapshot();
+        let billing = snap.repos.iter_mut().find(|r| r.name == "billing").unwrap();
+        let hidden = billing.ruleset_bypass.as_mut().unwrap().iter_mut().find(|k| k.actors.is_none()).unwrap();
+        hidden.name = "<script>alert(1)</script>".into();
+        let audit = checks::run(&snap);
+        let f = audit.findings.iter().find(|f| f.id == "BP-005").unwrap();
+        assert!(f.note.contains("cannot bypass ruleset `<script>alert(1)</script>`."), "{}", f.note);
+        let html = report::render(&snap, &audit, &report::Meta::default());
+        assert_eq!(html.matches("<script>").count(), 1, "only the report's own script");
+        assert!(html.contains("cannot bypass ruleset <code>&lt;script&gt;alert(1)&lt;/script&gt;</code>."));
+        assert!(!html.contains(" style="));
     }
 
     #[test]

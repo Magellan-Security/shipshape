@@ -1881,7 +1881,7 @@ fn coverage(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, inspect
 <li>Personal access tokens and SSH keys, except in organizations that use SAML single sign-on: there GitHub lists the ones members have authorized for the organization, and Shipshape checks them for no expiry date and no recent recorded access. Outside collaborators' tokens are never listed. Elsewhere GitHub offers no such list to an organization-level token: fine-grained tokens can be listed only by a GitHub App, and the full inventory is an enterprise-owner export. Token policies (restricting classic tokens, approving fine-grained ones, maximum lifetimes) and SSH certificate authorities have no API to read.</li>
 <li>The contents of your code. Shipshape reads settings and workflow files; it does not scan source for secrets or vulnerabilities. It reports whether GitHub's scanners are on and what they have found.</li>
 <li>Workflow files are read line by line, not parsed as YAML. Unusual formatting can hide a pattern; a dedicated workflow linter goes deeper.</li>
-<li>Ruleset bypass lists are read where GitHub shows them (to repository admins for repository rulesets and to organization owners for organization rulesets). Elsewhere the administrator-bypass check is marked not assessed for that repository, unless another rule on the branch already shows a bypass. Bypass by enterprise owners is not considered.</li>
+<li>Some ruleset bypass lists. GitHub returns a ruleset's bypass list only to people who can edit that ruleset (for example repository admins for a repository ruleset, organization owners for an organization ruleset and enterprise owners for an enterprise ruleset), and only when the token allows it: a classic token needs <code>admin:org</code> for an organization ruleset. Where a list is hidden, the administrator-bypass check is marked not assessed for that repository, unless another rule on the branch already shows a bypass. GitHub does say whether the account running the scan can bypass each ruleset, and the report repeats that answer where it is plain (an organization owner who cannot, or an account that can at any time). It is never counted as a pass: it describes one account, not the list. Bypasses that already happened (Rule Insights) are not read.</li>
 </ul></div></div></section>
 "###,
     );
@@ -2896,7 +2896,7 @@ mod tests {
         // and the Overview does not blame the token for it.
         let versions = &html[html.find("<td class=\"name\">Action versions</td>").expect("the row")..];
         assert!(!versions[..versions.find("</tr>").unwrap()].contains("token below"));
-        assert!(html.contains("2 areas could not be read or matched") && !html.contains("could not be read with this token"));
+        assert!(html.contains("3 areas could not be read or matched") && !html.contains("could not be read with this token"));
         assert!(!card.contains("style="));
         // It follows the table of what was refused.
         assert!(html.find("<h3>Could not be read</h3>").unwrap() < html.find("A read-only token for the next scan").unwrap());
