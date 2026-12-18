@@ -100,15 +100,10 @@ pub(crate) fn is_audit_login(s: &str) -> bool {
     }
 }
 
-/// The plan, when the organization is on github.com and its plan has no audit log API.
-fn plan_without_api(snap: &Snapshot) -> Option<&str> {
-    let dotcom = snap.api_url.trim_end_matches('/') == "https://api.github.com";
-    snap.org.get("plan").and_then(|v| v.as_str()).filter(|p| dotcom && matches!(*p, "free" | "team"))
-}
-
-/// Whether the collector should not ask: no request can succeed on this plan.
+/// Whether the collector should not ask: the plan has no audit log API, so no request can
+/// succeed. The checks are not applicable there (`super::enterprise_cloud_only`).
 pub(crate) fn audit_log_unavailable(snap: &Snapshot) -> bool {
-    plan_without_api(snap).is_some()
+    super::no_enterprise_cloud(snap).is_some()
 }
 
 /// Whether the snapshot should hold what the audit log says, and does not, with no recorded
@@ -120,14 +115,9 @@ pub(crate) fn missing(snap: &Snapshot) -> [(&'static str, bool); 2] {
     [(AREA_AUDIT_LOG, wanted && snap.audit_log.is_none()), (AREA_OWNER_ACTIVITY, wanted && !refused && snap.owner_activity.is_none())]
 }
 
-/// The outcome when `area` was not read: not applicable on a plan without the API, else unknown.
+/// The outcome when `area` was not read: unknown, with the reason. (A plan without the API
+/// never gets here: `run` makes both checks not applicable first.)
 fn not_read(c: &Ctx, area: &str, what: &str) -> Outcome {
-    if let Some(plan) = plan_without_api(c.snap) {
-        let mut out = Outcome::from_items(vec![], 0, 0, "");
-        out.status = Status::NotApplicable;
-        out.note = format!("GitHub offers the audit log API only on GitHub Enterprise Cloud, and this organization is on the `{plan}` plan, so Shipshape cannot read {what}.");
-        return out;
-    }
     let gap = super::recorded_gap(c.snap, area, "").or_else(|| super::recorded_gap(c.snap, AREA_AUDIT_LOG, ""));
     Outcome::unknown(match gap {
         Some(g) if g.status == 0 => format!("{} (see Coverage).", g.message.trim_end_matches('.')),

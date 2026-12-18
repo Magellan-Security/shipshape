@@ -445,7 +445,7 @@ fn org_identity(c: &Collector, snap: &mut Snapshot) {
     if !dotcom && !crate::github::is_ghe_com(api) {
         return;
     }
-    if dotcom && !crate::checks::plan_without_saml(snap) {
+    if dotcom && crate::checks::no_enterprise_cloud(snap).is_none() {
         let (saml, gap) = read_saml(|after| c.gh.graphql(SAML_QUERY, json!({ "login": c.org, "after": after })));
         snap.saml = saml;
         if let Some((area, resp)) = gap {

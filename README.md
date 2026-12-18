@@ -465,8 +465,14 @@ and, from the billing API, whether GitHub Secret Protection and GitHub Code Secu
 use. A failing check whose fix needs more than the organization has is tagged, for example
 "Needs GitHub Enterprise Cloud" or "Needs GitHub Code Security (paid, not active here)", with
 what can be done on the current plan. The plan and product use are also listed under Coverage.
-SAML single sign-on (IAM-011) also needs GitHub Enterprise Cloud; on Free and Team the check is
-marked not applicable, with what to do on that plan.
+
+SAML single sign-on, the list of tokens and SSH keys members have authorized for it, and the
+audit log API exist only on GitHub Enterprise Cloud. On Free and Team the five checks that read
+them (IAM-011, IAM-013, IAM-014, ORG-007 and IAM-012) are all marked not applicable, tagged
+"Needs GitHub Enterprise Cloud", with what can be done on that plan, and Shipshape asks GitHub
+for none of that data. Not applicable is not a pass: it means GitHub has nothing to show on that
+plan. IAM-008 is different: it reads a setting that every plan has, so on Free and Team it fails,
+tagged, when repository administrators can invite outside collaborators.
 
 GitHub offers the audit log API only on GitHub Enterprise Cloud (and Enterprise Server), and
 only to organization owners. On Free and Team, ORG-007 and IAM-012 are marked not applicable

@@ -1718,11 +1718,15 @@ fn token_card(h: &mut String, snap: &Snapshot) {
 
 /// The Coverage line for single sign-on. Plain text; the caller escapes it.
 fn sso_line(snap: &Snapshot) -> String {
-    use crate::checks::{host, plan_without_saml, recorded_gap, Host, AREA_SAML};
+    use crate::checks::{host, no_enterprise_cloud, recorded_gap, Host, AREA_SAML};
     match host(snap) {
         Host::GheCom => return "not applicable (GHE.com uses Enterprise Managed Users)".into(),
         Host::Server => return "not applicable (set for the whole GitHub Enterprise Server instance)".into(),
         Host::DotCom => {}
+    }
+    // As IAM-011, IAM-013 and IAM-014 do: the plan decides, whatever the snapshot holds.
+    if no_enterprise_cloud(snap).is_some() {
+        return "needs GitHub Enterprise Cloud".into();
     }
     match &snap.saml {
         Some(s) if s.provider => match (s.linked_logins(), crate::model::full_member_list(snap)) {
@@ -1738,7 +1742,6 @@ fn sso_line(snap: &Snapshot) -> String {
                 "organization identity provider; the full member list was not read, so who has not linked is not known".into()
             }
         },
-        _ if plan_without_saml(snap) => "needs GitHub Enterprise Cloud".into(),
         Some(_) => "none shown at organization level (enterprise SAML and Enterprise Managed Users are not visible)".into(),
         None if recorded_gap(snap, AREA_SAML, "").is_some() => "not read".into(),
         None => "not in this snapshot".into(),
@@ -1747,14 +1750,14 @@ fn sso_line(snap: &Snapshot) -> String {
 
 /// The Coverage line for the IP allow list. Plain text; the caller escapes it.
 fn ip_allow_line(snap: &Snapshot) -> String {
-    use crate::checks::{host, plan_without_saml, recorded_gap, Host, AREA_IP_ALLOW_LIST};
+    use crate::checks::{host, no_enterprise_cloud, recorded_gap, Host, AREA_IP_ALLOW_LIST};
     match (&snap.ip_allow_list, host(snap)) {
         (_, Host::Server) => "not read on GitHub Enterprise Server".into(),
         (None, _) if recorded_gap(snap, AREA_IP_ALLOW_LIST, "").is_some() => "not read".into(),
         (None, _) => "not in this snapshot".into(),
         (Some(ip), _) if ip.enabled => "on at organization level".into(),
         // The IP allow list, like SAML, is a GitHub Enterprise Cloud feature.
-        (Some(_), Host::DotCom) if plan_without_saml(snap) => "GitHub Enterprise Cloud only".into(),
+        (Some(_), Host::DotCom) if no_enterprise_cloud(snap).is_some() => "GitHub Enterprise Cloud only".into(),
         (Some(_), _) => "off at organization level (an enterprise list or an identity provider's list is not visible)".into(),
     }
 }
@@ -2017,7 +2020,9 @@ mod tests {
         let mut snap = crate::demo::snapshot();
         assert_eq!(sso_line(&snap), "needs GitHub Enterprise Cloud");
         assert_eq!(ip_allow_line(&snap), "GitHub Enterprise Cloud only");
+        // On Enterprise Cloud, as a scan reads it with no organization provider shown.
         snap.org["plan"] = serde_json::json!("enterprise");
+        snap.saml = Some(Saml { provider: false, linked: None });
         assert!(sso_line(&snap).starts_with("none shown at organization level"));
         assert!(ip_allow_line(&snap).starts_with("off at organization level"));
         snap.saml = Some(Saml { provider: true, linked: Some(vec!["robin_fictional".into(), "noor_fictional".into()]) });
@@ -2037,8 +2042,11 @@ mod tests {
             snap.gaps.push(Gap { area: area.into(), status: 422, ..Default::default() });
         }
         assert_eq!((sso_line(&snap), ip_allow_line(&snap)), ("not read".to_string(), "not read".to_string()));
-        // On Free and Team, unread single sign-on is still a feature the plan does not have.
+        // On Free and Team, unread single sign-on is still a feature the plan does not have, and
+        // a provider in the snapshot does not change that (IAM-011 is not applicable there too).
         snap.org["plan"] = serde_json::json!("team");
+        assert_eq!(sso_line(&snap), "needs GitHub Enterprise Cloud");
+        snap.saml = Some(Saml { provider: true, linked: Some(vec![]) });
         assert_eq!(sso_line(&snap), "needs GitHub Enterprise Cloud");
         snap.org["plan"] = serde_json::json!("enterprise");
         // Linked identities read, but not by a member: the member list is what is missing.

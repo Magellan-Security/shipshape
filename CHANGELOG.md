@@ -157,8 +157,8 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   that scans already have; only logins are kept, nothing about the provider or the identities).
   GitHub's API does not show whether single sign-on is required, so the check says what the list
   most likely means, and notes when the organization belongs to an enterprise account, whose
-  SAML would override it. It is not applicable on Free and Team, on GHE.com and on GitHub
-  Enterprise Server, and could not be assessed when no organization-level provider is shown on
+  SAML would override it. It is not applicable on Free and Team (tagged "Needs GitHub Enterprise
+  Cloud"), on GHE.com and on GitHub Enterprise Server, and could not be assessed when no organization-level provider is shown on
   Enterprise Cloud. Coverage gains single sign-on, IP allow list and enterprise account lines.
   "Not covered by Shipshape" now says why the OAuth app policy, the single sign-on requirement
   and enterprise policies are not read. A 403 from the IP allow list no longer suggests adding
@@ -185,7 +185,8 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   access recorded 90 days after they were authorized. Only ids, logins, scopes, dates and SSH
   fingerprints are kept, never a token's last characters, note or a key's title. On Free and
   Team, and on GitHub Enterprise Server, nothing is asked for and both checks are not
-  applicable. A pass is marked partly assessed when some members have no linked identity, since
+  applicable; on Free and Team they are tagged "Needs GitHub Enterprise Cloud", as IAM-011,
+  ORG-007 and IAM-012 are, and the plan decides for all five in one place. A pass is marked partly assessed when some members have no linked identity, since
   GitHub does not list their tokens.
   When GitHub lists nothing and the organization's own identity provider could not be
   confirmed (for example, SAML set at enterprise level), both checks are not assessed. Both
