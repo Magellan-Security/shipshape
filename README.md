@@ -582,7 +582,9 @@ one organization over time. It is not a certification.
   Enterprise Cloud only). Shipshape does not look for unusual activity, and it cannot list
   dormant members: GitHub's dormant-user report is an enterprise report with no organization API. Secret
   scanning changes made through code security configurations are not interpreted.
-- Scanning your code. Shipshape reports whether GitHub's scanners are on and what they found.
+- The contents of your code. Shipshape reads settings and workflow files; it does not scan source
+  for secrets or vulnerabilities. It reports whether GitHub's scanners are on and what they have
+  found.
 - Full workflow analysis. Workflow files are parsed as YAML (aliases expanded, flow style and
   quoting resolved) and searched for known patterns. Shipshape does not run them or evaluate
   expressions, and does not read reusable workflows or composite actions in other repositories.
