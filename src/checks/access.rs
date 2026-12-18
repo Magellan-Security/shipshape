@@ -219,6 +219,16 @@ pub fn checks() -> Vec<Check> {
             refs: &[DOC_SAML_ENFORCE, DOC_SAML_ACCESS, DOC_SCIM],
             run: saml_unlinked,
         },
+        Check {
+            id: "IAM-012",
+            title: "Owners with no recorded action in the audit log for 90 days",
+            severity: Severity::Info,
+            category: Category::Access,
+            why: "An owner can change every setting and delete any repository. An owner account that nobody uses still gives that power to whoever gets into it, and its holder is less likely to notice when someone else does. Shipshape looks for any action by each owner in the audit log, which GitHub offers through its API on GitHub Enterprise Cloud only. Owners who only browse, or work through tokens, SSH keys or Git, can show no action, so this is a list to confirm, not a list of unused accounts.",
+            fix: "Confirm each listed person still needs the owner role, and change them to member if not (Organization → People → Change role). An account used only by automation through a token or SSH key should not be an owner either: give the GitHub App or token it uses only the permissions it needs.",
+            refs: &[DOC_ROLES, super::audit::DOC_AUDIT_LOG],
+            run: super::audit::quiet_owners,
+        },
         // Organization settings
         Check {
             id: "ORG-001",
@@ -279,6 +289,16 @@ pub fn checks() -> Vec<Check> {
             fix: "Organization settings → Member privileges → Pages creation: untick Public where your plan offers private Pages (Enterprise Cloud). On other plans every Pages site is public, so turn Pages creation off for members if nobody needs it.",
             refs: &[DOC_PAGES],
             run: |c| Outcome::from_setting(c.org_bool("members_can_create_public_pages"), true, "Members can create public Pages sites."),
+        },
+        Check {
+            id: "ORG-007",
+            title: "Security-relevant changes in the last 30 days to confirm",
+            severity: Severity::Info,
+            category: Category::Organization,
+            why: "These changes turn off a protection or add a way in: the two-factor requirement or single sign-on turned off, the IP allow list loosened, a repository made public or transferred out, branch protection or a ruleset deleted, secret scanning or push protection turned off, a new owner, deploy key, webhook, GitHub App or OAuth app, or a changed Actions policy. Most are deliberate, but someone who has taken over an account makes the same kinds of change, so each is worth a quick confirmation. This is a list to confirm, not a sign that anything is wrong. Shipshape reads these actions from the audit log, which GitHub offers through its API on GitHub Enterprise Cloud only; changes made through code security configurations are not interpreted.",
+            fix: "Ask the person named whether they meant to make each change, and undo it if not. Organization settings → Archive → Logs → Audit log shows the full entry: search for the action, for example `action:protected_branch.destroy`. A reviewed change can be accepted with `--accept`; a later change of the same kind shows again, because its date is part of its name.",
+            refs: &[super::audit::DOC_AUDIT_LOG, super::audit::DOC_AUDIT_EVENTS],
+            run: super::audit::recent_changes,
         },
     ]
 }

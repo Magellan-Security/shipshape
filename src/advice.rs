@@ -74,6 +74,9 @@ const AREA_PERMISSIONS: &[(&str, &str)] = &[
     ("Organization fork pull request settings (private repositories)", "organization_administration"),
     ("Organization fork pull request approval policy", "organization_administration"),
     ("Code security configuration defaults", "organization_administration"),
+    // The audit log areas are not here: GitHub lists `GET /orgs/{org}/audit-log` under
+    // Administration (organization): read, but on Free and Team no permission helps, so the
+    // collector names it on the gap only where the API exists (see `audit_refusal`).
     ("Organization Actions secrets", "organization_secrets"),
     ("Organization self-hosted runners", "organization_self_hosted_runners"),
     ("Organization runner groups", "organization_self_hosted_runners"),
@@ -259,7 +262,8 @@ pub fn missing_scope<'a>(gap: &'a Gap, has: &[&str]) -> Option<&'a str> {
     if accepted.is_empty() || accepted.iter().any(|a| has.iter().any(|h| covers(h, a))) {
         return None;
     }
-    let order = ["security_events", "read:org", "admin:org_hook", "admin:org", "repo"];
+    // `read:audit_log` only reads; it comes before `admin:org`, which also writes.
+    let order = ["security_events", "read:org", "read:audit_log", "admin:org_hook", "admin:org", "repo"];
     Some(order.iter().find(|o| accepted.contains(o)).copied().unwrap_or(accepted[0]))
 }
 
@@ -436,7 +440,7 @@ pub fn is_github_login(s: &str) -> bool {
 }
 
 /// Percent-encode everything but RFC 3986's unreserved characters.
-fn percent_encode(s: &str) -> String {
+pub(crate) fn percent_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 3);
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
@@ -558,6 +562,8 @@ Before you scan:
     GitHub refuses the expiry or the organization, that is why.
   - GitHub documents no fine-grained permission for the billing reads, so the paid security
     features may still show as not read.
+  - On GitHub Enterprise Cloud, Administration (organization): read also reads the audit log
+    (ORG-007, IAM-012). For a classic token add the read-only read:audit_log scope.
   - This is for github.com. For GitHub Enterprise Server, create the token on your server.
 
 A classic token instead, with the repo and read:org scopes (this link is not documented by
@@ -603,6 +609,18 @@ mod tests {
             needed_permissions: permissions.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_audit_log_asks_for_the_read_only_scope() {
+        // `read:audit_log` only reads, so it is named before `admin:org`, which also writes.
+        let mut audit =
+            Gap { area: "Audit log".into(), status: 403, needed_scopes: "admin:org, read:audit_log".into(), ..Default::default() };
+        assert_eq!(missing_scope(&audit, &["repo", "read:org"]), Some("read:audit_log"));
+        // No permission is guessed from the area: on Free or Team none would help.
+        assert_eq!(describe(&gap_permissions(&audit)), None);
+        audit.needed_permissions = "organization_administration=read".into();
+        assert_eq!(describe(&gap_permissions(&audit)).as_deref(), Some("Administration (organization): read"));
     }
 
     #[test]

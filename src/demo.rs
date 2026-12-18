@@ -409,8 +409,10 @@ mod tests {
 
     /// Checks the demo does not fail: one owner and four owners cannot both be true,
     /// organization secrets are left unreadable to show a "could not be assessed" check, and
-    /// SAML single sign-on needs GitHub Enterprise Cloud, which the demo (on Team) does not have.
-    const NOT_IN_DEMO: &[&str] = &["IAM-004", "ACT-010", "IAM-011"];
+    /// the demo is on the Team plan, which has no audit log API (ORG-007 shows as not
+    /// applicable, tagged "Needs GitHub Enterprise Cloud"; IAM-012 too). SAML single sign-on
+    /// also needs GitHub Enterprise Cloud (IAM-011).
+    const NOT_IN_DEMO: &[&str] = &["IAM-004", "ACT-010", "IAM-011", "ORG-007", "IAM-012"];
 
     #[test]
     fn demo_fails_every_check_it_can() {

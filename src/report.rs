@@ -1874,10 +1874,10 @@ fn coverage(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, inspect
 
     h.push_str(
         r###"<div class="card"><h3>Not covered by Shipshape</h3><ul class="plain">
-<li>OAuth app access restrictions. GitHub's API does not show this setting. On GitHub Enterprise Cloud the audit log records when it changes, but only within its retention period. Check Organization settings → Third-party Access → OAuth app policy by hand. New organizations have it on by default.</li>
+<li>OAuth app access restrictions. GitHub's API does not show this setting. On GitHub Enterprise Cloud the audit log records when it changes, but only within its retention period; ORG-007 lists the restrictions turned off in the last 30 days. Check Organization settings → Third-party Access → OAuth app policy by hand. New organizations have it on by default.</li>
 <li>Whether SAML single sign-on is required. GitHub's API shows whether the organization has its own identity provider and which members have linked to it, not the requirement itself. Shipshape lists members without a linked identity (IAM-011). SAML set on an enterprise account and Enterprise Managed Users are not visible to an organization's token.</li>
 <li>Enterprise policies. GitHub shows enterprise settings only to enterprise owners. Where an enterprise setting appears in the organization's own data (inherited runner groups, enterprise organization roles, enterprise rulesets), Shipshape reads it there. An enterprise IP allow list or an identity provider's allow list is not visible.</li>
-<li>The audit log, and therefore dormant members and unusual activity.</li>
+<li>The audit log beyond a fixed list of security-relevant changes and owner activity (GitHub Enterprise Cloud only). Shipshape does not look for unusual activity, and it cannot list dormant members: GitHub's dormant-user report is an enterprise report with no organization API. Secret scanning changes made through code security configurations are not interpreted.</li>
 <li>Personal access tokens and SSH keys that members have authorized.</li>
 <li>The contents of your code. Shipshape reads settings and workflow files; it does not scan source for secrets or vulnerabilities. It reports whether GitHub's scanners are on and what they have found.</li>
 <li>Workflow files are read line by line, not parsed as YAML. Unusual formatting can hide a pattern; a dedicated workflow linter goes deeper.</li>

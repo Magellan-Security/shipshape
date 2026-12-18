@@ -12,7 +12,7 @@ Shipshape has not had a release yet. This section describes what is on `main` to
 ### Added
 
 - `shipshape scan <org>`: a read-only audit of a GitHub organization through the GitHub API
-  (`GET` requests and GraphQL queries only), with 67 checks in seven areas:
+  (`GET` requests and GraphQL queries only), with 69 checks in seven areas:
   - Identity & access: two-factor requirement and members without it, base permission, owner
     count, outside collaborators with admin, stale invitations, people and teams who are admins
     of every repository or CI/CD admins through organization roles, members without a linked
@@ -163,6 +163,18 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   and enterprise policies are not read. A 403 from the IP allow list no longer suggests adding
   permissions, and only GitHub's SAML enforcement message gets the single sign-on advice, ahead of
   any other advice for the area.
+- ORG-007 (Info): security-relevant changes in the last 30 days to confirm, read from the
+  organization's audit log on GitHub Enterprise Cloud: the two-factor requirement, single sign-on
+  or the IP allow list turned off, repositories made public or transferred out, branch protection
+  or rulesets deleted, secret scanning or push protection turned off, new owners, deploy keys,
+  webhooks, GitHub Apps and OAuth apps, and Actions policy changes. One `GET /orgs/{org}/audit-log`
+  per kind of change (at most 25), only as an owner, and none on Free and Team, where the check
+  is not applicable and tagged "Needs GitHub Enterprise Cloud". Only the action, who, the day and
+  the target are kept. A classic token needs `read:audit_log`; the fine-grained template already
+  has Administration (organization): read. IAM-012 (Info), from the same API: owners with no
+  recorded action in the audit log for 90 days, one lookup of one event per owner (at most 25),
+  worded as a list to confirm: it is not GitHub's dormant-user report, which has no organization
+  API.
 
 ### Fixed
 
