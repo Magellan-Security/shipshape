@@ -100,15 +100,10 @@ pub(crate) fn is_audit_login(s: &str) -> bool {
     }
 }
 
-/// The plan, when the organization is on github.com and its plan has no audit log API.
-fn plan_without_api(snap: &Snapshot) -> Option<&str> {
-    let dotcom = snap.api_url.trim_end_matches('/') == "https://api.github.com";
-    snap.org.get("plan").and_then(|v| v.as_str()).filter(|p| dotcom && matches!(*p, "free" | "team"))
-}
-
-/// Whether the collector should not ask: no request can succeed on this plan.
+/// Whether the collector should not ask: the plan has no audit log API, so no request can
+/// succeed. The checks are not applicable there (`super::enterprise_cloud_only`).
 pub(crate) fn audit_log_unavailable(snap: &Snapshot) -> bool {
-    plan_without_api(snap).is_some()
+    super::no_enterprise_cloud(snap).is_some()
 }
 
 /// Whether the snapshot should hold what the audit log says, and does not, with no recorded
@@ -120,14 +115,9 @@ pub(crate) fn missing(snap: &Snapshot) -> [(&'static str, bool); 2] {
     [(AREA_AUDIT_LOG, wanted && snap.audit_log.is_none()), (AREA_OWNER_ACTIVITY, wanted && !refused && snap.owner_activity.is_none())]
 }
 
-/// The outcome when `area` was not read: not applicable on a plan without the API, else unknown.
+/// The outcome when `area` was not read: unknown, with the reason. (A plan without the API
+/// never gets here: `run` makes both checks not applicable first.)
 fn not_read(c: &Ctx, area: &str, what: &str) -> Outcome {
-    if let Some(plan) = plan_without_api(c.snap) {
-        let mut out = Outcome::from_items(vec![], 0, 0, "");
-        out.status = Status::NotApplicable;
-        out.note = format!("GitHub offers the audit log API only on GitHub Enterprise Cloud, and this organization is on the `{plan}` plan, so Shipshape cannot read {what}.");
-        return out;
-    }
     let gap = super::recorded_gap(c.snap, area, "").or_else(|| super::recorded_gap(c.snap, AREA_AUDIT_LOG, ""));
     Outcome::unknown(match gap {
         Some(g) if g.status == 0 => format!("{} (see Coverage).", g.message.trim_end_matches('.')),
@@ -508,6 +498,26 @@ mod tests {
         let f = finding(&run(&with_owners(&[], 3, &["sam_fictional"])), "IAM-012").clone();
         assert!(f.partly_clear(), "an owner not looked up is not clear");
         let f = finding(&run(&with_owners(&[], 1, &["a", "b"])), "IAM-012").clone();
+        assert_eq!(f.status, Status::Unknown);
+    }
+
+    #[test]
+    fn more_owners_than_are_looked_up() {
+        // 55 owners: 25 looked up (OWNER_LIMIT), 30 left unread.
+        let unread: Vec<String> = (0..30).map(|i| format!("owner{i}_fictional")).collect();
+        let unread: Vec<&str> = unread.iter().map(String::as_str).collect();
+        // An inactive owner among those looked up: a failure, marked partly assessed.
+        let f = finding(&run(&with_owners(&["kai_fictional"], OWNER_LIMIT, &unread)), "IAM-012").clone();
+        assert_eq!((f.status, f.items.len(), f.unknown), (Status::Fail, 1, 30));
+        assert!(f.partly_assessed());
+        // None found: more left unread than looked up is too little to call clear.
+        let f = finding(&run(&with_owners(&[], OWNER_LIMIT, &unread)), "IAM-012").clone();
+        assert_eq!((f.status, f.unknown), (Status::Unknown, 30));
+        // Fewer left unread than looked up (fewer than 50 owners): a pass, marked partly assessed.
+        let f = finding(&run(&with_owners(&[], OWNER_LIMIT, &unread[..24])), "IAM-012").clone();
+        assert!(f.partly_clear(), "{:?} {}", f.status, f.unknown);
+        // Exactly 50: as many unread as looked up, so unknown.
+        let f = finding(&run(&with_owners(&[], OWNER_LIMIT, &unread[..25])), "IAM-012").clone();
         assert_eq!(f.status, Status::Unknown);
     }
 

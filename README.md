@@ -465,8 +465,14 @@ and, from the billing API, whether GitHub Secret Protection and GitHub Code Secu
 use. A failing check whose fix needs more than the organization has is tagged, for example
 "Needs GitHub Enterprise Cloud" or "Needs GitHub Code Security (paid, not active here)", with
 what can be done on the current plan. The plan and product use are also listed under Coverage.
-SAML single sign-on (IAM-011) also needs GitHub Enterprise Cloud; on Free and Team the check is
-marked not applicable, with what to do on that plan.
+
+SAML single sign-on, the list of tokens and SSH keys members have authorized for it, and the
+audit log API exist only on GitHub Enterprise Cloud. On Free and Team the five checks that read
+them (IAM-011, IAM-013, IAM-014, ORG-007 and IAM-012) are all marked not applicable, tagged
+"Needs GitHub Enterprise Cloud", with what can be done on that plan, and Shipshape asks GitHub
+for none of that data. Not applicable is not a pass: it means GitHub has nothing to show on that
+plan. IAM-008 is different: it reads a setting that every plan has, so on Free and Team it fails,
+tagged, when repository administrators can invite outside collaborators.
 
 GitHub offers the audit log API only on GitHub Enterprise Cloud (and Enterprise Server), and
 only to organization owners. On Free and Team, ORG-007 and IAM-012 are marked not applicable
@@ -478,8 +484,10 @@ leaves out only that request. GitHub's reference says a classic token needs `adm
 an organization's full details, and a GitHub App the Organization plan permission to see its
 plan, so a narrower token may not be shown the plan. Shipshape then sends one audit log
 request, and if GitHub refuses it both checks are unknown, with the reason under Coverage.
-IAM-012 looks up at most 25 owners, so in an organization with more than 50 owners more are left
-unread than are looked up, and it stays unknown; review the owner list by hand there.
+IAM-012 looks up at most 25 owners; the rest are counted as not assessed. If an owner it looked
+up has no recorded action, it fails, marked partly assessed. If it finds none, it passes, marked
+partly assessed, with fewer than 50 owners; with 50 or more, at least as many are left unread as
+were looked up, and it is marked unknown. Either way, review the owners it did not look up by hand.
 
 ## The report
 
@@ -574,7 +582,9 @@ one organization over time. It is not a certification.
   Enterprise Cloud only). Shipshape does not look for unusual activity, and it cannot list
   dormant members: GitHub's dormant-user report is an enterprise report with no organization API. Secret
   scanning changes made through code security configurations are not interpreted.
-- Scanning your code. Shipshape reports whether GitHub's scanners are on and what they found.
+- The contents of your code. Shipshape reads settings and workflow files; it does not scan source
+  for secrets or vulnerabilities. It reports whether GitHub's scanners are on and what they have
+  found.
 - Full workflow analysis. Workflow files are parsed as YAML (aliases expanded, flow style and
   quoting resolved) and searched for known patterns. Shipshape does not run them or evaluate
   expressions, and does not read reusable workflows or composite actions in other repositories.

@@ -607,16 +607,17 @@ fn org_role_admins(c: &Ctx) -> Outcome {
 /// and the plan: GitHub lists them only on Enterprise Cloud (github.com and GHE.com). An unknown
 /// plan is asked about. A snapshot without an API root was written against github.com.
 pub(crate) fn sso_skip(api_url: &str, plan: Option<&str>) -> Option<SsoSkip> {
-    let cloud = api_url.is_empty() || crate::github::is_dotcom(api_url) || crate::github::is_ghe_com(api_url);
-    if !cloud {
+    if super::host_of(api_url) == super::Host::Server {
         return Some(SsoSkip::Server);
     }
-    matches!(plan, Some("free" | "team")).then_some(SsoSkip::Plan)
+    super::plan_without_enterprise_cloud(api_url, plan).map(|_| SsoSkip::Plan)
 }
 
 fn sso_not_applicable(skip: SsoSkip) -> Outcome {
     let note = match skip {
-        SsoSkip::Plan => "GitHub lists the tokens and SSH keys members have authorized only for organizations that use SAML single sign-on, which needs GitHub Enterprise Cloud. On this plan it offers no such list to an organization; see Not covered by Shipshape under Coverage.",
+        // `run` gives Free and Team their outcome first; this is a snapshot whose plan changed
+        // after the collector skipped the list.
+        SsoSkip::Plan => "The collector did not ask for the tokens and SSH keys members have authorized: GitHub lists them only on GitHub Enterprise Cloud, and the organization was not on it. Scan again to assess them.",
         SsoSkip::Server => "GitHub Enterprise Server offers no list of the tokens and SSH keys members have authorized; see Not covered by Shipshape under Coverage.",
     };
     Outcome::from_items(Vec::new(), 0, 0, note)
@@ -841,12 +842,6 @@ fn sso_unused(c: &Ctx) -> Outcome {
     out
 }
 
-/// Whether the plan rules out SAML single sign-on: `free` and `team` do not have it. A legacy
-/// or unread plan name is not taken to rule it out.
-pub(crate) fn plan_without_saml(snap: &crate::model::Snapshot) -> bool {
-    matches!(snap.org.get("plan").and_then(|v| v.as_str()), Some("free" | "team"))
-}
-
 /// Nothing to assess, with the reason.
 fn not_applicable(note: &str) -> Outcome {
     Outcome::from_items(vec![], 0, 0, note)
@@ -869,10 +864,7 @@ fn saml_unlinked(c: &Ctx) -> Outcome {
         }
         super::Host::DotCom => {}
     }
-    // The plan rules SAML out unless GitHub showed a provider all the same.
-    if plan_without_saml(c.snap) && !c.snap.saml.as_ref().is_some_and(|s| s.provider) {
-        return not_applicable("SAML single sign-on needs GitHub Enterprise Cloud. On this plan, require two-factor authentication (IAM-001) and remove people promptly when they leave.");
-    }
+    // Free and Team, which cannot have SAML, are not applicable before this runs (`run`).
     let enterprise = c.snap.in_enterprise();
     let with_note = |mut out: Outcome| {
         if enterprise {
@@ -1498,7 +1490,7 @@ mod org_role_tests {
 
     mod sso {
         use crate::checks::{derived_gaps, run, Finding, Status, AREA_SSO_CREDENTIALS, NOT_IN_SNAPSHOT};
-        use crate::demo::snapshot;
+        use crate::demo::{enterprise, snapshot};
         use crate::model::{Gap, Snapshot, SsoAccess, SsoCredential, SsoSkip};
 
         fn finding(snap: &Snapshot, id: &str) -> Finding {
@@ -1521,13 +1513,10 @@ mod org_role_tests {
             snap.saml.as_mut().expect("an identity provider was read")
         }
 
-        /// The demo with an organization identity provider that every member but noor_fictional
-        /// has linked to (the demo itself, on Team, shows none).
+        /// The demo on Enterprise Cloud, with an organization identity provider that every
+        /// member but noor_fictional has linked to (the published demo, on Team, has neither).
         fn linked() -> Snapshot {
-            let mut snap = snapshot();
-            let logins = ["robin_fictional", "sam_fictional", "lee_fictional", "kai_fictional"];
-            snap.saml = Some(crate::model::Saml { provider: true, linked: Some(logins.map(String::from).to_vec()) });
-            snap
+            enterprise()
         }
 
         /// The demo with every member linked and only fresh, expiring tokens.
@@ -1545,10 +1534,27 @@ mod org_role_tests {
 
         #[test]
         fn the_demo_fails_both_and_names_the_unlinked_member() {
-            // The demo itself shows no organization provider, so who is linked is not known.
+            // The published demo is on Team: GitHub has no list there, so nothing is judged.
             for f in both(&snapshot()) {
+                assert_eq!(f.status, Status::NotApplicable, "{}", f.id);
+                assert!(f.items.is_empty(), "{}", f.id);
+                assert_eq!(f.upgrade.as_ref().map(|u| u.needs.as_str()), Some("Needs GitHub Enterprise Cloud"), "{}", f.id);
+            }
+            // Enterprise Cloud with no organization provider shown: who is linked is not known.
+            let mut snap = enterprise();
+            snap.saml = Some(crate::model::Saml { provider: false, linked: None });
+            for f in both(&snap) {
                 assert_eq!(f.status, Status::Fail);
                 assert!(f.note.contains("no SAML identity provider of the organization's own"), "{}", f.note);
+            }
+            // On Free and Team the plan decides, even for a snapshot that holds a list.
+            for plan in ["free", "team"] {
+                let mut snap = enterprise();
+                snap.org["plan"] = serde_json::json!(plan);
+                for f in both(&snap) {
+                    assert_eq!((f.status, f.items.len()), (Status::NotApplicable, 0), "{} {plan}", f.id);
+                    assert!(f.note.contains(&format!("on the `{plan}` plan")), "{}", f.note);
+                }
             }
             let [iam011, iam012] = both(&linked());
             assert_eq!((iam011.status, iam012.status), (Status::Fail, Status::Fail));
@@ -1625,11 +1631,12 @@ mod org_role_tests {
         #[test]
         fn plans_and_servers_without_the_list_are_not_applicable() {
             for skip in [SsoSkip::Plan, SsoSkip::Server] {
-                let mut snap = snapshot();
+                let mut snap = enterprise();
                 snap.sso = Some(SsoAccess { skipped: Some(skip), ..Default::default() });
+                let says = if skip == SsoSkip::Plan { "Scan again" } else { "Not covered by Shipshape" };
                 for f in both(&snap) {
                     assert_eq!(f.status, Status::NotApplicable, "{} {skip:?}", f.id);
-                    assert!(f.note.contains("Not covered by Shipshape"), "{}", f.note);
+                    assert!(f.note.contains(says), "{}", f.note);
                 }
             }
         }
@@ -1662,7 +1669,7 @@ mod org_role_tests {
 
         #[test]
         fn a_list_that_was_not_read_is_unknown_with_the_reason() {
-            let mut snap = snapshot();
+            let mut snap = enterprise();
             sso(&mut snap).credentials = None;
             snap.gaps.push(Gap {
                 area: AREA_SSO_CREDENTIALS.into(),
@@ -1891,9 +1898,10 @@ mod saml_tests {
             assert!(!derived_gaps(&snap).iter().any(|g| g.area == AREA_SAML), "{plan}");
             snap.gaps.push(Gap { area: AREA_SAML.into(), status: 422, message: "Something went wrong".into(), ..Default::default() });
             assert_eq!(iam011(&snap).status, Status::NotApplicable, "{plan}");
-            // A provider GitHub showed all the same is assessed.
+            // The plan decides, as it does for IAM-013 and IAM-014: a provider in the snapshot
+            // (which the collector does not read on these plans) does not change that.
             snap.saml = Some(Saml { provider: true, linked: Some(vec![]) });
-            assert_eq!(iam011(&snap).status, Status::Fail, "{plan}");
+            assert_eq!(iam011(&snap).status, Status::NotApplicable, "{plan}");
         }
     }
 
@@ -1914,19 +1922,22 @@ mod saml_tests {
 
     #[test]
     fn no_organization_provider_depends_on_the_plan() {
-        // Free and Team cannot have SAML: not applicable, with what to do instead, and no tag.
+        // Free and Team cannot have SAML: not applicable, tagged, with what to do instead.
         for plan in ["free", "team"] {
             let mut snap = snapshot();
             snap.org["plan"] = json!(plan);
             let f = iam011(&snap);
             assert_eq!(f.status, Status::NotApplicable, "{plan}");
-            assert!(f.note.contains("needs GitHub Enterprise Cloud") && f.note.contains("IAM-001"), "{}", f.note);
-            assert!(f.upgrade.is_none());
+            assert!(f.note.contains("SAML single sign-on only on GitHub Enterprise Cloud"), "{}", f.note);
+            let up = f.upgrade.expect("tagged");
+            assert_eq!(up.needs, "Needs GitHub Enterprise Cloud");
+            assert!(up.detail.contains("IAM-001"), "{}", up.detail);
             assert!(!derived_gaps(&snap).iter().any(|g| g.area == AREA_SAML), "{plan}");
         }
         // Enterprise Cloud, a legacy plan name or none: SAML may be set where it cannot be seen.
         for plan in [Some("enterprise"), Some("business_plus"), None] {
             let mut snap = snapshot();
+            snap.saml = Some(Saml { provider: false, linked: None });
             match plan {
                 Some(p) => snap.org["plan"] = json!(p),
                 None => {

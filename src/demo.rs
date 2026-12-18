@@ -175,24 +175,11 @@ pub fn snapshot() -> Snapshot {
         "two_factor_insecure": ["lee_fictional"],
         "outside_collaborators": [{"login": "contractor_fictional", "html_url": "https://github.example/contractor_fictional"}],
         "outside_two_factor_disabled": ["contractor_fictional"],
-        // GitHub lists these only for organizations with SAML single sign-on (Enterprise Cloud).
-        // The demo stays on `team` for its plan tags, and shows this list for illustration: the
-        // checks read the plan only for a snapshot that has no such list. Fingerprints are fictional.
-        // Which members have a linked identity would come from `saml` below, which shows no
-        // provider at organization level (the demo is on Team), so IAM-013 and IAM-014 say so.
-        "sso": {
-            "credentials": [
-                {"login": "kai_fictional", "credential_id": 9101, "key_id": 5501, "kind": "token", "scopes": ["repo", "admin:org"],
-                 "authorized_at": "2025-03-10T09:00:00Z", "last_used": "2026-10-30T08:00:00Z", "no_use_recorded": false, "no_expiry": true},
-                {"login": "robin_fictional", "credential_id": 9102, "key_id": 5502, "kind": "token",
-                 "authorized_at": "2026-09-01T09:00:00Z", "last_used": "2026-10-31T10:00:00Z", "no_use_recorded": false,
-                 "expires_at": "2027-03-01T00:00:00Z", "no_expiry": false},
-                {"login": "lee_fictional", "credential_id": 9103, "key_id": 5503, "kind": "ssh_key", "fingerprint": "fictional-fp-old-laptop",
-                 "authorized_at": "2024-10-15T09:00:00Z", "no_use_recorded": true},
-                {"login": "sam_fictional", "credential_id": 9104, "key_id": 5504, "kind": "ssh_key", "fingerprint": "fictional-fp-workstation",
-                 "authorized_at": "2026-10-20T09:00:00Z", "last_used": "2026-10-31T09:00:00Z", "no_use_recorded": false}
-            ]
-        },
+        // The demo is on Team, which has no SAML single sign-on, list of authorized credentials
+        // or audit log API: the collector asks for none of them there, and IAM-011, IAM-013,
+        // IAM-014, ORG-007 and IAM-012 are not applicable, tagged "Needs GitHub Enterprise
+        // Cloud". `enterprise()` below has that data, for the tests.
+        "sso": {"skipped": "plan"},
         "secret_protection": {"repositories": 1, "committers": 4},
         "code_security": {"repositories": 0, "committers": 0},
         "invitations": [{"invitee": "former-intern@example.com", "role": "direct_member", "created_at": "2026-07-20T09:00:00Z", "inviter": "robin_fictional"}],
@@ -216,7 +203,6 @@ pub fn snapshot() -> Snapshot {
         ],
         "org_fork_pr_private": {"run_workflows_from_fork_pull_requests": true, "send_write_tokens_to_workflows": false, "send_secrets_and_variables": true, "require_approval_for_fork_pr_workflows": false}, "org_fork_pr_approval": {"approval_policy": "first_time_contributors_new_to_github"},
         "code_security_defaults": [],
-        "saml": {"provider": false},
         "ip_allow_list": {"enabled": false},
         "enterprise_owners": 0,
         "dependabot_alerts": [
@@ -239,7 +225,7 @@ pub fn snapshot() -> Snapshot {
         ],
         "gaps": [
             {"area": "Organization Actions secrets", "repo": "", "status": 403, "message": "You must be an org admin or have the actions secrets fine-grained permission.", "needed_scopes": "admin:org"},
-            {"area": "Ruleset bypass lists", "repo": "billing", "status": 403, "message": "GitHub returned an organization ruleset without its bypass list; it shows that list only to organization owners.", "needed_scopes": "admin:org"}
+            {"area": "Ruleset bypass lists", "repo": "billing", "status": 403, "message": crate::checks::BYPASS_HIDDEN_ORGANIZATION, "needed_scopes": "admin:org"}
         ],
         "repos": [
             {
@@ -360,6 +346,50 @@ pub fn snapshot() -> Snapshot {
     snap
 }
 
+/// The demo organization on GitHub Enterprise Cloud, with what only that plan shows: its own
+/// SAML identity provider, which every member but noor_fictional has linked to (IAM-011), the
+/// tokens and SSH keys members have authorized for it (IAM-013, IAM-014), and the audit log
+/// (ORG-007, IAM-012). The published demo stays on Team and shows none of this; this is the
+/// fixture that renders and tests those checks with data. Fingerprints are fictional.
+#[cfg(test)]
+pub fn enterprise() -> Snapshot {
+    use crate::model::{AuditEvent, AuditLog, OwnerActivity, Saml, SsoAccess};
+    let mut snap = snapshot();
+    snap.org["plan"] = json!("enterprise");
+    let linked = ["robin_fictional", "sam_fictional", "lee_fictional", "kai_fictional"];
+    snap.saml = Some(Saml { provider: true, linked: Some(linked.map(String::from).to_vec()) });
+    let credentials = serde_json::from_value(json!([
+        {"login": "kai_fictional", "credential_id": 9101, "key_id": 5501, "kind": "token", "scopes": ["repo", "admin:org"],
+         "authorized_at": "2025-03-10T09:00:00Z", "last_used": "2026-10-30T08:00:00Z", "no_use_recorded": false, "no_expiry": true},
+        {"login": "robin_fictional", "credential_id": 9102, "key_id": 5502, "kind": "token",
+         "authorized_at": "2026-09-01T09:00:00Z", "last_used": "2026-10-31T10:00:00Z", "no_use_recorded": false,
+         "expires_at": "2027-03-01T00:00:00Z", "no_expiry": false},
+        {"login": "lee_fictional", "credential_id": 9103, "key_id": 5503, "kind": "ssh_key", "fingerprint": "fictional-fp-old-laptop",
+         "authorized_at": "2024-10-15T09:00:00Z", "no_use_recorded": true},
+        {"login": "sam_fictional", "credential_id": 9104, "key_id": 5504, "kind": "ssh_key", "fingerprint": "fictional-fp-workstation",
+         "authorized_at": "2026-10-20T09:00:00Z", "last_used": "2026-10-31T09:00:00Z", "no_use_recorded": false}
+    ]))
+    .expect("the credentials match the model");
+    snap.sso = Some(SsoAccess { skipped: None, credentials: Some(credentials), unrecognised: 0 });
+    let ev = |action: &str, actor: &str, date: &str, target: &str| AuditEvent {
+        action: action.into(),
+        actor: actor.into(),
+        date: date.into(),
+        target: target.into(),
+    };
+    snap.audit_log = Some(AuditLog {
+        since: "2026-10-02".into(),
+        events: vec![
+            ev("org.disable_two_factor_requirement", "robin_fictional", "2026-10-11", ""),
+            ev("protected_branch.destroy", "sam_fictional", "2026-10-20", "api"),
+        ],
+        ..Default::default()
+    });
+    snap.owner_activity =
+        Some(OwnerActivity { since: "2026-08-03".into(), checked: 4, inactive: vec!["kai_fictional".into()], unread: vec![] });
+    snap
+}
+
 /// A commit that a fictional action's release tag points at.
 const VENDOR_SHA: &str = "5f3c9a1e2b7d4c6f8a0e1d2c3b4a5f6e7d8c9b0a";
 
@@ -436,20 +466,74 @@ mod tests {
     use crate::checks::{self, Status};
     use crate::report;
 
-    /// Checks the demo does not fail: one owner and four owners cannot both be true,
-    /// organization secrets are left unreadable to show a "could not be assessed" check, and
-    /// the demo is on the Team plan, which has no audit log API (ORG-007 shows as not
-    /// applicable, tagged "Needs GitHub Enterprise Cloud"; IAM-012 too). SAML single sign-on
-    /// also needs GitHub Enterprise Cloud (IAM-011).
-    const NOT_IN_DEMO: &[&str] = &["IAM-004", "ACT-010", "IAM-011", "ORG-007", "IAM-012"];
+    /// Checks the demo does not fail: one owner and four owners cannot both be true, and
+    /// organization secrets are left unreadable to show a "could not be assessed" check.
+    const NOT_IN_DEMO: &[&str] = &["IAM-004", "ACT-010"];
+
+    /// Checks whose data GitHub offers only on GitHub Enterprise Cloud. The demo is on Team, so
+    /// they are not applicable there; `enterprise()` shows them with data.
+    const ENTERPRISE_CLOUD_ONLY: [&str; 5] = ["IAM-011", "IAM-013", "IAM-014", "ORG-007", "IAM-012"];
 
     #[test]
     fn demo_fails_every_check_it_can() {
         let audit = checks::run(&snapshot());
-        let not_failing: Vec<_> =
-            audit.findings.iter().filter(|f| f.status != Status::Fail && !NOT_IN_DEMO.contains(&f.id)).map(|f| (f.id, f.status)).collect();
+        let not_failing: Vec<_> = audit
+            .findings
+            .iter()
+            .filter(|f| f.status != Status::Fail && !NOT_IN_DEMO.contains(&f.id) && !ENTERPRISE_CLOUD_ONLY.contains(&f.id))
+            .map(|f| (f.id, f.status))
+            .collect();
         assert!(not_failing.is_empty(), "the demo should trip these checks: {not_failing:?}");
         assert!(audit.score.unwrap() < 60, "score {:?}", audit.score);
+    }
+
+    #[test]
+    fn the_team_demo_shows_no_enterprise_cloud_data_and_says_why() {
+        let snap = snapshot();
+        assert_eq!(snap.org["plan"], "team");
+        let audit = checks::run(&snap);
+        for id in ENTERPRISE_CLOUD_ONLY {
+            let f = audit.findings.iter().find(|f| f.id == id).unwrap();
+            assert_eq!((f.status, f.items.len()), (Status::NotApplicable, 0), "{id}");
+            assert!(
+                f.note.contains("only on GitHub Enterprise Cloud, and this organization is on the `team` plan")
+                    && f.note.contains("not a pass"),
+                "{id}: {}",
+                f.note
+            );
+            let up = f.upgrade.as_ref().unwrap_or_else(|| panic!("{id} is tagged"));
+            assert_eq!(up.needs, "Needs GitHub Enterprise Cloud", "{id}");
+            assert!(up.detail.starts_with("This organization is on the `team` plan. On this plan, "), "{id}: {}", up.detail);
+        }
+        let html = report::render(&snap, &audit, &report::Meta { demo: true, ..Default::default() });
+        assert!(html.contains("<dt>Single sign-on</dt><dd>needs GitHub Enterprise Cloud</dd>"));
+        for never in ["token 5501", "SSH key 5503", "fictional-fp-", "no recorded action since"] {
+            assert!(!html.contains(never), "{never}: Enterprise Cloud data in the Team demo");
+        }
+    }
+
+    #[test]
+    fn the_enterprise_fixture_renders_every_enterprise_cloud_check_with_data() {
+        let snap = enterprise();
+        let audit = checks::run(&snap);
+        let html = report::render(&snap, &audit, &report::Meta { demo: true, ..Default::default() });
+        let expect = [
+            ("IAM-011", "noor_fictional", "member, no linked identity"),
+            ("IAM-013", "kai_fictional token 5501", "classic token (scopes: `admin:org`, `repo`)"),
+            ("IAM-014", "lee_fictional SSH key 5503", "no access recorded"),
+            ("ORG-007", "Two-factor requirement turned off · 2026-10-11", "latest by robin_fictional"),
+            ("IAM-012", "kai_fictional", "no recorded action since 2026-08-03"),
+        ];
+        for (id, name, detail) in expect {
+            let f = audit.findings.iter().find(|f| f.id == id).unwrap();
+            assert_eq!(f.status, Status::Fail, "{id}: {}", f.note);
+            assert!(f.upgrade.is_none(), "{id}: nothing to upgrade on Enterprise Cloud");
+            let item = f.items.iter().find(|i| i.name == name).unwrap_or_else(|| panic!("{id}: {name}"));
+            assert!(item.detail.contains(detail), "{id}: {}", item.detail);
+            assert!(html.contains(&format!(r#"id="f-{id}""#)), "{id} rendered");
+            assert!(html.contains(&report::esc(name)), "{id}: {name} rendered");
+        }
+        assert!(html.contains("organization identity provider; 4 of 5 members linked"));
     }
 
     #[test]

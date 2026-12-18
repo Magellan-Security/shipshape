@@ -9,7 +9,7 @@ pub mod code;
 pub(crate) mod integrations;
 pub mod repos;
 
-pub(crate) use access::{plan_without_saml, role_kind, sso_skip, RoleKind};
+pub(crate) use access::{role_kind, sso_skip, RoleKind};
 pub(crate) use actions::org_actions_off;
 
 use std::collections::{HashMap, HashSet};
@@ -388,15 +388,20 @@ const REQUIREMENTS: &[(&str, Needs, bool, &str)] = &[
     ("SEC-008", Needs::CodeSecurity, true, "A workflow that runs another scanner and fails the build on findings works on any plan, but this finding stays open because its results cannot be uploaded to GitHub code scanning."),
     ("ORG-005", Needs::SecretProtection, false, "Dependabot alerts are free everywhere and can be made the default now. The GitHub recommended configuration also turns on code scanning, which is billed as GitHub Code Security on private repositories; a custom configuration can leave it off."),
     ("IAM-008", Needs::Plan("enterprise"), false, "Limiting these invitations to owners needs GitHub Enterprise Cloud. On this plan, review outside collaborators by hand (see the People section)."),
-    ("IAM-011", Needs::Plan("enterprise"), false, "SAML single sign-on needs GitHub Enterprise Cloud. On this plan, require two-factor authentication (IAM-001) and remove people promptly when they leave."),
+    ("IAM-011", Needs::Plan("enterprise"), false, "On this plan, require two-factor authentication (IAM-001) and remove people promptly when they leave."),
     ("ORG-001", Needs::Plan("enterprise"), false, "Letting members create private repositories but not public ones needs GitHub Enterprise Cloud. On this plan the alternative is to turn member repository creation off."),
     ("ORG-006", Needs::Plan("enterprise"), false, "Private Pages sites need GitHub Enterprise Cloud. On this plan every Pages site is public, so the alternative is to stop members creating Pages sites."),
     ("ACT-012", Needs::Environments, true, ""),
     ("BP-010", Needs::Plan("team"), true, "Required code owner review on private repositories needs GitHub Team or higher."),
     ("IAM-012", Needs::Plan("enterprise"), false, "On this plan, review the owner list by hand (Organization → People, filtered by role)."),
     ("ORG-007", Needs::Plan("enterprise"), false, "On this plan, an owner can review the audit log in the web interface: Organization settings → Archive → Logs → Audit log."),
+    ("IAM-013", Needs::Plan("enterprise"), false, TOKENS_BY_HAND),
+    ("IAM-014", Needs::Plan("enterprise"), false, TOKENS_BY_HAND),
     ("SEC-012", Needs::DelegatedBypass, false, "Until then, have someone review each secret pushed past push protection soon after it happens: the repository's secret scanning alerts can be filtered to bypassed ones."),
 ];
+
+/// What IAM-013 and IAM-014 suggest on a plan without the list they read.
+const TOKENS_BY_HAND: &str = "On this plan, an owner can review the fine-grained personal access tokens that can reach the organization under Organization settings → Personal access tokens → Active tokens; classic tokens and SSH keys are not listed there.";
 
 /// What a check's fix needs, as a fixed label for the check catalogue. Unlike
 /// `upgrade`, it does not depend on any organization's plan.
@@ -511,6 +516,14 @@ pub(crate) const AREA_WORKFLOW_FILES: &str = "Workflow files";
 pub(crate) const AREA_FORK_PRIVATE: &str = "Fork pull request settings";
 pub(crate) const AREA_FORK_APPROVAL: &str = "Fork pull request approval policy";
 pub(crate) const AREA_BYPASS: &str = "Ruleset bypass lists";
+/// The Coverage messages for a ruleset GitHub returned without its bypass list, one per kind of
+/// ruleset. The organization one names the token too, since an owner's classic token without
+/// `admin:org` is not shown the list either (`report::gap_said` words it for an owner's scan).
+pub(crate) const BYPASS_HIDDEN_REPOSITORY: &str =
+    "GitHub returned a repository ruleset without its bypass list; it shows that list only to repository admins.";
+pub(crate) const BYPASS_HIDDEN_ORGANIZATION: &str = "GitHub returned an organization ruleset without its bypass list. It shows that list only to organization owners, and to a classic or OAuth token only when it has the admin:org scope.";
+pub(crate) const BYPASS_HIDDEN_ENTERPRISE: &str =
+    "GitHub returned an enterprise ruleset without its bypass list; it shows that list only to enterprise owners.";
 /// Who a classic branch protection rule exempts from its force-push block (BP-004).
 pub(crate) const AREA_FORCE_PUSH_EXEMPT: &str = "Force-push exemptions";
 pub(crate) const AREA_ORG_FORK_PRIVATE: &str = "Organization fork pull request settings (private repositories)";
@@ -562,7 +575,11 @@ pub(crate) enum Host {
 }
 
 pub(crate) fn host(snap: &Snapshot) -> Host {
-    let api = snap.api_url.as_str();
+    host_of(&snap.api_url)
+}
+
+/// [`host`] from an API root. An empty one is a snapshot written against github.com.
+pub(crate) fn host_of(api: &str) -> Host {
     if api.is_empty() || crate::github::is_dotcom(api) {
         Host::DotCom
     } else if crate::github::is_ghe_com(api) {
@@ -682,7 +699,7 @@ pub(crate) fn org_not_in_snapshot(snap: &Snapshot) -> Vec<&'static str> {
         (AREA_ACTION_ADVISORIES, supply && snap.action_advisories.is_none()),
         (AREA_ACTION_REPOS, supply && snap.action_repos.is_none()),
         (AREA_SSO_CREDENTIALS, snap.sso.is_none() && sso_skip(&snap.api_url, snap.org.get("plan").and_then(|p| p.as_str())).is_none()),
-        (AREA_SAML, snap.saml.is_none() && host(snap) == Host::DotCom && !plan_without_saml(snap)),
+        (AREA_SAML, snap.saml.is_none() && host(snap) == Host::DotCom && no_enterprise_cloud(snap).is_none()),
     ]
     .into_iter()
     .chain(audit::missing(snap))
@@ -924,7 +941,7 @@ pub fn derived_gaps(snap: &Snapshot) -> Vec<Gap> {
     }
     // No identity provider at organization level, on a plan that may have one elsewhere: no call
     // failed, but whether single sign-on is set up could not be seen.
-    let no_provider = snap.saml.as_ref().is_some_and(|s| !s.provider) && !plan_without_saml(snap);
+    let no_provider = snap.saml.as_ref().is_some_and(|s| !s.provider) && no_enterprise_cloud(snap).is_none();
     if no_provider && host(snap) == Host::DotCom && !has_gap(AREA_SAML, "") {
         out.push(Gap { area: AREA_SAML.into(), status: 200, message: NO_ORG_PROVIDER.into(), ..Default::default() });
     }
@@ -957,16 +974,53 @@ pub fn add_derived_gaps(snap: &mut Snapshot) {
     snap.gaps.sort_by(|a, b| (&a.area, &a.repo).cmp(&(&b.area, &b.repo)));
 }
 
-/// Checks that do not apply on a lower plan because GitHub offers their data only on a higher
-/// one, not because nothing is wrong. `upgrade` tags them there too.
-const DATA_NEEDS_PLAN: &[&str] = &["ORG-007", "IAM-012"];
+/// Checks whose data GitHub offers only on GitHub Enterprise Cloud: (check, what GitHub offers
+/// only there, what that leaves Shipshape unable to do). On Free and Team every one of them is
+/// not applicable, decided here for all of them ([`enterprise_cloud_only`], called from `run`)
+/// rather than by each check, and `upgrade` tags them "Needs GitHub Enterprise Cloud". The
+/// collector asks for none of this data on those plans.
+const ENTERPRISE_CLOUD_DATA: &[(&str, &str, &str)] = &[
+    ("IAM-011", "SAML single sign-on", "no member can have a linked SAML identity to check"),
+    ("IAM-013", SSO_LIST, "Shipshape cannot see which personal access tokens have no expiry date"),
+    ("IAM-014", SSO_LIST, "Shipshape cannot see which tokens and SSH keys have gone unused"),
+    ("ORG-007", "the audit log API", "Shipshape cannot read the audit log"),
+    ("IAM-012", "the audit log API", "Shipshape cannot read owner activity in the audit log"),
+];
+
+const SSO_LIST: &str = "the list of tokens and SSH keys members have authorized for SAML single sign-on";
+
+/// The plan, when it is one on which GitHub offers none of the data in
+/// [`ENTERPRISE_CLOUD_DATA`]: `free` or `team`, on github.com (or GHE.com, which has neither).
+/// Never on GitHub Enterprise Server, where plans work differently, and never for a legacy or
+/// unread plan name, which is not taken to rule anything out. An empty API root is a snapshot
+/// written against github.com.
+pub(crate) fn plan_without_enterprise_cloud<'a>(api_url: &str, plan: Option<&'a str>) -> Option<&'a str> {
+    plan.filter(|p| host_of(api_url) != Host::Server && matches!(*p, "free" | "team"))
+}
+
+/// [`plan_without_enterprise_cloud`] for a snapshot.
+pub(crate) fn no_enterprise_cloud(snap: &Snapshot) -> Option<&str> {
+    plan_without_enterprise_cloud(&snap.api_url, snap.org.get("plan").and_then(|v| v.as_str()))
+}
+
+/// The outcome of a check in [`ENTERPRISE_CLOUD_DATA`] on a plan without that data: not
+/// applicable, saying why. None for any other check or plan.
+fn enterprise_cloud_only(snap: &Snapshot, id: &str) -> Option<Outcome> {
+    let (_, data, without) = ENTERPRISE_CLOUD_DATA.iter().find(|(check, ..)| *check == id)?;
+    let plan = no_enterprise_cloud(snap)?;
+    let note = format!(
+        "GitHub offers {data} only on GitHub Enterprise Cloud, and this organization is on the `{plan}` plan, so {without}. Not applicable here is not a pass: it means GitHub has nothing to show on this plan."
+    );
+    Some(Outcome::from_items(Vec::new(), 0, 0, &note))
+}
 
 /// Whether fixing a failing check needs more than the organization has.
 /// Nothing is claimed when the plan is unknown or the API is not github.com's
 /// (plans and billing work differently on GitHub Enterprise Server).
 fn upgrade(c: &Ctx, id: &str, o: &Outcome) -> Option<Upgrade> {
-    // A check whose data only a higher plan offers is tagged where it does not apply for that reason.
-    let shown = o.status == Status::Fail || (o.status == Status::NotApplicable && DATA_NEEDS_PLAN.contains(&id));
+    // A check whose data only Enterprise Cloud offers is tagged where it does not apply for that reason.
+    let data_needs_plan = ENTERPRISE_CLOUD_DATA.iter().any(|(check, ..)| *check == id);
+    let shown = o.status == Status::Fail || (o.status == Status::NotApplicable && data_needs_plan);
     if !shown || c.snap.api_url.trim_end_matches('/') != "https://api.github.com" {
         return None;
     }
@@ -1237,8 +1291,14 @@ pub fn run(snap: &Snapshot) -> Audit {
     let mut findings: Vec<Finding> = all()
         .into_iter()
         .map(|c| {
-            let mut o = (c.run)(&ctx);
-            add_hidden(&mut o, &c, hidden.as_ref(), actions_off);
+            let mut o = match enterprise_cloud_only(snap, c.id) {
+                Some(o) => o,
+                None => {
+                    let mut o = (c.run)(&ctx);
+                    add_hidden(&mut o, &c, hidden.as_ref(), actions_off);
+                    o
+                }
+            };
             // Nothing wrong in what was read, but part was unread. With half or
             // more unread that is not a pass; otherwise say so on the finding.
             if o.status == Status::Pass && o.unknown > 0 {
@@ -1343,6 +1403,43 @@ mod tests {
             assert!(!c.why.is_empty() && !c.fix.is_empty(), "{} needs why and fix text", c.id);
             assert!(c.refs.iter().all(|r| r.starts_with("https://")), "{} has a non-https reference", c.id);
         }
+    }
+
+    #[test]
+    fn enterprise_cloud_only_checks_are_decided_in_one_place() {
+        let ids: Vec<&str> = ENTERPRISE_CLOUD_DATA.iter().map(|(id, ..)| *id).collect();
+        assert_eq!(ids, ["IAM-011", "IAM-013", "IAM-014", "ORG-007", "IAM-012"]);
+        for id in &ids {
+            assert!(all().iter().any(|c| c.id == *id), "{id} is a check");
+            assert_eq!(plan_requirement(id), Some("Needs GitHub Enterprise Cloud"), "{id} in the catalogue");
+        }
+        // With the data in the snapshot or without it, Free and Team decide the same way.
+        for plan in ["free", "team"] {
+            for mut snap in [crate::demo::enterprise(), crate::demo::snapshot()] {
+                snap.org["plan"] = serde_json::json!(plan);
+                let audit = run(&snap);
+                for id in &ids {
+                    let f = audit.findings.iter().find(|f| f.id == *id).unwrap();
+                    assert_eq!((f.status, f.items.len()), (Status::NotApplicable, 0), "{id} {plan}");
+                    assert_eq!(f.upgrade.as_ref().map(|u| u.needs.as_str()), Some("Needs GitHub Enterprise Cloud"), "{id} {plan}");
+                }
+            }
+        }
+        // Not on Enterprise Cloud, a legacy or unread plan, or GitHub Enterprise Server.
+        assert_eq!(plan_without_enterprise_cloud("https://api.github.com", Some("team")), Some("team"));
+        assert_eq!(plan_without_enterprise_cloud("", Some("free")), Some("free"));
+        for (api, plan) in [
+            ("https://api.github.com", Some("enterprise")),
+            ("https://api.github.com", Some("business_plus")),
+            ("https://api.github.com", None),
+            ("https://ghe.example.com/api/v3", Some("team")),
+        ] {
+            assert_eq!(plan_without_enterprise_cloud(api, plan), None, "{api} {plan:?}");
+        }
+        // IAM-008 reads a real setting: on Team it still fails, with the tag.
+        let f = run(&crate::demo::snapshot()).findings.into_iter().find(|f| f.id == "IAM-008").unwrap();
+        assert_eq!(f.status, Status::Fail);
+        assert_eq!(f.upgrade.map(|u| u.needs), Some("Needs GitHub Enterprise Cloud".to_string()));
     }
 
     #[test]

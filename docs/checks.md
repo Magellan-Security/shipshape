@@ -266,6 +266,8 @@ Medium · Identity & access
 
 **How to fix it.** Ask each listed member to replace the token with one that expires, then revoke its authorization: People → the member → SAML identity linked → Authorized credentials (with enterprise-level SAML, the enterprise's People page). Revoking removes the authorization; it does not delete the token. To block such tokens from the organization, set a maximum lifetime: Organization settings → Personal access tokens → Tokens (classic) tab → Set maximum lifetimes for personal access tokens. If your organization or enterprise already has such a policy, these tokens are already blocked from the organization even though they are still listed; Shipshape cannot read that policy. Fine-grained tokens have a default maximum of 366 days unless that policy was changed.
 
+**Plan.** Needs GitHub Enterprise Cloud. See [Plans and paid features](../README.md#plans-and-paid-features).
+
 **References**
 
 - <https://docs.github.com/en/organizations/managing-programmatic-access-to-your-organization/setting-a-personal-access-token-policy-for-your-organization#enforcing-a-maximum-lifetime-policy-for-personal-access-tokens>
@@ -281,6 +283,8 @@ Low · Identity & access
 **Why it matters.** Each authorized token or SSH key is a way into the organization's repositories. One that GitHub has not recorded as accessed for months is often forgotten, and if it leaks, nobody is watching for it to be used. Shipshape goes by the date GitHub gives as the credential's last access; GitHub does not say whether that date counts only access to this organization, so the owner may still be using a listed token or key. GitHub lists authorized tokens and SSH keys only for organizations that use SAML single sign-on, which needs GitHub Enterprise Cloud.
 
 **How to fix it.** People → the member → SAML identity linked → Authorized credentials: for each listed one, ask the member whether they still need it, and revoke it if not. Revoking does not delete the token or key; the member can authorize it again or create a new one if they need it later.
+
+**Plan.** Needs GitHub Enterprise Cloud. See [Plans and paid features](../README.md#plans-and-paid-features).
 
 **References**
 

@@ -355,7 +355,19 @@ pub fn summary_line(snap: &Snapshot) -> Option<String> {
         }
         needed.sort_unstable();
         let fix = add_scopes(snap.viewer.token_kind.as_deref(), &snap.api_url, &needed);
-        return Some(format!("To read what was missed{fix}{owner}"));
+        let mut line = format!("To read what was missed{fix}");
+        // Scopes that are not read-only are never suggested without saying so.
+        let writes: Vec<String> = needed.iter().filter(|s| s.starts_with("admin:")).map(|s| format!("`{s}`")).collect();
+        if let Some((last, rest)) = writes.split_last() {
+            let names = if rest.is_empty() { last.clone() } else { format!("{} and {last}", rest.join(", ")) };
+            let ended = line.ends_with('.');
+            line.truncate(line.trim_end_matches('.').len());
+            line.push_str(&format!(" ({names} would also let the token make changes, which Shipshape never does)"));
+            if ended {
+                line.push('.');
+            }
+        }
+        return Some(format!("{line}{owner}"));
     }
     let list = permission_list(&refused)?;
     Some(format!("To read what was missed, give the token (or its GitHub App) {list}.{owner}"))
@@ -863,29 +875,35 @@ mod tests {
         );
         assert_eq!(
             summary_line(&s).unwrap(),
-            "To read what was missed, with the GitHub CLI: `gh auth refresh -s admin:org,admin:org_hook`"
+            "To read what was missed, with the GitHub CLI: `gh auth refresh -s admin:org,admin:org_hook` (`admin:org` and `admin:org_hook` would also let the token make changes, which Shipshape never does)"
         );
         // GitHub Enterprise Server: the CLI needs the host.
         let mut ghes = s.clone();
         ghes.api_url = "https://ghe.example.com/api/v3".into();
         assert_eq!(
             summary_line(&ghes).unwrap(),
-            "To read what was missed, with the GitHub CLI: `gh auth refresh --hostname ghe.example.com -s admin:org,admin:org_hook`"
+            "To read what was missed, with the GitHub CLI: `gh auth refresh --hostname ghe.example.com -s admin:org,admin:org_hook` (`admin:org` and `admin:org_hook` would also let the token make changes, which Shipshape never does)"
         );
         // GHE.com data residency: the CLI knows the host without `api.`.
         ghes.api_url = "https://api.octocorp.ghe.com".into();
         assert!(summary_line(&ghes).unwrap().contains("`gh auth refresh --hostname octocorp.ghe.com -s "));
         // A host that is not one goes into no command.
         ghes.api_url = "https://ghe.example.com;rm -rf ~/api/v3".into();
-        assert_eq!(summary_line(&ghes).unwrap(), "To read what was missed, add the scopes `admin:org`, `admin:org_hook` to the token.");
+        assert_eq!(
+            summary_line(&ghes).unwrap(),
+            "To read what was missed, add the scopes `admin:org`, `admin:org_hook` to the token (`admin:org` and `admin:org_hook` would also let the token make changes, which Shipshape never does)."
+        );
         // A classic personal access token is edited on GitHub, not with the CLI.
         let mut pat = s.clone();
         pat.viewer.token_kind = Some("classic".into());
         pat.viewer.role = Some("member".into());
         assert_eq!(
             summary_line(&pat).unwrap(),
-            "To read what was missed, add the scopes `admin:org`, `admin:org_hook` to the token. Run it as an organization owner too."
+            "To read what was missed, add the scopes `admin:org`, `admin:org_hook` to the token (`admin:org` and `admin:org_hook` would also let the token make changes, which Shipshape never does). Run it as an organization owner too."
         );
+        // A read-only scope needs no such warning.
+        let audit_log = snap(Some("repo"), Some("oauth"), vec![gap("Audit log", 403, "read:audit_log", "")]);
+        assert_eq!(summary_line(&audit_log).unwrap(), "To read what was missed, with the GitHub CLI: `gh auth refresh -s read:audit_log`");
         // Scopes from a replayed header never reach a command unchecked.
         let hostile = snap(Some("repo"), None, vec![gap("Organization webhooks", 403, "x;curl evil|sh", "")]);
         assert_eq!(summary_line(&hostile), None);

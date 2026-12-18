@@ -177,6 +177,35 @@ fn unread(snap: &Snapshot, missing: impl Fn(&Repo) -> bool) -> String {
     }
 }
 
+/// The "GitHub said" column for a gap: its message, except for an organization ruleset's hidden
+/// bypass list when the scan ran as an organization owner. Owners are shown that list, so
+/// "only to organization owners" would read as if the account was not one; the token is what
+/// hid it. Recognised by its area and the scope recorded with it, so an older snapshot's
+/// wording is replaced too.
+fn gap_said(gap: &Gap, snap: &Snapshot) -> String {
+    let owner = snap.viewer.role.as_deref() == Some("admin");
+    let org_ruleset = gap.area == crate::checks::AREA_BYPASS && gap.needed_scopes.split(',').any(|s| s.trim() == "admin:org");
+    if !(owner && org_ruleset) {
+        return gap.message.clone();
+    }
+    let token = if advice::classic_scopes(snap).is_some() {
+        "a classic or OAuth token is shown it only with the admin:org scope."
+    } else {
+        "GitHub does not document which permission a fine-grained token or GitHub App needs to be shown it."
+    };
+    format!("GitHub returned an organization ruleset without its bypass list. This scan ran as an organization owner, who can see that list, so the token is what hid it: {token}")
+}
+
+/// " (it would also let the token make changes, which Shipshape never does)" for a scope that
+/// is not read-only (`admin:org`, `admin:org_hook`), so no advice to add one goes without it.
+fn writes_too(scope: &str) -> &'static str {
+    if scope.starts_with("admin:") {
+        " (it would also let the token make changes, which Shipshape never does)"
+    } else {
+        ""
+    }
+}
+
 /// What would let the scan read something it was refused.
 fn gap_hint(gap: &Gap, snap: &Snapshot) -> String {
     let message = gap.message.to_ascii_lowercase();
@@ -260,7 +289,7 @@ fn gap_hint(gap: &Gap, snap: &Snapshot) -> String {
             }
             _ => " to the token".to_string(),
         };
-        return format!("Add the <code>{}</code> scope{how}{also}", esc(scope));
+        return format!("Add the <code>{}</code> scope{how}{}{also}", esc(scope), writes_too(scope));
     }
     // GitHub lists every scope that would do; any one of them is enough.
     let scope = gap.needed_scopes.split(',').map(str::trim).find(|s| !s.is_empty()).unwrap_or("");
@@ -1718,11 +1747,15 @@ fn token_card(h: &mut String, snap: &Snapshot) {
 
 /// The Coverage line for single sign-on. Plain text; the caller escapes it.
 fn sso_line(snap: &Snapshot) -> String {
-    use crate::checks::{host, plan_without_saml, recorded_gap, Host, AREA_SAML};
+    use crate::checks::{host, no_enterprise_cloud, recorded_gap, Host, AREA_SAML};
     match host(snap) {
         Host::GheCom => return "not applicable (GHE.com uses Enterprise Managed Users)".into(),
         Host::Server => return "not applicable (set for the whole GitHub Enterprise Server instance)".into(),
         Host::DotCom => {}
+    }
+    // As IAM-011, IAM-013 and IAM-014 do: the plan decides, whatever the snapshot holds.
+    if no_enterprise_cloud(snap).is_some() {
+        return "needs GitHub Enterprise Cloud".into();
     }
     match &snap.saml {
         Some(s) if s.provider => match (s.linked_logins(), crate::model::full_member_list(snap)) {
@@ -1738,7 +1771,6 @@ fn sso_line(snap: &Snapshot) -> String {
                 "organization identity provider; the full member list was not read, so who has not linked is not known".into()
             }
         },
-        _ if plan_without_saml(snap) => "needs GitHub Enterprise Cloud".into(),
         Some(_) => "none shown at organization level (enterprise SAML and Enterprise Managed Users are not visible)".into(),
         None if recorded_gap(snap, AREA_SAML, "").is_some() => "not read".into(),
         None => "not in this snapshot".into(),
@@ -1747,17 +1779,33 @@ fn sso_line(snap: &Snapshot) -> String {
 
 /// The Coverage line for the IP allow list. Plain text; the caller escapes it.
 fn ip_allow_line(snap: &Snapshot) -> String {
-    use crate::checks::{host, plan_without_saml, recorded_gap, Host, AREA_IP_ALLOW_LIST};
+    use crate::checks::{host, no_enterprise_cloud, recorded_gap, Host, AREA_IP_ALLOW_LIST};
     match (&snap.ip_allow_list, host(snap)) {
         (_, Host::Server) => "not read on GitHub Enterprise Server".into(),
         (None, _) if recorded_gap(snap, AREA_IP_ALLOW_LIST, "").is_some() => "not read".into(),
         (None, _) => "not in this snapshot".into(),
         (Some(ip), _) if ip.enabled => "on at organization level".into(),
         // The IP allow list, like SAML, is a GitHub Enterprise Cloud feature.
-        (Some(_), Host::DotCom) if plan_without_saml(snap) => "GitHub Enterprise Cloud only".into(),
+        (Some(_), Host::DotCom) if no_enterprise_cloud(snap).is_some() => "GitHub Enterprise Cloud only".into(),
         (Some(_), _) => "off at organization level (an enterprise list or an identity provider's list is not visible)".into(),
     }
 }
+
+/// What Shipshape does not read or judge, one entry per item: the report's "Not covered by
+/// Shipshape" card and the README's "What it does not do" list say the same, and a test
+/// compares them (README links are compared by their text). Backticks mark code.
+pub(crate) const NOT_COVERED: &[&str] = &[
+    "OAuth app access restrictions. GitHub's API does not show this setting. On GitHub Enterprise Cloud the audit log records when it changes, but only within its retention period; ORG-007 lists the restrictions turned off in the last 30 days. Check Organization settings → Third-party Access → OAuth app policy by hand. New organizations have it on by default.",
+    "Whether SAML single sign-on is required. GitHub's API shows whether the organization has its own identity provider and which members have linked to it, not the requirement itself. Shipshape lists members without a linked identity (IAM-011). SAML set on an enterprise account and Enterprise Managed Users are not visible to an organization's token.",
+    "Enterprise policies. GitHub shows enterprise settings only to enterprise owners. Where an enterprise setting appears in the organization's own data (inherited runner groups, enterprise organization roles, enterprise rulesets), Shipshape reads it there. An enterprise IP allow list or an identity provider's allow list is not visible.",
+    "Personal access tokens and SSH keys, except in organizations that use SAML single sign-on: there GitHub lists the ones members have authorized for the organization, and Shipshape checks them for no expiry date and no recent recorded access. Outside collaborators' tokens are never listed. Elsewhere GitHub offers no such list to an organization-level token: fine-grained tokens can be listed only by a GitHub App, and the full inventory is an enterprise-owner export. Token policies (restricting classic tokens, approving fine-grained ones, maximum lifetimes) and SSH certificate authorities have no API to read.",
+    "The audit log beyond a fixed list of security-relevant changes and owner activity (GitHub Enterprise Cloud only). Shipshape does not look for unusual activity, and it cannot list dormant members: GitHub's dormant-user report is an enterprise report with no organization API. Secret scanning changes made through code security configurations are not interpreted.",
+    "The contents of your code. Shipshape reads settings and workflow files; it does not scan source for secrets or vulnerabilities. It reports whether GitHub's scanners are on and what they have found.",
+    "Full workflow analysis. Workflow files are parsed as YAML (aliases expanded, flow style and quoting resolved) and searched for known patterns. Shipshape does not run them or evaluate expressions, and does not read reusable workflows or composite actions in other repositories. A file its parser rejects is read line by line instead, and a file over its size, depth or alias limits, or a JSON-style file it cannot parse, is not assessed; each is listed under Coverage. A dedicated workflow linter such as zizmor goes deeper.",
+    "Actions policies for events. Since 2 December 2026 GitHub blocks `pull_request_target` in public repositories unless an Actions policy allows it. Shipshape does not read those policies, so ACT-001 still lists such a workflow (and says GitHub blocks it by default), and an attack path that rests on it is listed as not fully assessed.",
+    "Some ruleset bypass lists. GitHub returns a ruleset's bypass list only to people who can edit that ruleset (for example repository admins for a repository ruleset, organization owners for an organization ruleset and enterprise owners for an enterprise ruleset), and only when the token allows it: a classic token needs `admin:org` for an organization ruleset. Where a list is hidden, the administrator-bypass check is marked not assessed for that repository, unless another rule on the branch already shows a bypass. GitHub does say whether the account running the scan can bypass each ruleset, and the report repeats that answer where it is plain (an organization owner who cannot, or an account that can at any time). It is never counted as a pass: it describes one account, not the list. Bypasses that already happened (Rule Insights) are not read.",
+    "Organizations with thousands of repositories will hit the API rate limit (about 16 requests per repository, plus one for each ruleset that protects a default branch, and up to 50 audit log requests on Enterprise Cloud, an endpoint GitHub also limits to 1,750 an hour). Use `--repo` to scope a run.",
+];
 
 /// What the demo report says instead of a change to the token.
 const DEMO_HINT: &str = "Nothing to change: this is the fictional demo organization. On a real organization, this column says which scope or permission to add, if any.";
@@ -1849,7 +1897,7 @@ fn coverage(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, inspect
                 h,
                 r###"<tr><td class="name">{}</td><td>{place}</td><td class="detail">{status}{}</td><td class="detail">{how}</td></tr>"###,
                 esc(&g.gap.area),
-                esc(&g.gap.message),
+                esc(&gap_said(g.gap, snap)),
             );
         }
         h.push_str("</tbody></table></div>");
@@ -1872,19 +1920,11 @@ fn coverage(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, inspect
         h.push_str("</tbody></table></div></div>");
     }
 
-    h.push_str(
-        r###"<div class="card"><h3>Not covered by Shipshape</h3><ul class="plain">
-<li>OAuth app access restrictions. GitHub's API does not show this setting. On GitHub Enterprise Cloud the audit log records when it changes, but only within its retention period; ORG-007 lists the restrictions turned off in the last 30 days. Check Organization settings → Third-party Access → OAuth app policy by hand. New organizations have it on by default.</li>
-<li>Whether SAML single sign-on is required. GitHub's API shows whether the organization has its own identity provider and which members have linked to it, not the requirement itself. Shipshape lists members without a linked identity (IAM-011). SAML set on an enterprise account and Enterprise Managed Users are not visible to an organization's token.</li>
-<li>Enterprise policies. GitHub shows enterprise settings only to enterprise owners. Where an enterprise setting appears in the organization's own data (inherited runner groups, enterprise organization roles, enterprise rulesets), Shipshape reads it there. An enterprise IP allow list or an identity provider's allow list is not visible.</li>
-<li>The audit log beyond a fixed list of security-relevant changes and owner activity (GitHub Enterprise Cloud only). Shipshape does not look for unusual activity, and it cannot list dormant members: GitHub's dormant-user report is an enterprise report with no organization API. Secret scanning changes made through code security configurations are not interpreted.</li>
-<li>Personal access tokens and SSH keys, except in organizations that use SAML single sign-on: there GitHub lists the ones members have authorized for the organization, and Shipshape checks them for no expiry date and no recent recorded access. Outside collaborators' tokens are never listed. Elsewhere GitHub offers no such list to an organization-level token: fine-grained tokens can be listed only by a GitHub App, and the full inventory is an enterprise-owner export. Token policies (restricting classic tokens, approving fine-grained ones, maximum lifetimes) and SSH certificate authorities have no API to read.</li>
-<li>The contents of your code. Shipshape reads settings and workflow files; it does not scan source for secrets or vulnerabilities. It reports whether GitHub's scanners are on and what they have found.</li>
-<li>Workflow files are parsed as YAML (aliases expanded, flow style and quoting resolved) and searched for known patterns. Shipshape does not run them or evaluate expressions. A file its parser rejects is read line by line instead, and a file over its size, depth or alias limits, or a JSON-style file it cannot parse, is not assessed; each is listed under Coverage. A dedicated workflow linter such as zizmor goes deeper.</li>
-<li>Some ruleset bypass lists. GitHub returns a ruleset's bypass list only to people who can edit that ruleset (for example repository admins for a repository ruleset, organization owners for an organization ruleset and enterprise owners for an enterprise ruleset), and only when the token allows it: a classic token needs <code>admin:org</code> for an organization ruleset. Where a list is hidden, the administrator-bypass check is marked not assessed for that repository, unless another rule on the branch already shows a bypass. GitHub does say whether the account running the scan can bypass each ruleset, and the report repeats that answer where it is plain (an organization owner who cannot, or an account that can at any time). It is never counted as a pass: it describes one account, not the list. Bypasses that already happened (Rule Insights) are not read.</li>
-</ul></div></div></section>
-"###,
-    );
+    h.push_str(r###"<div class="card"><h3>Not covered by Shipshape</h3><ul class="plain">"###);
+    for item in NOT_COVERED {
+        let _ = write!(h, "\n<li>{}</li>", rich(item));
+    }
+    h.push_str("\n</ul></div></div></section>\n");
 }
 
 #[cfg(test)]
@@ -2017,7 +2057,9 @@ mod tests {
         let mut snap = crate::demo::snapshot();
         assert_eq!(sso_line(&snap), "needs GitHub Enterprise Cloud");
         assert_eq!(ip_allow_line(&snap), "GitHub Enterprise Cloud only");
+        // On Enterprise Cloud, as a scan reads it with no organization provider shown.
         snap.org["plan"] = serde_json::json!("enterprise");
+        snap.saml = Some(Saml { provider: false, linked: None });
         assert!(sso_line(&snap).starts_with("none shown at organization level"));
         assert!(ip_allow_line(&snap).starts_with("off at organization level"));
         snap.saml = Some(Saml { provider: true, linked: Some(vec!["robin_fictional".into(), "noor_fictional".into()]) });
@@ -2037,8 +2079,11 @@ mod tests {
             snap.gaps.push(Gap { area: area.into(), status: 422, ..Default::default() });
         }
         assert_eq!((sso_line(&snap), ip_allow_line(&snap)), ("not read".to_string(), "not read".to_string()));
-        // On Free and Team, unread single sign-on is still a feature the plan does not have.
+        // On Free and Team, unread single sign-on is still a feature the plan does not have, and
+        // a provider in the snapshot does not change that (IAM-011 is not applicable there too).
         snap.org["plan"] = serde_json::json!("team");
+        assert_eq!(sso_line(&snap), "needs GitHub Enterprise Cloud");
+        snap.saml = Some(Saml { provider: true, linked: Some(vec![]) });
         assert_eq!(sso_line(&snap), "needs GitHub Enterprise Cloud");
         snap.org["plan"] = serde_json::json!("enterprise");
         // Linked identities read, but not by a member: the member list is what is missing.
@@ -2062,12 +2107,15 @@ mod tests {
         let html = render(&snap, &crate::checks::run(&snap), &Meta::default());
         assert!(html.contains("<dt>Enterprise</dt><dd>part of an enterprise account"));
         // What is not read says why, in the card and the README alike.
-        for text in [html.as_str(), include_str!("../README.md")] {
-            assert!(text.contains("OAuth app access restrictions. GitHub's API does not show this setting."));
-            assert!(text.contains("Whether SAML single sign-on is required."));
-            assert!(text.contains("Enterprise policies. GitHub shows enterprise settings only to enterprise owners."));
-            assert!(!text.contains("Shipshape does not read them"));
+        // (The README and the card say the same: not_covered_says_what_the_readme_says.)
+        for said in [
+            "OAuth app access restrictions. GitHub's API does not show this setting.",
+            "Whether SAML single sign-on is required.",
+            "Enterprise policies. GitHub shows enterprise settings only to enterprise owners.",
+        ] {
+            assert!(html.contains(&esc(said)), "{said}");
         }
+        assert!(!html.contains("Shipshape does not read them"));
     }
 
     #[test]
@@ -2133,17 +2181,96 @@ mod tests {
             needed_scopes: scopes.into(),
             ..Default::default()
         };
-        let gaps = [
-            hidden("GitHub returned a repository ruleset without its bypass list; it shows that list only to repository admins.", ""),
-            hidden(
-                "GitHub returned an organization ruleset without its bypass list; it shows that list only to organization owners.",
-                "admin:org",
-            ),
-        ];
+        let gaps = [hidden(crate::checks::BYPASS_HIDDEN_REPOSITORY, ""), hidden(crate::checks::BYPASS_HIDDEN_ORGANIZATION, "admin:org")];
         let groups = gap_groups(&gaps);
         assert_eq!(groups.len(), 2);
         assert!(gap_hint(groups[1].gap, &with(Some("repo"))).contains("-s admin:org"));
         assert!(!gap_hint(groups[0].gap, &with(Some("repo"))).contains("gh auth refresh"));
+    }
+
+    /// `[text](url)` as `text`, the way the report shows a README link.
+    fn link_text(s: &str) -> String {
+        let mut out = String::new();
+        let mut rest = s;
+        while let Some(open) = rest.find('[') {
+            let tail = &rest[open + 1..];
+            let Some(close) = tail.find("](") else { break };
+            let Some(end) = tail[close + 2..].find(')') else { break };
+            out.push_str(&rest[..open]);
+            out.push_str(&tail[..close]);
+            rest = &tail[close + 2 + end + 1..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    #[test]
+    fn not_covered_says_what_the_readme_says() {
+        let readme = include_str!("../README.md");
+        let start = readme.find("## What it does not do\n\n").expect("the README section") + "## What it does not do\n\n".len();
+        let section = &readme[start..];
+        let section = &section[..section.find("\n## ").expect("a next section")];
+        let mut items: Vec<String> = Vec::new();
+        for line in section.trim_end().lines() {
+            match (line.strip_prefix("- "), items.last_mut()) {
+                (Some(first), _) => items.push(first.to_string()),
+                (None, Some(item)) => {
+                    item.push(' ');
+                    item.push_str(line.trim());
+                }
+                (None, None) => panic!("text before the first item: {line}"),
+            }
+        }
+        let items: Vec<String> = items.iter().map(|i| link_text(i)).collect();
+        assert_eq!(items, NOT_COVERED, "README \"What it does not do\" and report::NOT_COVERED differ");
+        // Every entry is in the card, in order.
+        let snap = crate::demo::snapshot();
+        let html = render(&snap, &checks::run(&snap), &Meta::default());
+        let card = &html[html.find("<h3>Not covered by Shipshape</h3>").expect("the card")..];
+        let mut at = 0;
+        for item in NOT_COVERED {
+            let li = format!("<li>{}</li>", rich(item));
+            at += card[at..].find(&li).unwrap_or_else(|| panic!("not in the card, or out of order: {item}"));
+        }
+        assert_eq!(link_text("a [zizmor](https://example.invalid/z) b"), "a zizmor b");
+    }
+
+    #[test]
+    fn a_hidden_organization_bypass_list_is_worded_for_an_owner_scan() {
+        use crate::checks::{AREA_BYPASS, BYPASS_HIDDEN_ORGANIZATION};
+        // The demo scans as an owner with a classic token without `admin:org`.
+        let snap = crate::demo::snapshot();
+        let html = render(&snap, &checks::run(&snap), &Meta::default());
+        let row = &html[html.find("<td class=\"name\">Ruleset bypass lists</td>").expect("the row")..];
+        let row = &row[..row.find("</tr>").unwrap()];
+        assert!(row.contains("This scan ran as an organization owner, who can see that list, so the token is what hid it: a classic or OAuth token is shown it only with the admin:org scope."), "{row}");
+        assert!(!row.contains("only to organization owners"), "{row}");
+        // Wherever `admin:org` is suggested for it, so is the warning that it also writes.
+        assert!(row.contains("Add the <code>admin:org</code> scope") && row.contains("make changes, which Shipshape never does"), "{row}");
+        // An older snapshot's wording is replaced too; a fine-grained token is not told about scopes.
+        let old = Gap {
+            area: AREA_BYPASS.into(),
+            repo: "billing".into(),
+            status: 403,
+            message: "GitHub returned an organization ruleset without its bypass list; it shows that list only to organization owners."
+                .into(),
+            needed_scopes: "admin:org".into(),
+            ..Default::default()
+        };
+        let mut fine = snap.clone();
+        fine.viewer.scopes = None;
+        let said = gap_said(&old, &fine);
+        assert!(said.contains("organization owner, who can see that list") && said.contains("does not document"), "{said}");
+        // Not an owner: GitHub's reason stands, with the token's part in it.
+        let mut member = snap.clone();
+        member.viewer.role = Some("member".into());
+        let new = Gap { message: BYPASS_HIDDEN_ORGANIZATION.into(), ..old.clone() };
+        assert_eq!(gap_said(&new, &member), BYPASS_HIDDEN_ORGANIZATION);
+        assert!(BYPASS_HIDDEN_ORGANIZATION
+            .contains("only to organization owners, and to a classic or OAuth token only when it has the admin:org scope"));
+        // Other rows are left as GitHub said them.
+        let other = Gap { area: "Organization webhooks".into(), message: "Not Found".into(), needed_scopes: "admin:org".into(), ..old };
+        assert_eq!(gap_said(&other, &snap), "Not Found");
     }
 
     #[test]
@@ -2223,7 +2350,10 @@ mod tests {
         // A classic personal access token is edited on GitHub.
         ghes.viewer.token_kind = Some("classic".into());
         let hint = gap_hint(&Gap { needed_scopes: "admin:org_hook".into(), ..said }, &ghes);
-        assert_eq!(hint, "Add the <code>admin:org_hook</code> scope to the token");
+        assert_eq!(
+            hint,
+            "Add the <code>admin:org_hook</code> scope to the token (it would also let the token make changes, which Shipshape never does)"
+        );
     }
 
     #[test]
@@ -2891,7 +3021,7 @@ mod tests {
         // The row above names a classic scope and points to the card, so the two do not compete.
         let row = &html[html.find("<td class=\"name\">Organization Actions secrets</td>").expect("the row")..];
         let row = &row[..row.find("</tr>").unwrap()];
-        assert!(row.contains("admin:org") && row.ends_with("</code>. Or create the read-only token below.</td>"), "{row}");
+        assert!(row.contains("admin:org") && row.ends_with("Shipshape never does). Or create the read-only token below.</td>"), "{row}");
         // The Action versions row needs nothing on the token, so it does not point to the card,
         // and the Overview does not blame the token for it.
         let versions = &html[html.find("<td class=\"name\">Action versions</td>").expect("the row")..];

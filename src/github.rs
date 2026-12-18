@@ -962,7 +962,9 @@ mod token_tests {
         for other in [
             "https://api.github.com",
             "https://ghe.example.com/api/v3",
+            "https://api.octocorp.ghe.com.evil.example",
             "https://api.ghe.com",
+            "https://api..ghe.com",
             "https://api.a.b.ghe.com",
             "https://x.ghe.com",
         ] {
@@ -979,17 +981,6 @@ mod token_tests {
             assert!(token_sources(url).contains("GH_TOKEN or GITHUB_TOKEN"), "{url}");
         }
         assert!(!is_dotcom("https://ghe.example.com/api/v3"));
-        assert!(super::is_ghe_com("https://api.octocorp.ghe.com") && super::is_ghe_com("https://API.Octocorp.GHE.com/"));
-        for other in [
-            "https://api.github.com",
-            "https://ghe.example.com/api/v3",
-            "https://api.octocorp.ghe.com.evil.example",
-            "https://api.ghe.com",
-            "https://api..ghe.com",
-            "https://api.a.b.ghe.com",
-        ] {
-            assert!(!super::is_ghe_com(other), "{other}");
-        }
         assert!(!is_dotcom("https://api.github.com.evil.example/api/v3"));
     }
 
@@ -1111,6 +1102,14 @@ mod tests {
             page(100, Some(&format!("https://api.github.com/x?page={}", n + 1)))
         });
         assert!(r.ok() && r.truncated && n == 2);
+        // Full pages with no link after the last: whole, whatever the length.
+        let mut n = 0;
+        let r = paginate_pages("https://api.github.com/x", "https://api.github.com", None, 5000, |_| {
+            n += 1;
+            page(100, (n < 2).then(|| format!("https://api.github.com/x?page={}", n + 1)).as_deref())
+        });
+        assert!(r.ok() && !r.truncated && n == 2);
+        assert_eq!(r.data.as_array().unwrap().len(), 200);
     }
 
     #[test]
