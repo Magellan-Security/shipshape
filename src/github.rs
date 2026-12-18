@@ -962,7 +962,9 @@ mod token_tests {
         for other in [
             "https://api.github.com",
             "https://ghe.example.com/api/v3",
+            "https://api.octocorp.ghe.com.evil.example",
             "https://api.ghe.com",
+            "https://api..ghe.com",
             "https://api.a.b.ghe.com",
             "https://x.ghe.com",
         ] {
@@ -979,17 +981,6 @@ mod token_tests {
             assert!(token_sources(url).contains("GH_TOKEN or GITHUB_TOKEN"), "{url}");
         }
         assert!(!is_dotcom("https://ghe.example.com/api/v3"));
-        assert!(super::is_ghe_com("https://api.octocorp.ghe.com") && super::is_ghe_com("https://API.Octocorp.GHE.com/"));
-        for other in [
-            "https://api.github.com",
-            "https://ghe.example.com/api/v3",
-            "https://api.octocorp.ghe.com.evil.example",
-            "https://api.ghe.com",
-            "https://api..ghe.com",
-            "https://api.a.b.ghe.com",
-        ] {
-            assert!(!super::is_ghe_com(other), "{other}");
-        }
         assert!(!is_dotcom("https://api.github.com.evil.example/api/v3"));
     }
 
