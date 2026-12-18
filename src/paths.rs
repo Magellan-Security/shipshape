@@ -714,7 +714,7 @@ pub fn rules() -> Vec<Rule> {
             assumes: &[
                 "The account's password leaks, is reused elsewhere or is phished. Nothing Shipshape read says that has happened.",
                 "They also get past GitHub's device verification, which can ask an account without a second factor for a code sent by email when it signs in from a new device.",
-                "The organization does not also require single sign-on through an identity provider. Shipshape does not read SAML settings.",
+                "The organization does not also require single sign-on through an identity provider. GitHub's API does not show whether it does; IAM-011 lists members without a linked identity.",
             ],
             how: &[
                 ("IAM-001", "Require two-factor authentication for the organization. Members and outside collaborators without it lose access until they set it up, so warn people first."),

@@ -194,6 +194,9 @@ pub fn snapshot() -> Snapshot {
         ],
         "org_fork_pr_private": {"run_workflows_from_fork_pull_requests": true, "send_write_tokens_to_workflows": false, "send_secrets_and_variables": true, "require_approval_for_fork_pr_workflows": false}, "org_fork_pr_approval": {"approval_policy": "first_time_contributors_new_to_github"},
         "code_security_defaults": [],
+        "saml": {"provider": false},
+        "ip_allow_list": {"enabled": false},
+        "enterprise_owners": 0,
         "dependabot_alerts": [
             {"repo": "api", "severity": "critical", "title": "examplelib: remote code execution in template rendering", "created_at": "2026-03-02T10:00:00Z", "html_url": format!("{hub}/api/security/dependabot/1")},
             {"repo": "api", "severity": "high", "title": "samplehttp: request smuggling", "created_at": "2026-09-12T10:00:00Z", "html_url": format!("{hub}/api/security/dependabot/2")},
@@ -405,8 +408,9 @@ mod tests {
     use crate::report;
 
     /// Checks the demo does not fail: one owner and four owners cannot both be true,
-    /// and organization secrets are left unreadable to show a "could not be assessed" check.
-    const NOT_IN_DEMO: &[&str] = &["IAM-004", "ACT-010"];
+    /// organization secrets are left unreadable to show a "could not be assessed" check, and
+    /// SAML single sign-on needs GitHub Enterprise Cloud, which the demo (on Team) does not have.
+    const NOT_IN_DEMO: &[&str] = &["IAM-004", "ACT-010", "IAM-011"];
 
     #[test]
     fn demo_fails_every_check_it_can() {

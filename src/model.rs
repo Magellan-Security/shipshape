@@ -70,8 +70,70 @@ pub struct Snapshot {
     /// positive. None when not read, and in snapshots written before this was read.
     pub bypassed_closed: Option<Vec<BypassedClosed>>,
     pub code_alerts: Option<Vec<Alert>>,
+    /// Single sign-on at organization level, read on github.com only. None when not read, on
+    /// other hosts, and in snapshots written before it was read.
+    pub saml: Option<Saml>,
+    /// The organization's own IP allow list. None when not read, on GitHub Enterprise Server,
+    /// and in older snapshots.
+    pub ip_allow_list: Option<IpAllowList>,
+    /// How many owners GitHub showed for the organization's enterprise account: a count only,
+    /// no logins. None when not read. Above 0 means the organization belongs to an enterprise;
+    /// 0 means none was shown, not that there is none.
+    pub enterprise_owners: Option<u64>,
     pub repos: Vec<Repo>,
     pub gaps: Vec<Gap>,
+}
+
+impl Snapshot {
+    /// Whether something read says the organization belongs to an enterprise account: owners
+    /// GitHub showed for it, a runner group the enterprise shares, an enterprise organization
+    /// role, or an enterprise ruleset on a default branch. Only a positive sign counts; false
+    /// means not known, not "no enterprise".
+    pub fn in_enterprise(&self) -> bool {
+        let enterprise = |v: &str| v.eq_ignore_ascii_case("Enterprise");
+        self.enterprise_owners.is_some_and(|n| n > 0)
+            || self.runner_groups.iter().flatten().any(|g| g.inherited)
+            || self.org_roles.iter().flatten().any(|r| enterprise(&r.source))
+            || self.repos.iter().any(|r| {
+                r.rules.iter().flatten().any(|rule| rule.get("ruleset_source_type").and_then(Value::as_str).is_some_and(enterprise))
+                    || r.ruleset_bypass.iter().flatten().any(|b| enterprise(&b.source_type))
+            })
+    }
+}
+
+/// Single sign-on as an organization's token sees it. Nothing about the identity provider
+/// itself (issuer, sign-in URL, certificate) and nothing from a member's identity (name ID,
+/// emails, attributes) is kept: only whether there is a provider and who has linked to it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Saml {
+    /// GitHub showed an organization-level identity provider. False also covers SAML set on an
+    /// enterprise account, Enterprise Managed Users, and a provider not shown to this token.
+    pub provider: bool,
+    /// Logins of members (owners included) with a linked SAML identity. None when there is no
+    /// provider, or when the list could not be read in full.
+    pub linked: Option<Vec<String>>,
+}
+
+impl Saml {
+    /// The linked logins in lower case (GitHub logins are not case-sensitive), when read in full.
+    pub fn linked_logins(&self) -> Option<std::collections::HashSet<String>> {
+        self.linked.as_ref().map(|l| l.iter().map(|login| login.to_ascii_lowercase()).collect())
+    }
+}
+
+/// Whether the organization's full member list, concealed members included, was read: GitHub
+/// returns concealed members only to someone who is a member, which an App's token never is.
+pub fn full_member_list(snap: &Snapshot) -> Option<&[Member]> {
+    snap.members.as_deref().filter(|_| snap.viewer.role.is_some())
+}
+
+/// Whether the organization's own IP allow list is on. The entries (addresses, names) are not
+/// kept, and an enterprise's list or an identity provider's list is not visible here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IpAllowList {
+    pub enabled: bool,
 }
 
 /// How much of a paid security product the organization is using. GitHub bills
@@ -418,7 +480,7 @@ pub enum Protection {
 pub struct RulesetBypass {
     pub id: u64,
     pub name: String,
-    /// `Repository` or `Organization`.
+    /// `Repository`, `Organization` or `Enterprise`.
     pub source_type: String,
     /// None when GitHub left the bypass list out (it shows it only to people who can edit the ruleset).
     pub actors: Option<Vec<BypassActor>>,
