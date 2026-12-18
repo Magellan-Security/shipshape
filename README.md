@@ -44,10 +44,10 @@ listed under Coverage with how to include it.
 ## What you get
 
 Shipshape reads your organization's settings, people, repositories, workflows, apps, keys and
-webhooks through the GitHub API, runs 69 checks, and tells you what to fix first and how. It
+webhooks through the GitHub API, runs 71 checks, and tells you what to fix first and how. It
 never writes to GitHub.
 
-- **69 checks in seven areas**, from two-factor and branch protection to workflow injection and
+- **71 checks in seven areas**, from two-factor and branch protection to workflow injection and
   self-hosted runners ([what it checks](#what-it-checks)). Every finding says what is wrong, why
   it matters, exactly what is affected and how to fix it.
 - **Attack paths**: where separate findings add up to one route an attacker could take, such as
@@ -77,7 +77,7 @@ startups whose GitHub organization grew faster than anyone had time to configure
 
 | Area | Examples |
 |---|---|
-| Identity & access | Two-factor requirement and stragglers, base permission, owner count, non-owners with organization-wide admin through organization roles, outside collaborators with admin, stale invitations, members without a linked single sign-on identity, owners with no recorded action in the audit log (GitHub Enterprise Cloud) |
+| Identity & access | Two-factor requirement and stragglers, base permission, owner count, non-owners with organization-wide admin through organization roles, outside collaborators with admin, stale invitations, members without a linked single sign-on identity, owners with no recorded action in the audit log (GitHub Enterprise Cloud), and with SAML single sign-on, authorized tokens with no expiry date or not accessed recently |
 | Organization settings | Who can create public repositories, change visibility, delete or fork; security defaults for new repositories; security-relevant changes in the last 30 days to confirm, from the audit log (GitHub Enterprise Cloud) |
 | Branch protection | Unprotected default branches, missing reviews, force pushes (and who is exempt from the block), admin bypass (classic rules and ruleset bypass lists), code owner review not required (classic protection and rulesets together) |
 | Code security | Open secret, Dependabot and code scanning alerts, with leaked secrets ranked by what GitHub reports (still active, publicly leaked, pushed past push protection, found in several repositories); scanners that are switched off; push protection and who can bypass it; bypassed secrets closed as test values or false positives; security policy; no automated dependency updates (Dependabot or Renovate) |
@@ -364,8 +364,10 @@ to do next. Tokens are never accepted on the command line.
 | Add `read:audit_log` (GitHub Enterprise Cloud) | Security-relevant changes from the audit log (ORG-007) and owners with no recorded action (IAM-012). This scope only reads |
 
 The `admin:` scopes are optional. They would also let a token change settings, which Shipshape
-never does; for a token that cannot, use a fine-grained one. A link that prefills a classic token
-with `repo` and `read:org` only:
+never does; for a token that cannot, use a fine-grained one. On Enterprise Cloud with SAML single
+sign-on, `read:org` and an organization owner are enough to read the tokens and SSH keys members
+have authorized and which members have a linked SAML identity; `admin:org` is not needed for
+them. A link that prefills a classic token with `repo` and `read:org` only:
 [new classic token](https://github.com/settings/tokens/new?scopes=repo,read:org&description=shipshape) (not documented by GitHub; it may change).
 
 A fine-grained token (with the organization as resource owner) or a GitHub App works too. Give it
@@ -395,7 +397,7 @@ cap how long tokens may live or block personal access tokens altogether.
 | Permission | What it reads |
 |---|---|
 | Members (organization): read | Owners, members and their two-factor status, outside collaborators, invitations, who holds each organization role, single sign-on identities members have linked |
-| Administration (organization): read | Installed GitHub Apps, organization Actions policy and its list of allowed actions, workflow token and fork pull request defaults, code security configuration defaults, and on GitHub Enterprise Cloud the audit log |
+| Administration (organization): read | Installed GitHub Apps, organization Actions policy and its list of allowed actions, workflow token and fork pull request defaults, code security configuration defaults, and on GitHub Enterprise Cloud the audit log and, with SAML single sign-on, the tokens and SSH keys members have authorized |
 | Custom organization roles (organization): read | The list of organization roles |
 | Webhooks (organization): read | Organization webhooks |
 | Secrets (organization): read | Organization Actions secret names |
@@ -558,7 +560,13 @@ one organization over time. It is not a certification.
   enterprise setting appears in the organization's own data (inherited runner groups, enterprise
   organization roles, enterprise rulesets), Shipshape reads it there. An enterprise IP allow
   list or an identity provider's allow list is not visible.
-- Personal access tokens and SSH keys that members hold.
+- Personal access tokens and SSH keys, except in organizations that use SAML single sign-on:
+  there GitHub lists the ones members have authorized for the organization, and Shipshape
+  checks them for no expiry date and no recent recorded access. Outside collaborators' tokens
+  are never listed. Elsewhere GitHub offers no such list to an organization-level token:
+  fine-grained tokens can be listed only by a GitHub App, and the full inventory is an
+  enterprise-owner export. Token policies (restricting classic tokens, approving fine-grained
+  ones, maximum lifetimes) and SSH certificate authorities have no API to read.
 - The audit log beyond a fixed list of security-relevant changes and owner activity (GitHub
   Enterprise Cloud only). Shipshape does not look for unusual activity, and it cannot list
   dormant members: GitHub's dormant-user report is an enterprise report with no organization API. Secret

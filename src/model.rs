@@ -70,6 +70,9 @@ pub struct Snapshot {
     /// positive. None when not read, and in snapshots written before this was read.
     pub bypassed_closed: Option<Vec<BypassedClosed>>,
     pub code_alerts: Option<Vec<Alert>>,
+    /// The tokens and SSH keys members have authorized for SAML single sign-on, which GitHub
+    /// lists only on Enterprise Cloud. None in snapshots written before this was read.
+    pub sso: Option<SsoAccess>,
     /// Single sign-on at organization level, read on github.com only. None when not read, on
     /// other hosts, and in snapshots written before it was read.
     pub saml: Option<Saml>,
@@ -88,6 +91,55 @@ pub struct Snapshot {
     pub owner_activity: Option<OwnerActivity>,
     pub repos: Vec<Repo>,
     pub gaps: Vec<Gap>,
+}
+
+/// Why the SAML single sign-on authorizations were not asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SsoSkip {
+    /// The organization is on GitHub Free or Team, which have no SAML single sign-on.
+    Plan,
+    /// GitHub Enterprise Server, which has no such list.
+    Server,
+}
+
+/// What GitHub lists about the credentials members have authorized for SAML single sign-on.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SsoAccess {
+    /// Set when nothing was asked for, and why.
+    pub skipped: Option<SsoSkip>,
+    /// Authorized personal access tokens and SSH keys. None when not read (see `gaps`).
+    pub credentials: Option<Vec<SsoCredential>>,
+    /// Entries GitHub listed that could not be read: a credential type Shipshape does not
+    /// know, or an entry without its login or id. They count as not assessed.
+    pub unrecognised: usize,
+}
+
+/// One authorized personal access token or SSH key. Only ids, the owner's login, scopes, dates
+/// and an SSH key's fingerprint are kept: never the token's last characters, its note or the
+/// key's title.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SsoCredential {
+    pub login: String,
+    /// The id of the authorization.
+    pub credential_id: u64,
+    /// The id of the token or key itself, which stays the same when it is authorized again.
+    pub key_id: Option<u64>,
+    /// `token` or `ssh_key`.
+    pub kind: String,
+    /// A classic token's OAuth scopes. Empty for a fine-grained token and an SSH key.
+    pub scopes: Vec<String>,
+    pub authorized_at: String,
+    pub last_used: Option<String>,
+    /// True when GitHub said the credential was never used; None when it did not say.
+    pub no_use_recorded: Option<bool>,
+    pub expires_at: Option<String>,
+    /// Tokens only: true when GitHub said the token has no expiry date; None when it did not say.
+    pub no_expiry: Option<bool>,
+    /// SSH keys only: GitHub's string to tell the key apart.
+    pub fingerprint: Option<String>,
 }
 
 impl Snapshot {

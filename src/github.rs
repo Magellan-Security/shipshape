@@ -816,7 +816,7 @@ fn next_link<S: AsRef<str>>(values: &[S]) -> Option<String> {
 
 #[cfg(test)]
 mod token_tests {
-    use super::{discover_token_with, gh_answer, gh_host, is_dotcom, token_sources, GhAnswer};
+    use super::{discover_token_with, gh_answer, gh_host, is_dotcom, is_ghe_com, token_sources, GhAnswer};
     use std::cell::RefCell;
 
     const DOTCOM: &str = "https://api.github.com";
@@ -958,6 +958,16 @@ mod token_tests {
         assert_eq!(gh_host("https://api.octocorp.ghe.com"), "octocorp.ghe.com");
         assert_eq!(gh_host("https://api.example.com/api/v3"), "api.example.com");
         assert!(token_sources("https://api.octocorp.ghe.com").contains("--hostname octocorp.ghe.com"));
+        assert!(is_ghe_com("https://api.octocorp.ghe.com") && is_ghe_com("https://API.Octocorp.GHE.com/"));
+        for other in [
+            "https://api.github.com",
+            "https://ghe.example.com/api/v3",
+            "https://api.ghe.com",
+            "https://api.a.b.ghe.com",
+            "https://x.ghe.com",
+        ] {
+            assert!(!is_ghe_com(other), "{other}");
+        }
     }
 
     #[test]
