@@ -153,11 +153,6 @@ impl Collector<'_> {
         }
     }
 
-    /// A gap for an answer that came back but could not be used.
-    fn unread(&self, area: &str, status: u16, message: &str) {
-        self.gaps.lock().unwrap().push(Gap { area: area.into(), status, message: message.into(), ..Default::default() });
-    }
-
     fn org_path(&self, rest: &str) -> String {
         format!("orgs/{}/{rest}", self.org)
     }
@@ -240,19 +235,10 @@ fn sso_access(c: &Collector, snap: &Snapshot, list: &mut dyn FnMut(&str) -> Resp
     }
     let resp = list(&c.org_path("credential-authorizations"));
     let mut out = SsoAccess::default();
+    // Whether the list is complete is decided by the pages GitHub linked (`list_from` turns a
+    // list cut off at the page or entry limit into a gap), never by its length: a list of
+    // exactly 100 or 200 entries with no link onward is the whole list.
     let Some(list) = c.list_from("", AREA_SSO_CREDENTIALS, resp) else { return out };
-    // A last page of exactly 100 may be a list GitHub did not link onward from.
-    if !list.is_empty() && list.len() % 100 == 0 {
-        c.unread(
-            AREA_SSO_CREDENTIALS,
-            0,
-            &format!(
-                "GitHub listed exactly {} authorizations; the list may continue past what GitHub linked, so it was not read as complete",
-                list.len()
-            ),
-        );
-        return out;
-    }
     let mut kept = Vec::new();
     for v in &list {
         match sso_credential(v) {
@@ -2377,16 +2363,16 @@ mod tests {
     }
 
     #[test]
-    fn a_list_that_may_be_incomplete_is_a_gap_not_a_short_list() {
+    fn a_list_is_complete_by_its_links_not_its_length() {
         let read = |rest: Resp| sso_with(DOTCOM, Some("enterprise"), rest);
-        // Exactly 100 with no link onward: GitHub may not have linked the next page.
-        let hundred: Vec<Value> =
-            (0..100).map(|i| json!({"login": "kai_fictional", "credential_id": i, "credential_type": "SSH key"})).collect();
-        let (out, gaps, _) = read(Resp::answer(200, Value::Array(hundred.clone()), ""));
-        assert!(out.credentials.is_none());
-        assert!(gaps[0].area == crate::checks::AREA_SSO_CREDENTIALS && gaps[0].message.contains("may continue"), "{gaps:?}");
-        let (out, gaps, _) = read(Resp::answer(200, Value::Array(hundred[..99].to_vec()), ""));
-        assert_eq!((out.credentials.map(|l| l.len()), gaps.len()), (Some(99), 0));
+        // A whole number of full pages with no link onward is the complete list: the length
+        // alone says nothing about truncation (it was once read as a gap at 100, 200, ...).
+        for n in [99, 100, 200, 300] {
+            let list: Vec<Value> =
+                (0..n).map(|i| json!({"login": "kai_fictional", "credential_id": i, "credential_type": "SSH key"})).collect();
+            let (out, gaps, _) = read(Resp::answer(200, Value::Array(list), ""));
+            assert_eq!((out.credentials.map(|l| l.len()), gaps.len()), (Some(n), 0), "{n} entries");
+        }
         // Cut off at the list limit.
         let mut cut = Resp::answer(200, json!([{"login": "kai_fictional", "credential_id": 1, "credential_type": "SSH key"}]), "");
         cut.truncated = true;

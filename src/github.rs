@@ -1111,6 +1111,14 @@ mod tests {
             page(100, Some(&format!("https://api.github.com/x?page={}", n + 1)))
         });
         assert!(r.ok() && r.truncated && n == 2);
+        // Full pages with no link after the last: whole, whatever the length.
+        let mut n = 0;
+        let r = paginate_pages("https://api.github.com/x", "https://api.github.com", None, 5000, |_| {
+            n += 1;
+            page(100, (n < 2).then(|| format!("https://api.github.com/x?page={}", n + 1)).as_deref())
+        });
+        assert!(r.ok() && !r.truncated && n == 2);
+        assert_eq!(r.data.as_array().unwrap().len(), 200);
     }
 
     #[test]
