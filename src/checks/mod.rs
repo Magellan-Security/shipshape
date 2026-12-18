@@ -516,6 +516,14 @@ pub(crate) const AREA_WORKFLOW_FILES: &str = "Workflow files";
 pub(crate) const AREA_FORK_PRIVATE: &str = "Fork pull request settings";
 pub(crate) const AREA_FORK_APPROVAL: &str = "Fork pull request approval policy";
 pub(crate) const AREA_BYPASS: &str = "Ruleset bypass lists";
+/// The Coverage messages for a ruleset GitHub returned without its bypass list, one per kind of
+/// ruleset. The organization one names the token too, since an owner's classic token without
+/// `admin:org` is not shown the list either (`report::gap_said` words it for an owner's scan).
+pub(crate) const BYPASS_HIDDEN_REPOSITORY: &str =
+    "GitHub returned a repository ruleset without its bypass list; it shows that list only to repository admins.";
+pub(crate) const BYPASS_HIDDEN_ORGANIZATION: &str = "GitHub returned an organization ruleset without its bypass list. It shows that list only to organization owners, and to a classic or OAuth token only when it has the admin:org scope.";
+pub(crate) const BYPASS_HIDDEN_ENTERPRISE: &str =
+    "GitHub returned an enterprise ruleset without its bypass list; it shows that list only to enterprise owners.";
 /// Who a classic branch protection rule exempts from its force-push block (BP-004).
 pub(crate) const AREA_FORCE_PUSH_EXEMPT: &str = "Force-push exemptions";
 pub(crate) const AREA_ORG_FORK_PRIVATE: &str = "Organization fork pull request settings (private repositories)";

@@ -98,7 +98,7 @@ fn error_line(err: &anyhow::Error) -> String {
 #[command(
     after_help = "Authentication: set SHIPSHAPE_TOKEN, GH_TOKEN or GITHUB_TOKEN, or sign in with the GitHub CLI (`gh auth login`).\n\
 With --api-url for GitHub Enterprise Server: SHIPSHAPE_TOKEN, GH_ENTERPRISE_TOKEN or GITHUB_ENTERPRISE_TOKEN, or `gh auth login --hostname HOST`; GH_TOKEN and GITHUB_TOKEN are only sent to github.com.\n\
-A classic token with `repo` and `read:org` covers most checks; add `admin:org` and `admin:org_hook` for organization-level Actions settings, secrets and webhooks.\n\
+A classic token with `repo` and `read:org` covers most checks; add `admin:org` and `admin:org_hook` for organization-level Actions settings, secrets and webhooks (they would also let the token make changes, which Shipshape never does).\n\
 `shipshape token ORG` prints a link that prefills a read-only fine-grained token on github.com.\n\
 Shipshape only reads. It never changes anything in the organization."
 )]
@@ -1494,7 +1494,10 @@ mod tests {
     fn terminal_summary_says_which_scopes_to_add() {
         let demo = demo::snapshot();
         let lines = summary_lines(&demo, &checks::run(&demo), "acme_fictional", None, None);
-        assert_eq!(lines.last().unwrap(), "  To read what was missed, with the GitHub CLI: gh auth refresh -s admin:org");
+        assert_eq!(
+            lines.last().unwrap(),
+            "  To read what was missed, with the GitHub CLI: gh auth refresh -s admin:org (admin:org would also let the token make changes, which Shipshape never does)"
+        );
         // A fine-grained token: the permission, as GitHub's settings name it.
         let mut fine = demo.clone();
         fine.viewer.scopes = None;

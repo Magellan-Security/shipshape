@@ -225,7 +225,7 @@ pub fn snapshot() -> Snapshot {
         ],
         "gaps": [
             {"area": "Organization Actions secrets", "repo": "", "status": 403, "message": "You must be an org admin or have the actions secrets fine-grained permission.", "needed_scopes": "admin:org"},
-            {"area": "Ruleset bypass lists", "repo": "billing", "status": 403, "message": "GitHub returned an organization ruleset without its bypass list; it shows that list only to organization owners.", "needed_scopes": "admin:org"}
+            {"area": "Ruleset bypass lists", "repo": "billing", "status": 403, "message": crate::checks::BYPASS_HIDDEN_ORGANIZATION, "needed_scopes": "admin:org"}
         ],
         "repos": [
             {

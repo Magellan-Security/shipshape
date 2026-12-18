@@ -217,7 +217,11 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   at any time. With `admin:org` and an enterprise ruleset, the note adds that organization
   owners are not on its list. None of this makes a repository pass; it stays not assessed. The
   snapshot keeps the answer (`viewer_bypass`) and which repository it was asked through
-  (`read_here`); older snapshots load without them.
+  (`read_here`); older snapshots load without them. The Coverage row for a hidden organization
+  ruleset list names the token's part (a classic or OAuth token needs `admin:org`), and when the
+  scan ran as an organization owner it says the token, not the account, hid the list.
+- Advice that suggests an `admin:` scope (in Coverage, the terminal summary, the job summary
+  and `--help`) now says it would also let the token make changes, which Shipshape never does.
 
 ### Fixed
 

@@ -928,22 +928,11 @@ impl Collector<'_> {
                 _ => "Repository",
             };
             let hidden = |want: &str| list.iter().any(|b| b.actors.is_none() && kind(&b.source_type) == want);
+            use crate::checks::{BYPASS_HIDDEN_ENTERPRISE, BYPASS_HIDDEN_ORGANIZATION, BYPASS_HIDDEN_REPOSITORY};
             for (want, message, scopes) in [
-                (
-                    "Repository",
-                    "GitHub returned a repository ruleset without its bypass list; it shows that list only to repository admins.",
-                    "",
-                ),
-                (
-                    "Organization",
-                    "GitHub returned an organization ruleset without its bypass list; it shows that list only to organization owners.",
-                    "admin:org",
-                ),
-                (
-                    "Enterprise",
-                    "GitHub returned an enterprise ruleset without its bypass list; it shows that list only to enterprise owners.",
-                    "",
-                ),
+                ("Repository", BYPASS_HIDDEN_REPOSITORY, ""),
+                ("Organization", BYPASS_HIDDEN_ORGANIZATION, "admin:org"),
+                ("Enterprise", BYPASS_HIDDEN_ENTERPRISE, ""),
             ] {
                 if hidden(want) {
                     self.gaps.lock().unwrap().push(Gap {

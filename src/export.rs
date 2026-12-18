@@ -459,7 +459,10 @@ mod tests {
         let (snap, audit) = demo_audit();
         let md = summary_markdown(&snap, &audit, None, None);
         // The command stays a code span, unescaped, so it can be copied.
-        assert!(md.contains("\nTo read what was missed, with the GitHub CLI: `gh auth refresh -s admin:org`\n"), "{md}");
+        assert!(
+            md.contains("\nTo read what was missed, with the GitHub CLI: `gh auth refresh -s admin:org` \\(`admin:org` would also let the token make changes, which Shipshape never does\\)\n"),
+            "{md}"
+        );
         let mut fine = snap.clone();
         fine.viewer.scopes = None;
         let md = summary_markdown(&fine, &checks::run(&fine), None, None);

@@ -177,6 +177,35 @@ fn unread(snap: &Snapshot, missing: impl Fn(&Repo) -> bool) -> String {
     }
 }
 
+/// The "GitHub said" column for a gap: its message, except for an organization ruleset's hidden
+/// bypass list when the scan ran as an organization owner. Owners are shown that list, so
+/// "only to organization owners" would read as if the account was not one; the token is what
+/// hid it. Recognised by its area and the scope recorded with it, so an older snapshot's
+/// wording is replaced too.
+fn gap_said(gap: &Gap, snap: &Snapshot) -> String {
+    let owner = snap.viewer.role.as_deref() == Some("admin");
+    let org_ruleset = gap.area == crate::checks::AREA_BYPASS && gap.needed_scopes.split(',').any(|s| s.trim() == "admin:org");
+    if !(owner && org_ruleset) {
+        return gap.message.clone();
+    }
+    let token = if advice::classic_scopes(snap).is_some() {
+        "a classic or OAuth token is shown it only with the admin:org scope."
+    } else {
+        "GitHub does not document which permission a fine-grained token or GitHub App needs to be shown it."
+    };
+    format!("GitHub returned an organization ruleset without its bypass list. This scan ran as an organization owner, who can see that list, so the token is what hid it: {token}")
+}
+
+/// " (it would also let the token make changes, which Shipshape never does)" for a scope that
+/// is not read-only (`admin:org`, `admin:org_hook`), so no advice to add one goes without it.
+fn writes_too(scope: &str) -> &'static str {
+    if scope.starts_with("admin:") {
+        " (it would also let the token make changes, which Shipshape never does)"
+    } else {
+        ""
+    }
+}
+
 /// What would let the scan read something it was refused.
 fn gap_hint(gap: &Gap, snap: &Snapshot) -> String {
     let message = gap.message.to_ascii_lowercase();
@@ -260,7 +289,7 @@ fn gap_hint(gap: &Gap, snap: &Snapshot) -> String {
             }
             _ => " to the token".to_string(),
         };
-        return format!("Add the <code>{}</code> scope{how}{also}", esc(scope));
+        return format!("Add the <code>{}</code> scope{how}{}{also}", esc(scope), writes_too(scope));
     }
     // GitHub lists every scope that would do; any one of them is enough.
     let scope = gap.needed_scopes.split(',').map(str::trim).find(|s| !s.is_empty()).unwrap_or("");
@@ -1852,7 +1881,7 @@ fn coverage(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, inspect
                 h,
                 r###"<tr><td class="name">{}</td><td>{place}</td><td class="detail">{status}{}</td><td class="detail">{how}</td></tr>"###,
                 esc(&g.gap.area),
-                esc(&g.gap.message),
+                esc(&gap_said(g.gap, snap)),
             );
         }
         h.push_str("</tbody></table></div>");
@@ -2141,17 +2170,49 @@ mod tests {
             needed_scopes: scopes.into(),
             ..Default::default()
         };
-        let gaps = [
-            hidden("GitHub returned a repository ruleset without its bypass list; it shows that list only to repository admins.", ""),
-            hidden(
-                "GitHub returned an organization ruleset without its bypass list; it shows that list only to organization owners.",
-                "admin:org",
-            ),
-        ];
+        let gaps = [hidden(crate::checks::BYPASS_HIDDEN_REPOSITORY, ""), hidden(crate::checks::BYPASS_HIDDEN_ORGANIZATION, "admin:org")];
         let groups = gap_groups(&gaps);
         assert_eq!(groups.len(), 2);
         assert!(gap_hint(groups[1].gap, &with(Some("repo"))).contains("-s admin:org"));
         assert!(!gap_hint(groups[0].gap, &with(Some("repo"))).contains("gh auth refresh"));
+    }
+
+    #[test]
+    fn a_hidden_organization_bypass_list_is_worded_for_an_owner_scan() {
+        use crate::checks::{AREA_BYPASS, BYPASS_HIDDEN_ORGANIZATION};
+        // The demo scans as an owner with a classic token without `admin:org`.
+        let snap = crate::demo::snapshot();
+        let html = render(&snap, &checks::run(&snap), &Meta::default());
+        let row = &html[html.find("<td class=\"name\">Ruleset bypass lists</td>").expect("the row")..];
+        let row = &row[..row.find("</tr>").unwrap()];
+        assert!(row.contains("This scan ran as an organization owner, who can see that list, so the token is what hid it: a classic or OAuth token is shown it only with the admin:org scope."), "{row}");
+        assert!(!row.contains("only to organization owners"), "{row}");
+        // Wherever `admin:org` is suggested for it, so is the warning that it also writes.
+        assert!(row.contains("Add the <code>admin:org</code> scope") && row.contains("make changes, which Shipshape never does"), "{row}");
+        // An older snapshot's wording is replaced too; a fine-grained token is not told about scopes.
+        let old = Gap {
+            area: AREA_BYPASS.into(),
+            repo: "billing".into(),
+            status: 403,
+            message: "GitHub returned an organization ruleset without its bypass list; it shows that list only to organization owners."
+                .into(),
+            needed_scopes: "admin:org".into(),
+            ..Default::default()
+        };
+        let mut fine = snap.clone();
+        fine.viewer.scopes = None;
+        let said = gap_said(&old, &fine);
+        assert!(said.contains("organization owner, who can see that list") && said.contains("does not document"), "{said}");
+        // Not an owner: GitHub's reason stands, with the token's part in it.
+        let mut member = snap.clone();
+        member.viewer.role = Some("member".into());
+        let new = Gap { message: BYPASS_HIDDEN_ORGANIZATION.into(), ..old.clone() };
+        assert_eq!(gap_said(&new, &member), BYPASS_HIDDEN_ORGANIZATION);
+        assert!(BYPASS_HIDDEN_ORGANIZATION
+            .contains("only to organization owners, and to a classic or OAuth token only when it has the admin:org scope"));
+        // Other rows are left as GitHub said them.
+        let other = Gap { area: "Organization webhooks".into(), message: "Not Found".into(), needed_scopes: "admin:org".into(), ..old };
+        assert_eq!(gap_said(&other, &snap), "Not Found");
     }
 
     #[test]
@@ -2231,7 +2292,10 @@ mod tests {
         // A classic personal access token is edited on GitHub.
         ghes.viewer.token_kind = Some("classic".into());
         let hint = gap_hint(&Gap { needed_scopes: "admin:org_hook".into(), ..said }, &ghes);
-        assert_eq!(hint, "Add the <code>admin:org_hook</code> scope to the token");
+        assert_eq!(
+            hint,
+            "Add the <code>admin:org_hook</code> scope to the token (it would also let the token make changes, which Shipshape never does)"
+        );
     }
 
     #[test]
@@ -2899,7 +2963,7 @@ mod tests {
         // The row above names a classic scope and points to the card, so the two do not compete.
         let row = &html[html.find("<td class=\"name\">Organization Actions secrets</td>").expect("the row")..];
         let row = &row[..row.find("</tr>").unwrap()];
-        assert!(row.contains("admin:org") && row.ends_with("</code>. Or create the read-only token below.</td>"), "{row}");
+        assert!(row.contains("admin:org") && row.ends_with("Shipshape never does). Or create the read-only token below.</td>"), "{row}");
         // The Action versions row needs nothing on the token, so it does not point to the card,
         // and the Overview does not blame the token for it.
         let versions = &html[html.find("<td class=\"name\">Action versions</td>").expect("the row")..];
