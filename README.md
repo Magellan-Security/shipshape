@@ -484,8 +484,10 @@ leaves out only that request. GitHub's reference says a classic token needs `adm
 an organization's full details, and a GitHub App the Organization plan permission to see its
 plan, so a narrower token may not be shown the plan. Shipshape then sends one audit log
 request, and if GitHub refuses it both checks are unknown, with the reason under Coverage.
-IAM-012 looks up at most 25 owners, so in an organization with more than 50 owners more are left
-unread than are looked up, and it stays unknown; review the owner list by hand there.
+IAM-012 looks up at most 25 owners; the rest are counted as not assessed. If an owner it looked
+up has no recorded action, it fails, marked partly assessed. If it finds none, it passes, marked
+partly assessed, with fewer than 50 owners; with 50 or more, at least as many are left unread as
+were looked up, and it is marked unknown. Either way, review the owners it did not look up by hand.
 
 ## The report
 

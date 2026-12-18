@@ -502,6 +502,26 @@ mod tests {
     }
 
     #[test]
+    fn more_owners_than_are_looked_up() {
+        // 55 owners: 25 looked up (OWNER_LIMIT), 30 left unread.
+        let unread: Vec<String> = (0..30).map(|i| format!("owner{i}_fictional")).collect();
+        let unread: Vec<&str> = unread.iter().map(String::as_str).collect();
+        // An inactive owner among those looked up: a failure, marked partly assessed.
+        let f = finding(&run(&with_owners(&["kai_fictional"], OWNER_LIMIT, &unread)), "IAM-012").clone();
+        assert_eq!((f.status, f.items.len(), f.unknown), (Status::Fail, 1, 30));
+        assert!(f.partly_assessed());
+        // None found: more left unread than looked up is too little to call clear.
+        let f = finding(&run(&with_owners(&[], OWNER_LIMIT, &unread)), "IAM-012").clone();
+        assert_eq!((f.status, f.unknown), (Status::Unknown, 30));
+        // Fewer left unread than looked up (fewer than 50 owners): a pass, marked partly assessed.
+        let f = finding(&run(&with_owners(&[], OWNER_LIMIT, &unread[..24])), "IAM-012").clone();
+        assert!(f.partly_clear(), "{:?} {}", f.status, f.unknown);
+        // Exactly 50: as many unread as looked up, so unknown.
+        let f = finding(&run(&with_owners(&[], OWNER_LIMIT, &unread[..25])), "IAM-012").clone();
+        assert_eq!(f.status, Status::Unknown);
+    }
+
+    #[test]
     fn owner_activity_not_read() {
         // The demo is on Team: not applicable, tagged.
         let audit = run(&crate::demo::snapshot());
