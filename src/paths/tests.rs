@@ -426,7 +426,7 @@ fn a_stranger_can_change_the_default_branch() {
     // The same job with a secret: no fix to the workflow token is enough, and fixing it leaves the route not settled.
     let with_secret = &variants()[3].1;
     assert_eq!(fixes(&get(with_secret, "PATH-002")), ["ACT-001"]);
-    // A rule a token cannot meet guards the branch; one Shipshape does not know is not a guard.
+    // A rule a token cannot meet guards the branch; one ShipShape does not know is not a guard.
     let ruled = |kind: &str| {
         demo_with(|s| {
             on_comment(s);
@@ -448,7 +448,7 @@ fn a_stranger_can_change_the_default_branch() {
     assert!(!ids(&approved).contains(&"PATH-002"));
     assert!(unread(&approved, "PATH-002").contains("still counts after new commits"));
     // Code owners' review is an approval like any other, and covers only the files CODEOWNERS
-    // gives an owner, which Shipshape does not read: never a guard that makes the route go.
+    // gives an owner, which ShipShape does not read: never a guard that makes the route go.
     let owners = |approvals: u64, ruleset: bool| {
         demo_with(|s| {
             on_comment(s);
@@ -513,7 +513,7 @@ fn a_shared_runner_must_really_be_shared() {
     let first_time = demo_with(|s| repo(s, "web-app").fork_pr_approval = Some(json!({"approval_policy": "first_time_contributors"})));
     assert!(ids(&first_time).contains(&"PATH-001"));
     assert!(get(&first_time, "PATH-001").assumes.iter().any(|a| a.contains("one change merged")));
-    // A runner in a group Shipshape could not match may take jobs from public repositories, so
+    // A runner in a group ShipShape could not match may take jobs from public repositories, so
     // closing the groups it read is not enough on its own.
     let unmatched = demo_with(|s| {
         let mut r = s.org_runners.as_ref().unwrap()[0].clone();
@@ -658,7 +658,7 @@ fn a_large_workflow_takes_linear_time() {
 }
 
 /// Unknown is neither a path nor its absence, field by field: a value nulled or left out, as an
-/// older Shipshape or a failed request leaves it, never makes a path or a not-assessed rule go
+/// older ShipShape or a failed request leaves it, never makes a path or a not-assessed rule go
 /// without a trace. A repository that was not inspected is listed under limits instead.
 #[test]
 fn every_unread_field_leaves_a_trace() {

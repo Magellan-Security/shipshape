@@ -1,4 +1,4 @@
-# Homebrew formula for Shipshape, built from source at the latest commit on main.
+# Homebrew formula for ShipShape, built from source at the latest commit on main.
 # Nothing is published as a bottle or release; this repository is its own tap:
 #
 #   brew tap magellan-security/shipshape https://github.com/Magellan-Security/shipshape

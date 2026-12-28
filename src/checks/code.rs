@@ -216,7 +216,7 @@ pub fn checks() -> Vec<Check> {
             fix: "Add `.github/dependabot.yml` with an `updates:` entry for each package ecosystem in the repository, including `github-actions` so pinned actions stay current, or add a Renovate configuration such as `renovate.json` or `.github/renovate.json`. Renovate run only from a central configuration, or configured through `package.json`, is not visible to this check. A repository with no dependencies at all can be ignored here.",
             refs: &[DOC_VERSION_UPDATES, DOC_RENOVATE],
             run: |c| {
-                // Not in the snapshot and no gap recorded: an older Shipshape wrote it.
+                // Not in the snapshot and no gap recorded: an older ShipShape wrote it.
                 let old = std::cell::Cell::new(0usize);
                 let mut out = c.each_repo("No repositories with code to keep up to date (forks, archived and empty repositories are left out).", |r| {
                     if r.empty || r.fork || r.archived {

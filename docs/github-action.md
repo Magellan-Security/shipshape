@@ -1,13 +1,13 @@
-# Shipshape in GitHub Actions
+# ShipShape in GitHub Actions
 
-This page has the details of running Shipshape in a workflow: the action in `action.yml`
+This page has the details of running ShipShape in a workflow: the action in `action.yml`
 ([below](#the-action)) and the SARIF file for [GitHub code scanning](#github-code-scanning). The
 token and the permissions it needs are under [Authentication](../README.md#authentication) in the
 README.
 
 ## The action
 
-Shipshape is a GitHub Action as well as a command. It builds Shipshape at the commit you pin,
+ShipShape is a GitHub Action as well as a command. It builds ShipShape at the commit you pin,
 scans with a token that only the scan step sees, writes the job summary and uploads the report.
 With the default `baseline: last-passing` it compares each run with the last run of the same workflow
 that passed, so `fail-on-new` fails only on what is new or worse. There is no state to manage
@@ -27,7 +27,7 @@ steps:
       fail-on-new: high
 ```
 
-- **Pin a commit.** Shipshape has no tags or releases yet, so replace `FULL_COMMIT_SHA` with a
+- **Pin a commit.** ShipShape has no tags or releases yet, so replace `FULL_COMMIT_SHA` with a
   40-character commit SHA, for example the current one on `main`:
   `gh api repos/Magellan-Security/shipshape/commits/main --jq .sha`. A pinned commit does not
   change under you. Dependabot cannot suggest a newer one until there are tags, so update the
@@ -43,11 +43,11 @@ steps:
   is still used.
 - **Use a dedicated repository.** Run the action in a private repository kept for it, whose
   default branch runs no code you do not trust: no workflows from other projects, no build of
-  pull request code once it is merged. The action caches its build of Shipshape under a key
-  anyone can work out from Shipshape's public source, and later runs start the cached binary
+  pull request code once it is merged. The action caches its build of ShipShape under a key
+  anyone can work out from ShipShape's public source, and later runs start the cached binary
   with the scan token without checking it. Any workflow on the default branch can write to that
   repository's Actions cache, so one that runs untrusted code could replace the binary and get
-  the token. `cache: false` builds Shipshape on every run instead (a few minutes longer), so
+  the token. `cache: false` builds ShipShape on every run instead (a few minutes longer), so
   nothing from the cache is trusted.
 - **The baseline.** A finding at or above `fail-on-new` that is new or worse fails the run, and
   a failed run is never a baseline, so the same finding fails the next run too:
@@ -62,7 +62,7 @@ steps:
     The example workflow has a `reset-baseline` option for this when you run it by hand.
 
   If no baseline can be used (the first run, an expired artifact, a file for another
-  organization, from a newer Shipshape or one Shipshape cannot read), the log says
+  organization, from a newer ShipShape or one ShipShape cannot read), the log says
   `no baseline: <reason>`, the run is not compared and `fail-on-new` is not applied; if that
   run passes, it becomes the next baseline. `fail-on` applies to everything, with or without a
   baseline.
@@ -73,7 +73,7 @@ steps:
   run, kept `retention-days` (30 by default). Keep it longer than the time between runs.
 - **Scheduled workflows stop.** In a public repository, GitHub disables scheduled workflows after
   60 days without activity in the repository.
-- **Build time.** The first run builds Shipshape, which takes a few minutes on GitHub's hosted
+- **Build time.** The first run builds ShipShape, which takes a few minutes on GitHub's hosted
   runners. Later runs restore the build from the Actions cache, which GitHub clears after 7 days
   without use (unless `cache` is `false`). The build runs in the action's own directory, so a
   `rust-toolchain.toml` in your checkout does not choose the Rust it builds with. Hosted Linux and macOS runners have Rust; a self-hosted runner needs Rust, `jq`,
@@ -104,17 +104,17 @@ steps:
 | --- | --- |
 | `score`, `grade`, `assessed-percent` | The score out of 100, the grade (A to F) and the share of checks assessed. |
 | `new`, `worse`, `fixed` | Counts since the baseline; empty when there was no baseline. |
-| `exit-code`, `exit-reason` | Shipshape's exit status and `ok`, `error`, `fail-on`, `fail-on-unknown` or `usage`. |
+| `exit-code`, `exit-reason` | ShipShape's exit status and `ok`, `error`, `fail-on`, `fail-on-unknown` or `usage`. |
 | `baseline-status` | `none`, `used` or `skipped:<reason>`. |
 | `report-dir` | The directory with `report.html`, `findings.json` and `findings.csv` (and `shipshape.sarif` with `sarif: true`). |
 | `sarif-file` | The path of the SARIF file; empty when `sarif` is false or no file was written. |
 
-The action fails the step with Shipshape's exit status after the summary and uploads.
+The action fails the step with ShipShape's exit status after the summary and uploads.
 
 Outside the action, `--summary-md FILE` appends a short Markdown summary to `FILE`: the score,
 what changed since `--baseline`, how many risks are accepted, failing checks by severity and the
 first 15 failing checks with how many items each affects, each linked to its section in
-[`docs/checks.md`](checks.md). It is only written when you ask for it. Shipshape leaves out the names of
+[`docs/checks.md`](checks.md). It is only written when you ask for it. ShipShape leaves out the names of
 repositories and people, but the score and failing checks are there.
 
 ## GitHub code scanning
@@ -137,7 +137,7 @@ access**:
   are public (the list of alerts still needs write access).
 
 With `sarif: true`, the action writes the file and gives its path as the `sarif-file` output.
-Neither Shipshape nor the action uploads it: you add GitHub's upload step to your workflow, and
+Neither ShipShape nor the action uploads it: you add GitHub's upload step to your workflow, and
 the job that runs it needs `security-events: write` in your repository. Give that permission to
 that job only. The permissions set on a job are all its token gets, so list the others too:
 
@@ -158,7 +158,7 @@ jobs:
           fail-on-new: high
           sarif: true
       - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
-        # always(): a failing gate fails the Shipshape step, which would skip the upload.
+        # always(): a failing gate fails the ShipShape step, which would skip the upload.
         if: always() && steps.shipshape.outputs.sarif-file != ''
         with:
           sarif_file: ${{ steps.shipshape.outputs.sarif-file }}
@@ -168,7 +168,7 @@ In a public repository the action writes no SARIF file unless `allow-public` is 
 output is empty and the upload is skipped. `allow-public` also uploads the report artifact and
 writes the job summary, which anyone can read there, so code scanning from a public repository
 makes those public too; a private repository avoids that. When the action finds a baseline, it
-passes it to Shipshape, which then keeps the results it could not confirm in the file. With
+passes it to ShipShape, which then keeps the results it could not confirm in the file. With
 `baseline: last-passing` that baseline is the last passing run, not the previous run, so a
 result that only a failed run had, or one from before a `baseline: none` run, is not kept and
 can close as fixed when the next run cannot read its data. The same file is also in the report
@@ -177,7 +177,7 @@ result points at the workflow file that runs the action, and GitHub ignores the 
 accepted risks, so dismiss those alerts in GitHub as well.
 
 Outside the action, `shipshape scan your-org --sarif shipshape.sarif` writes the file, and the
-same upload step sends it. Shipshape stops with a usage error, and writes no SARIF, when a
+same upload step sends it. ShipShape stops with a usage error, and writes no SARIF, when a
 `--baseline` file does not exist, so leave `--baseline` out of the first run, or add it only
 when the file is there.
 
@@ -185,13 +185,13 @@ How the results appear:
 
 - **Every result points at one file.** One upload goes to one repository, and GitHub places each
   result in a file of that repository, so every result points at the same anchor file in the
-  repository that uploads: the workflow that runs Shipshape (read from `GITHUB_WORKFLOW_REF`),
-  the path given with `--sarif-anchor PATH`, or `.github/workflows/shipshape.yml`. Shipshape
+  repository that uploads: the workflow that runs ShipShape (read from `GITHUB_WORKFLOW_REF`),
+  the path given with `--sarif-anchor PATH`, or `.github/workflows/shipshape.yml`. ShipShape
   cannot check that the file exists there. Where a finding really is, such as
   `web-app/.github/workflows/ci.yml:12`, is in the alert's message, and in the result's
   `shipshape/repo`, `shipshape/path` and `shipshape/line` properties for other tools.
 - **Each organization needs its own category**, or uploads to the same repository replace each
-  other's alerts. Shipshape sets it to `shipshape/<org>/` (`automationDetails.id`, which takes
+  other's alerts. ShipShape sets it to `shipshape/<org>/` (`automationDetails.id`, which takes
   precedence over the upload action's `category` input), so keep one organization per file.
 - **Accepted risks stay in the file.** An item covered by `--accept` carries a SARIF suppression
   (status `accepted`, with your reason). GitHub code scanning ignores suppressions, so dismiss
@@ -200,13 +200,13 @@ How the results appear:
 - **Unknown is not fixed.** A check that could not be fully assessed is a note under the rule
   `SHIP-COVERAGE`, which closes once the data can be read; the Coverage gaps are also listed in
   the run's `toolExecutionNotifications`, which GitHub ignores. When data cannot be read, findings
-  in it are missing and their alerts would close as fixed. With `--baseline`, Shipshape keeps
+  in it are missing and their alerts would close as fixed. With `--baseline`, ShipShape keeps
   those results in the file, marked "not confirmed this run". This holds run after run when each
   run's `findings.json` is the next run's baseline: what a run could not confirm counts as failing
-  in the next comparison. Without `--baseline`, Shipshape prints a warning.
+  in the next comparison. Without `--baseline`, ShipShape prints a warning.
 - **Alerts are matched across runs** by a fingerprint of the check, repository and item (for a
   workflow, the file and what was found there, not the line number), so editing a file does not
   reopen them.
 - **Limits:** GitHub shows the 5,000 most severe results of a run, and rejects a run with more
-  than 25,000 results or a file over 10 MB gzip-compressed. Shipshape warns when a file may run
+  than 25,000 results or a file over 10 MB gzip-compressed. ShipShape warns when a file may run
   into these.

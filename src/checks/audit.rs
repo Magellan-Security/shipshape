@@ -107,7 +107,7 @@ pub(crate) fn audit_log_unavailable(snap: &Snapshot) -> bool {
 }
 
 /// Whether the snapshot should hold what the audit log says, and does not, with no recorded
-/// reason: a snapshot written before Shipshape read it.
+/// reason: a snapshot written before ShipShape read it.
 pub(crate) fn missing(snap: &Snapshot) -> [(&'static str, bool); 2] {
     let wanted = !audit_log_unavailable(snap);
     // A refused audit log stops the owner lookups too; its row says why for both.
@@ -240,7 +240,7 @@ pub(super) fn recent_changes(c: &Ctx) -> Outcome {
         return out;
     }
     let mut note = if out.status == Status::Pass {
-        format!("None of the {read} kinds of change Shipshape looks for appear in the audit log since {}.", log.since)
+        format!("None of the {read} kinds of change ShipShape looks for appear in the audit log since {}.", log.since)
     } else {
         format!("Changes since {} that turn off a protection or add a way in. Each is a prompt to confirm with the person named, not a sign that anything is wrong.", log.since)
     };
@@ -282,7 +282,7 @@ pub(super) fn quiet_owners(c: &Ctx) -> Outcome {
         return out;
     }
     out.note = format!(
-        "Shipshape looked for any action by each owner in the organization's audit log since {}. The audit log records changes, not everyday use: it has no entry for browsing, signing in or opening issues, records single sign-on only where SAML is set up on the organization, keeps Git events for 7 days, and records API requests only when the enterprise turns that on. This is not GitHub's definition of a dormant user, which is an enterprise report with no organization API.",
+        "ShipShape looked for any action by each owner in the organization's audit log since {}. The audit log records changes, not everyday use: it has no entry for browsing, signing in or opening issues, records single sign-on only where SAML is set up on the organization, keeps Git events for 7 days, and records API requests only when the enterprise turns that on. This is not GitHub's definition of a dormant user, which is an enterprise report with no organization API.",
         act.since
     );
     out

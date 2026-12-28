@@ -704,7 +704,7 @@ pub fn dedent_root(text: &str) -> String {
 pub enum Reading {
     /// Parsed as YAML: the readers run on the plain form, and its lines map back to the file's.
     Parsed(Normalized),
-    /// Shipshape's parser did not accept it: read line by line as it is.
+    /// ShipShape's parser did not accept it: read line by line as it is.
     Lines,
     /// Not assessed.
     Unread(Unread),
@@ -3931,7 +3931,7 @@ mod tests {
         for (on, with) in [
             ("issue_comment", "ref: refs/pull/${{ github.event.issue.number }}/merge"),
             ("[pull_request_target, issue_comment]", "ref: ${{ github.event.pull_request.head.sha }}"),
-            // Values Shipshape cannot follow.
+            // Values ShipShape cannot follow.
             (pr, "ref: ${{ github.event.after }}"),
             (pr, "ref: ${{ github.event.pull_request.head.sha || steps.x.outputs.sha }}"),
             (pr, "ref: ${{ github.event.pull_request.head.sha && steps.x.outputs.sha }}"),

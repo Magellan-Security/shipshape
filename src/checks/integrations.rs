@@ -272,7 +272,7 @@ pub fn checks() -> Vec<Check> {
                 let n = unparsed.get();
                 if n > 0 {
                     let text = format!(
-                        "{} a URL without a scheme Shipshape could read, so whether {} HTTPS is not known.",
+                        "{} a URL without a scheme ShipShape could read, so whether {} HTTPS is not known.",
                         super::plural(n, "active webhook has", "active webhooks have"),
                         if n == 1 { "it uses" } else { "they use" }
                     );
@@ -503,7 +503,7 @@ mod unread_target_tests {
         let f = finding(&unread_target(), "INT-005");
         assert_eq!(f.status, Status::Unknown, "{}", f.note);
         assert_eq!((f.assessed, f.unknown), (1, 1));
-        assert!(f.note.contains("1 active webhook has a URL without a scheme Shipshape could read"), "{}", f.note);
+        assert!(f.note.contains("1 active webhook has a URL without a scheme ShipShape could read"), "{}", f.note);
         // Without a URL, the secret is still judged, and the detail does not start with a blank.
         let f = finding(&unread_target(), "INT-006");
         let item = f.items.iter().find(|i| i.repo == "web-app").unwrap();

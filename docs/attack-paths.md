@@ -1,6 +1,6 @@
 # Attack paths
 
-Each check in Shipshape is rated on its own. An attack path shows how several findings combine into
+Each check in ShipShape is rated on its own. An attack path shows how several findings combine into
 one route an attacker could take, and which fix closes it. The report lists the paths after the
 overview, `findings.json` has them under `attack_paths`, and the terminal summary counts them.
 They come from four fixed rules over the data a scan already read: no AI, nothing sent anywhere,
@@ -9,24 +9,24 @@ and no effect on findings, the score, exit codes, baselines, SARIF or CSV.
 ## How to read them
 
 - **Every step connects to the next:** each is about the same repository, job, runner group or
-  person as the one after it. A path is not proof: nothing is tested, and what Shipshape could not
+  person as the one after it. A path is not proof: nothing is tested, and what ShipShape could not
   read is listed as an assumption.
 - **A fix is credited only if nothing goes round it.** Every way through a step is listed, whether
   or not the others are there. A fix is credited on its own only when it closes every way through
   one step, in every route, including ways that are "not settled". Otherwise the path lists the
-  fixes that must go together, or says none of those Shipshape checks for is enough. The test suite
+  fixes that must go together, or says none of those ShipShape checks for is enough. The test suite
   applies each credited fix to the demo organization and checks that the path goes, and that any
   other fix leaves it listed or not assessed.
 - **"Not settled" is neither a path nor its absence.** Such a way through never makes a path on its
   own, and keeps a fix for the others from being credited. A route that rests on one is listed under
-  "Not fully assessed" with the reason. Shipshape does not collect team access, so where a rule
+  "Not fully assessed" with the reason. ShipShape does not collect team access, so where a rule
   would need it the route is not assessed.
 - **Repositories the token could not see are not left out quietly.** When private or internal
   repositories were hidden from the token (or may have been), PATH-001 is listed as not fully
   assessed wherever a public repository can reach a shared self-hosted runner group, and so is
   PATH-004 wherever members read below write: a hidden repository may be the one that shares the
   runner or holds the secrets. An outside collaborator without a second factor whose access
-  Shipshape cannot see keeps a "not settled" route under PATH-003.
+  ShipShape cannot see keeps a "not settled" route under PATH-003.
 - **Finding none does not mean there is none,** and accepting a risk (`--accept`) does not close a
   route: the step is marked accepted.
 
@@ -57,7 +57,7 @@ run on the same machine.
 A job counts as GitHub-hosted only when `runs-on` is one standard label such as `ubuntu-latest`; a
 custom label, group, matrix or expression is not settled. Nor are a group shared by the enterprise
 (its runners are not listed), a group limited to selected workflows, or the private repositories a
-`selected` group allows. A runner that is in no runner group Shipshape read, and not ephemeral,
+`selected` group allows. A runner that is in no runner group ShipShape read, and not ephemeral,
 is a way through step 2 that no fix closes. **Assumes:** the jobs go to the same machine (labels are not compared) and
 nothing outside GitHub wipes it.
 
@@ -67,19 +67,19 @@ From anyone with a GitHub account to their own code on the default branch of a p
 
 1. They get commands into a job with the repository's own access: a line ACT-001 or ACT-002 lists,
    in a workflow started by an issue, comment or discussion. Since 2 December 2026 GitHub blocks
-   `pull_request_target` in public repositories unless an Actions policy allows it, and Shipshape
+   `pull_request_target` in public repositories unless an Actions policy allows it, and ShipShape
    does not read those policies, so a line reached only through it is not settled; nor is one behind
    `workflow_run`, a condition, a label or a job that could not be told apart, or an expression
-   Shipshape does not tie to an event (such as a wiki page name on `gollum`). ACT-001 already
+   ShipShape does not tie to an event (such as a wiki page name on `gollum`). ACT-001 already
    leaves out checkouts that `actions/checkout` refuses.
 2. That job's token can change code: `write-all` (ACT-008), `contents: write`, or no `permissions:`
    where the default token can write (ACT-005). If the job also uses a secret, that may be a token
    that can push, so no token fix is credited.
 3. The default branch takes it without a review: no protection (BP-001), direct pushes (BP-002) or no
    approval required (BP-003), with nothing else that may stop a token, such as required checks,
-   signatures or a rule type Shipshape does not know. An approval a workflow may give (ACT-006) or
+   signatures or a rule type ShipShape does not know. An approval a workflow may give (ACT-006) or
    that outlives new commits (BP-007) is not settled. Code owners' review counts as one more
-   approval, not a guard: CODEOWNERS may leave files without an owner, and Shipshape reads only
+   approval, not a guard: CODEOWNERS may leave files without an owner, and ShipShape reads only
    whether the file exists. GitHub Actions on a bypass list gets past all.
 
 Branch protection is not credited as a fix: requiring one approval opens the ways round in step 3.

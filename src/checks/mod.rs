@@ -476,8 +476,8 @@ fn private_repos_hidden(snap: &Snapshot) -> Option<(u64, usize)> {
 
 /// The message on a Coverage row for data a snapshot does not hold although no
 /// error was recorded for it: the case of a snapshot written by an older
-/// Shipshape, before the data was collected.
-pub const NOT_IN_SNAPSHOT: &str = "Not in this snapshot, and no error was recorded for it. The snapshot was most likely written by an older version of Shipshape that did not read this.";
+/// ShipShape, before the data was collected.
+pub const NOT_IN_SNAPSHOT: &str = "Not in this snapshot, and no error was recorded for it. The snapshot was most likely written by an older version of ShipShape that did not read this.";
 
 /// The Coverage area for repositories the token could not see, or may not have seen.
 const AREA_PRIVATE: &str = "Private repositories";
@@ -486,10 +486,10 @@ const AREA_PRIVATE: &str = "Private repositories";
 /// and nothing confirms that they are not. Which tokens are given the count is only partly
 /// documented, so no scope or permission is named.
 const NO_PRIVATE_COUNT: &str =
-    "GitHub did not give this token the organization's private repository count, so Shipshape cannot confirm that it saw every repository.";
+    "GitHub did not give this token the organization's private repository count, so ShipShape cannot confirm that it saw every repository.";
 
-/// The same for a snapshot written before Shipshape kept the count, whatever the token was given.
-pub const NO_PRIVATE_COUNT_IN_SNAPSHOT: &str = "This snapshot does not hold the organization's private repository count, most likely because it was written by an older version of Shipshape, so Shipshape cannot confirm that it lists every repository.";
+/// The same for a snapshot written before ShipShape kept the count, whatever the token was given.
+pub const NO_PRIVATE_COUNT_IN_SNAPSHOT: &str = "This snapshot does not hold the organization's private repository count, most likely because it was written by an older version of ShipShape, so ShipShape cannot confirm that it lists every repository.";
 
 /// Whether a Coverage row only says the repository list could not be confirmed. Status 0
 /// tells it from the rows that say repositories are, or are likely to be, hidden.
@@ -508,7 +508,7 @@ fn private_count(snap: &Snapshot) -> Option<u64> {
 }
 
 /// The likely cause of data missing with no recorded gap, as the notes word it.
-pub(crate) const OLDER_SHIPSHAPE: &str = "most likely written by an older version of Shipshape";
+pub(crate) const OLDER_SHIPSHAPE: &str = "most likely written by an older version of ShipShape";
 
 /// Coverage areas, named as the collector names them, for data an older snapshot may lack.
 pub(crate) const AREA_RENOVATE: &str = "Renovate configuration";
@@ -757,7 +757,7 @@ impl Hidden {
                     .into()
             }
             Hidden::Unverified => {
-                "The organization's private repository count was not available, so Shipshape cannot confirm that it saw every repository."
+                "The organization's private repository count was not available, so ShipShape cannot confirm that it saw every repository."
                     .into()
             }
         }
@@ -874,7 +874,7 @@ pub(crate) fn lockfile_unread(why: &str) -> String {
 }
 
 /// Gaps the checks will run into that the snapshot does not record: workflow files the YAML
-/// parser does not accept or limits, a snapshot from an older Shipshape, and a fine-grained token can be shown fewer private repositories
+/// parser does not accept or limits, a snapshot from an older ShipShape, and a fine-grained token can be shown fewer private repositories
 /// than the organization has, or not be told how many there are.
 pub fn derived_gaps(snap: &Snapshot) -> Vec<Gap> {
     let has_gap = |area: &str, repo: &str| snap.gaps.iter().any(|g| g.area == area && g.repo == repo);
@@ -912,11 +912,11 @@ pub fn derived_gaps(snap: &Snapshot) -> Vec<Gap> {
             out.push(gap(format!("{limits} workflow file(s) were too large, too deeply nested or expanded too far through aliases to read safely, so this repository's workflows were not analysed.")));
         }
         if json > 0 {
-            out.push(gap(format!("{json} workflow file(s) are written as JSON in a form Shipshape's parser does not accept, so this repository's workflows were not analysed.")));
+            out.push(gap(format!("{json} workflow file(s) are written as JSON in a form ShipShape's parser does not accept, so this repository's workflows were not analysed.")));
         }
         if limits == 0 && json == 0 && !lines.is_empty() {
             out.push(gap(format!(
-                "{} workflow file(s) are not YAML that Shipshape's parser accepts. GitHub refuses a workflow it cannot parse, but parsers can differ, so they were read line by line, where unusual formatting can hide a pattern: {}.",
+                "{} workflow file(s) are not YAML that ShipShape's parser accepts. GitHub refuses a workflow it cannot parse, but parsers can differ, so they were read line by line, where unusual formatting can hide a pattern: {}.",
                 lines.len(),
                 lines.join(", ")
             )));
@@ -975,16 +975,16 @@ pub fn add_derived_gaps(snap: &mut Snapshot) {
 }
 
 /// Checks whose data GitHub offers only on GitHub Enterprise Cloud: (check, what GitHub offers
-/// only there, what that leaves Shipshape unable to do). On Free and Team every one of them is
+/// only there, what that leaves ShipShape unable to do). On Free and Team every one of them is
 /// not applicable, decided here for all of them ([`enterprise_cloud_only`], called from `run`)
 /// rather than by each check, and `upgrade` tags them "Needs GitHub Enterprise Cloud". The
 /// collector asks for none of this data on those plans.
 const ENTERPRISE_CLOUD_DATA: &[(&str, &str, &str)] = &[
     ("IAM-011", "SAML single sign-on", "no member can have a linked SAML identity to check"),
-    ("IAM-013", SSO_LIST, "Shipshape cannot see which personal access tokens have no expiry date"),
-    ("IAM-014", SSO_LIST, "Shipshape cannot see which tokens and SSH keys have gone unused"),
-    ("ORG-007", "the audit log API", "Shipshape cannot read the audit log"),
-    ("IAM-012", "the audit log API", "Shipshape cannot read owner activity in the audit log"),
+    ("IAM-013", SSO_LIST, "ShipShape cannot see which personal access tokens have no expiry date"),
+    ("IAM-014", SSO_LIST, "ShipShape cannot see which tokens and SSH keys have gone unused"),
+    ("ORG-007", "the audit log API", "ShipShape cannot read the audit log"),
+    ("IAM-012", "the audit log API", "ShipShape cannot read owner activity in the audit log"),
 ];
 
 const SSO_LIST: &str = "the list of tokens and SSH keys members have authorized for SAML single sign-on";
@@ -1082,7 +1082,7 @@ fn upgrade(c: &Ctx, id: &str, o: &Outcome) -> Option<Upgrade> {
         Needs::Environments => None,
         // On Free it cannot be had at all, public repositories included. On Team and Enterprise
         // it needs Secret Protection on the repository; whether a public repository has that is
-        // not something Shipshape reads, so nothing is claimed there.
+        // not something ShipShape reads, so nothing is claimed there.
         Needs::DelegatedBypass if rank == 0 => done(
             "Needs GitHub Team and GitHub Secret Protection".into(),
             "Delegated bypass for push protection needs GitHub Team or Enterprise Cloud with GitHub Secret Protection, on public repositories too.".into(),
@@ -1724,7 +1724,7 @@ mod tests {
         assert_eq!((g.area.as_str(), g.repo.as_str(), g.status), ("Workflow files", "infra", 200));
         assert_eq!(
             g.message,
-            "1 workflow file(s) are written as JSON in a form Shipshape's parser does not accept, so this repository's workflows were not analysed."
+            "1 workflow file(s) are written as JSON in a form ShipShape's parser does not accept, so this repository's workflows were not analysed."
         );
         assert!(g.needed_scopes.is_empty());
 
@@ -1788,7 +1788,7 @@ mod tests {
         assert!(read.iter().any(|(p, a)| p == hostile && a.write_all));
         let gaps = derived_gaps(&snap);
         assert_eq!(gaps.len(), 1, "{gaps:?}");
-        assert_eq!(gaps[0].message, format!("1 workflow file(s) are not YAML that Shipshape's parser accepts. GitHub refuses a workflow it cannot parse, but parsers can differ, so they were read line by line, where unusual formatting can hide a pattern: {hostile}."));
+        assert_eq!(gaps[0].message, format!("1 workflow file(s) are not YAML that ShipShape's parser accepts. GitHub refuses a workflow it cannot parse, but parsers can differ, so they were read line by line, where unusual formatting can hide a pattern: {hostile}."));
         let act = run(&snap).findings.into_iter().find(|f| f.id == "ACT-008").unwrap();
         assert!(act.items.iter().any(|i| i.repo == "infra"), "write-all from the line reader counts");
         add_derived_gaps(&mut snap);
@@ -1929,7 +1929,7 @@ mod tests {
 
     #[test]
     fn a_snapshot_without_the_count_does_not_blame_the_token() {
-        // Written before Shipshape kept the count: the field is absent, not null.
+        // Written before ShipShape kept the count: the field is absent, not null.
         let mut old = without_count(None, Some("admin"));
         old.org.as_object_mut().unwrap().remove("total_private_repos");
         assert_eq!(hidden_repos(&old), Some(Hidden::Unverified));

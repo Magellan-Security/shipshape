@@ -379,7 +379,7 @@ footer details summary { cursor: pointer; }
 @page {
   size: A4;
   margin: 16mm 13mm 18mm;
-  @bottom-left { content: "Shipshape report"; font: 9px system-ui, sans-serif; color: #5d6783; }
+  @bottom-left { content: "ShipShape report"; font: 9px system-ui, sans-serif; color: #5d6783; }
   @bottom-right { content: counter(page) " / " counter(pages); font: 9px system-ui, sans-serif; color: #5d6783; }
 }
 

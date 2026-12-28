@@ -1,19 +1,19 @@
-# A weekly Shipshape scan that fails only on what is new or worse since the last passing run.
+# A weekly ShipShape scan that fails only on what is new or worse since the last passing run.
 #
 # Copy this file to .github/workflows/ in a PRIVATE repository: the job summary and the report
 # artifact can be read by anyone who can read the workflow run. In a public repository the
 # action uploads nothing and writes no summary unless you set allow-public: true.
 #
 # Use a repository kept for this, whose default branch runs no code you do not trust. The
-# action caches its build of Shipshape and later runs start the cached binary with the token
+# action caches its build of ShipShape and later runs start the cached binary with the token
 # without checking it, so a workflow there that runs untrusted code could replace it. Set
 # cache: false to build on every run and trust nothing from the cache.
 #
 # Before the first run:
 # - Add a token that can read the organization as the repository secret SHIPSHAPE_TOKEN (see
-#   Authentication in Shipshape's README). The workflow's own GITHUB_TOKEN cannot read an
+#   Authentication in ShipShape's README). The workflow's own GITHUB_TOKEN cannot read an
 #   organization, so it is not used for the scan.
-# - Replace FULL_COMMIT_SHA with the 40-character SHA of the Shipshape commit to run.
+# - Replace FULL_COMMIT_SHA with the 40-character SHA of the ShipShape commit to run.
 #
 # The first run has no baseline and passes unless fail-on trips. From then on, anything at or
 # above fail-on-new that is new or worse than in the last passing run fails the job, and the
@@ -28,9 +28,9 @@
 # the repository. Keep retention-days longer than the time between runs.
 #
 # GitHub code scanning (optional, see docs/github-action.md): uncomment the job's
-# permissions, sarif: true and the upload step. Shipshape and its action upload nothing; the
+# permissions, sarif: true and the upload step. ShipShape and its action upload nothing; the
 # upload step does, with security-events: write on this job only.
-name: Shipshape
+name: ShipShape
 
 on:
   schedule:
@@ -78,7 +78,7 @@ jobs:
           # sarif: true                # write a SARIF file for the upload step below
           # cache: false               # build every run instead of trusting the Actions cache
       # - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
-      #   # always(): a failing gate fails the Shipshape step, which would skip the upload.
+      #   # always(): a failing gate fails the ShipShape step, which would skip the upload.
       #   if: always() && steps.shipshape.outputs.sarif-file != ''
       #   with:
       #     sarif_file: ${{ steps.shipshape.outputs.sarif-file }}

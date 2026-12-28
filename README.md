@@ -1,4 +1,4 @@
-# Shipshape
+# ShipShape
 
 [![CI](https://github.com/Magellan-Security/shipshape/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Magellan-Security/shipshape/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
@@ -37,13 +37,13 @@ listed under Coverage with how to include it.
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/report-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/report.png">
-    <img alt="The Shipshape report for a fictional organization: the score, the checks to fix first, Seen in the wild and attack paths" src="docs/report.png">
+    <img alt="The ShipShape report for a fictional organization: the score, the checks to fix first, Seen in the wild and attack paths" src="docs/report.png">
   </picture>
 </a>
 
 ## What you get
 
-Shipshape reads your organization's settings, people, repositories, workflows, apps, keys and
+ShipShape reads your organization's settings, people, repositories, workflows, apps, keys and
 webhooks through the GitHub API, runs 71 checks, and tells you what to fix first and how. It
 never writes to GitHub.
 
@@ -67,7 +67,7 @@ never writes to GitHub.
   fill each gap ([authentication](#authentication)).
 - **For CI and tracking**: `findings.json` and `findings.csv`, gates on severity, comparison with
   an earlier run, and accepted risks with a reason and an end date ([use](#use)).
-- **Your data stays with you.** Shipshape talks to the GitHub API and nothing else: no telemetry,
+- **Your data stays with you.** ShipShape talks to the GitHub API and nothing else: no telemetry,
   no sign-up, and the report loads nothing from the network ([how it is built](#how-it-is-built)).
 
 It is built by [Magellan Security](https://www.magellansec.com) for the teams we work with:
@@ -92,20 +92,20 @@ ticket or a pull request. Run `shipshape checks` for the list in the terminal.
 
 ## Seen in the wild
 
-In several recent supply-chain compromises, a workflow pattern that Shipshape checks for played
+In several recent supply-chain compromises, a workflow pattern that ShipShape checks for played
 a part. When one of these checks fails, the report says so on the finding and lists the incident in
 the Overview, with its sources; `findings.json` lists the incident ids on each failing finding.
-This is context for why a finding matters, not a claim that Shipshape would have changed the
+This is context for why a finding matters, not a claim that ShipShape would have changed the
 outcome.
 
-| Incident | Date | Related checks | What Shipshape looks at |
+| Incident | Date | Related checks | What ShipShape looks at |
 |---|---|---|---|
 | Ultralytics | 2024-12 | ACT-002 | Pull request text such as a branch name expanded into a workflow script |
 | tj-actions/changed-files | 2025-03 | ACT-004, ACT-001 | Third-party actions used by a tag or branch instead of a commit SHA; privileged workflows that check out pull request code |
 | Nx (s1ngularity) | 2025-08 | ACT-002, ACT-005 | Pull request text such as a title expanded into a workflow script; a default workflow token that can write |
 | PostHog (Shai-Hulud 2.0) | 2025-11 | ACT-001 | `pull_request_target` workflows that check out and run pull request code |
 
-Shipshape reads the workflow files on each repository's default branch only, and not the actions
+ShipShape reads the workflow files on each repository's default branch only, and not the actions
 they call, so an injection inside a called action does not show. The Nx workflow had already been
 removed from the default branch, though the project believes it still ran from an older one.
 Summaries, caveats and sources are in [docs/incidents.md](docs/incidents.md).
@@ -113,7 +113,7 @@ Summaries, caveats and sources are in [docs/incidents.md](docs/incidents.md).
 ## Install
 
 Nothing is published yet: there is no container image, Homebrew bottle or crates.io release.
-Each way below builds Shipshape from this Git repository. Docker and Cargo build the latest
+Each way below builds ShipShape from this Git repository. Docker and Cargo build the latest
 commit on `main` or a commit you choose; the Homebrew formula builds the latest commit on
 `main` only (`--HEAD`).
 
@@ -126,10 +126,10 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/out" shipshape demo --no-pd
 
 - The image is about 60 MB: the binary on a distroless base, with no shell, running as a
   non-root user.
-- Shipshape writes to `/out` in the container, so mount a host folder there. The path it prints
+- ShipShape writes to `/out` in the container, so mount a host folder there. The path it prints
   starts with `/out`, which above is the current folder.
 - Keep `--user "$(id -u):$(id -g)"` on every run, so the reports belong to you. On Linux the
-  image's own user (uid 65532) cannot write into your folder, and Shipshape makes reports
+  image's own user (uid 65532) cannot write into your folder, and ShipShape makes reports
   readable by their owner only. In Windows PowerShell, where `$(id -u)` does not work, leave
   `--user` out.
 - To build a fixed commit, add `?ref=` and the full 40-character SHA (a short SHA does not work):
@@ -200,19 +200,19 @@ time the data was collected (`--out DIR` picks another):
 
 - `report.html`: the report. One file, nothing loaded from the network.
 - `report.pdf`: the same report laid out for A4 pages, with every failing check expanded and
-  page numbers. The report's **Save as PDF** button downloads it. Shipshape makes it with a
+  page numbers. The report's **Save as PDF** button downloads it. ShipShape makes it with a
   Chrome, Chromium, Edge or Brave already on the machine (offline, in a throwaway profile; set
   `SHIPSHAPE_BROWSER` to the browser program, or on macOS its `.app`, to choose one). If that
-  path is not a file, Shipshape says so and looks in the usual places. Without a browser, the
+  path is not a file, ShipShape says so and looks in the usual places. Without a browser, the
   button opens the print dialog instead, which prints the whole report the same way: filters
   set on screen are cleared for the printout and put back afterwards.
 - `findings.json`: the same results for scripts and trend tracking. Its `format` field (now
-  `1`) changes when the layout does. `version` is Shipshape's version and `commit` the Git
+  `1`) changes when the layout does. `version` is ShipShape's version and `commit` the Git
   commit it was built from (`-dirty` when the source had uncommitted changes), or null for a
   build without a Git checkout, such as the Docker image or the GitHub Action. `gaps` lists
   what could not be read (the Coverage section), and `hidden_repositories` is set when the
   token could not see every private repository (`count` is null when GitHub did not say how
-  many) or, with `"verified": false`, when Shipshape could not confirm that it saw them all.
+  many) or, with `"verified": false`, when ShipShape could not confirm that it saw them all.
   Each finding's `partly_assessed` is `true` when part of what the check looks at could not be
   read; a `pass` with it set found nothing in what was read and is not a clean result.
   `attack_paths` has the [attack paths](#attack-paths). With `--baseline` it also has a
@@ -230,7 +230,7 @@ time the data was collected (`--out DIR` picks another):
   on it later with `shipshape report snapshot.json`, without calling GitHub. That writes to a
   new `<org>-<collected>-report-<now>` directory (with `-2`, `-3`, ... added if a run in the
   same second took that name), so the scan's own files and earlier reports stay as they were.
-  Data that a snapshot from an older Shipshape lacks is listed under Coverage, and the checks
+  Data that a snapshot from an older ShipShape lacks is listed under Coverage, and the checks
   that need it are marked not assessed.
 
 The report describes your organization's weak points. A new directory is created owner-only
@@ -242,7 +242,7 @@ Exit codes: `0` success, `1` an error (no token, unknown organization, unreadabl
 at or above `--fail-on-new` is new or worse, `3` `--fail-on-unknown` and something was not
 assessed: a check, part of a check, or private repositories the token could not see or may not have seen (with both,
 `2` wins; the line printed with it says which), `64` a usage error such as a mistyped flag, a `--baseline` file
-that cannot be read or is not a Shipshape findings.json, or an `--accept` file that is not valid. When the `CI`
+that cannot be read or is not a ShipShape findings.json, or an `--accept` file that is not valid. When the `CI`
 environment variable is `true`, the report is not opened in a browser.
 
 With `--repo`, the other repositories are listed but not inspected, and the report says the
@@ -259,7 +259,7 @@ check, or that repository for this check, could not be read this time (even if t
 the rest), part of the check could not be read, the repository is missing and this run cannot
 tell that it saw every repository (GitHub did not give the organization's private repository count,
 or the token listed fewer), or the check is gone. A check added in a newer
-Shipshape counts as new until you take a new baseline. `--fail-on-new` gates on new and worse only.
+ShipShape counts as new until you take a new baseline. `--fail-on-new` gates on new and worse only.
 
 Each webhook is its own item, named with GitHub's hook id (`organization webhook 7`,
 `web-app webhook 21`). A `findings.json` written before webhooks were named this way lists them by
@@ -315,12 +315,12 @@ steps:
       fail-on-new: high
 ```
 
-The action builds Shipshape at the commit you pin, scans with a token that only the scan step
+The action builds ShipShape at the commit you pin, scans with a token that only the scan step
 sees, writes the job summary and uploads the report. By default it compares each run with the
 last run of the same workflow that passed, so `fail-on-new` fails only on what is new or worse.
 Before you use it:
 
-- **Pin a commit.** Shipshape has no tags or releases yet, so replace `FULL_COMMIT_SHA` with a
+- **Pin a commit.** ShipShape has no tags or releases yet, so replace `FULL_COMMIT_SHA` with a
   40-character commit SHA, for example the current one on `main`:
   `gh api repos/Magellan-Security/shipshape/commits/main --jq .sha`.
 - **Use a dedicated token** in a secret (see [Authentication](#authentication)). The workflow's
@@ -328,7 +328,7 @@ Before you use it:
 - **Use a private repository kept for it.** Anyone who can read a workflow run can read its job
   summary and artifacts, which name repositories and what fails in them; in a public repository
   the action uploads nothing unless you set `allow-public: true`. Later runs also start the
-  build of Shipshape that an earlier run left in the Actions cache, so the default branch of that
+  build of ShipShape that an earlier run left in the Actions cache, so the default branch of that
   repository should run no code you do not trust (or set `cache: false`).
 
 Inputs, outputs, how the baseline works and the limits are in
@@ -340,7 +340,7 @@ Inputs, outputs, how the baseline works and the limits are in
 `--sarif FILE`, or `sarif: true` in the action, writes the results as
 [SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html) for GitHub code
 scanning. Each check is a rule and each failing item a result, matched across runs so that editing
-a workflow file does not reopen its alerts. Neither Shipshape nor the action uploads the file: you
+a workflow file does not reopen its alerts. Neither ShipShape nor the action uploads the file: you
 add GitHub's `upload-sarif` step.
 
 Upload it to a private repository that only the people who handle these findings can access: the
@@ -351,7 +351,7 @@ uploads, and GitHub ignores the suppressions on accepted risks, so read
 
 ### Authentication
 
-Shipshape looks for a token in `SHIPSHAPE_TOKEN`, `GH_TOKEN`, then `GITHUB_TOKEN`, and
+ShipShape looks for a token in `SHIPSHAPE_TOKEN`, `GH_TOKEN`, then `GITHUB_TOKEN`, and
 otherwise asks the GitHub CLI for its token for the host being scanned
 (`gh auth token --hostname github.com`). Without one, it says which of these it tried and what
 to do next. Tokens are never accepted on the command line.
@@ -363,7 +363,7 @@ to do next. Tokens are never accepted on the command line.
 | Add `admin:org_hook` | Organization webhooks |
 | Add `read:audit_log` (GitHub Enterprise Cloud) | Security-relevant changes from the audit log (ORG-007) and owners with no recorded action (IAM-012). This scope only reads |
 
-The `admin:` scopes are optional. They would also let a token change settings, which Shipshape
+The `admin:` scopes are optional. They would also let a token change settings, which ShipShape
 never does; for a token that cannot, use a fine-grained one. On Enterprise Cloud with SAML single
 sign-on, `read:org` and an organization owner are enough to read the tokens and SSH keys members
 have authorized and which members have a linked SAML identity; `admin:org` is not needed for
@@ -377,9 +377,9 @@ The quickest way to make one is `shipshape token your-org`: it prints a link to 
 page with the organization, a 7-day expiry and these permissions filled in, and the steps,
 without contacting GitHub. The same link without the organization:
 
-**[Create a read-only fine-grained token with exactly these permissions](https://github.com/settings/personal-access-tokens/new?name=shipshape-read-only&description=Read-only%20audit%20by%20Shipshape.%20Choose%20All%20repositories%20below.&expires_in=7&members=read&organization_administration=read&organization_custom_org_roles=read&organization_hooks=read&organization_secrets=read&organization_self_hosted_runners=read&metadata=read&contents=read&administration=read&secrets=read&repository_hooks=read&actions=read&vulnerability_alerts=read&secret_scanning_alerts=read&security_events=read)**
+**[Create a read-only fine-grained token with exactly these permissions](https://github.com/settings/personal-access-tokens/new?name=shipshape-read-only&description=Read-only%20audit%20by%20ShipShape.%20Choose%20All%20repositories%20below.&expires_in=7&members=read&organization_administration=read&organization_custom_org_roles=read&organization_hooks=read&organization_secrets=read&organization_self_hosted_runners=read&metadata=read&contents=read&administration=read&secrets=read&repository_hooks=read&actions=read&vulnerability_alerts=read&secret_scanning_alerts=read&security_events=read)**
 (github.com). The link opens GitHub's token page with the name, a 7-day expiry and the read
-permissions below filled in; Shipshape never sees the token. On that page:
+permissions below filled in; ShipShape never sees the token. On that page:
 
 1. Pick the organization as **Resource owner**.
 2. Under **Repository access**, choose **All repositories** (or the repositories to audit). The
@@ -430,7 +430,7 @@ GitHub's documentation lists no fine-grained permission for the paid-feature bil
 so those may show as not read. A workflow's own `GITHUB_TOKEN` only reaches its repository and
 cannot be given organization permissions: in GitHub Actions, put a dedicated token in
 `SHIPSHAPE_TOKEN`. Pass a GitHub App's token there too (for example one from
-`actions/create-github-app-token`): in a workflow, Shipshape takes an App token found in
+`actions/create-github-app-token`): in a workflow, ShipShape takes an App token found in
 `GH_TOKEN` or `GITHUB_TOKEN` to be the workflow's own and hedges its advice.
 
 When something was refused, the terminal summary and `--summary-md` name the scopes to add
@@ -439,28 +439,28 @@ the same for each area. On github.com, the Coverage section also links to the pr
 a new read-only fine-grained token (a link cannot add permissions to the one in use); it fills the
 refused areas when an organization owner creates it.
 
-It is best run by an organization owner. A member sees less, and Shipshape will say so: anything it
+It is best run by an organization owner. A member sees less, and ShipShape will say so: anything it
 could not read is listed under **Coverage** in the report and the affected checks are marked
 "could not be assessed". Private repositories the token cannot see are not listed at all, so
-they cannot be marked on a check: when Shipshape can tell they are missing (a classic token
+they cannot be marked on a check: when ShipShape can tell they are missing (a classic token
 without `repo`, or fewer private repositories than the organization has), the report, the terminal
 summary and `--summary-md` say so, and `--fail-on-unknown` exits `3`. The same happens when it cannot
 tell: GitHub does not give every token the organization's private repository count, and without
-it Shipshape cannot confirm that it saw every repository, even in an organization that has no private
+it ShipShape cannot confirm that it saw every repository, even in an organization that has no private
 ones. Two kinds of run do not need the count: one limited with `--repo`, and one by an organization
-owner with a classic token that has `repo` and `read:org`. Shipshape never reports a pass for something it
+owner with a classic token that has `repo` and `read:org`. ShipShape never reports a pass for something it
 could not see.
 
 For GitHub Enterprise Server, pass `--api-url https://HOST/api/v3`. For any host other than
 github.com, `GH_TOKEN` and `GITHUB_TOKEN` are ignored so a github.com token is not sent to it;
 use `SHIPSHAPE_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN` or
-`gh auth login --hostname HOST`. Shipshape expands YAML anchors and aliases, which GitHub
+`gh auth login --hostname HOST`. ShipShape expands YAML anchors and aliases, which GitHub
 documents for github.com and GitHub Enterprise Cloud; on a server that does not accept them, it
 may list findings in a workflow the server would not run.
 
 ### Plans and paid features
 
-Some fixes depend on what the organization pays for. Shipshape reads the organization's plan
+Some fixes depend on what the organization pays for. ShipShape reads the organization's plan
 and, from the billing API, whether GitHub Secret Protection and GitHub Code Security are in
 use. A failing check whose fix needs more than the organization has is tagged, for example
 "Needs GitHub Enterprise Cloud" or "Needs GitHub Code Security (paid, not active here)", with
@@ -469,7 +469,7 @@ what can be done on the current plan. The plan and product use are also listed u
 SAML single sign-on, the list of tokens and SSH keys members have authorized for it, and the
 audit log API exist only on GitHub Enterprise Cloud. On Free and Team the five checks that read
 them (IAM-011, IAM-013, IAM-014, ORG-007 and IAM-012) are all marked not applicable, tagged
-"Needs GitHub Enterprise Cloud", with what can be done on that plan, and Shipshape asks GitHub
+"Needs GitHub Enterprise Cloud", with what can be done on that plan, and ShipShape asks GitHub
 for none of that data. Not applicable is not a pass: it means GitHub has nothing to show on that
 plan. IAM-008 is different: it reads a setting that every plan has, so on Free and Team it fails,
 tagged, when repository administrators can invite outside collaborators.
@@ -482,7 +482,7 @@ at most one request per kind of change (25) and one per owner (at most 25). A fi
 GitHub refuses (401, 403, 404 or the rate limit) stops the rest; a server or network error
 leaves out only that request. GitHub's reference says a classic token needs `admin:org` to see
 an organization's full details, and a GitHub App the Organization plan permission to see its
-plan, so a narrower token may not be shown the plan. Shipshape then sends one audit log
+plan, so a narrower token may not be shown the plan. ShipShape then sends one audit log
 request, and if GitHub refuses it both checks are unknown, with the reason under Coverage.
 IAM-012 looks up at most 25 owners; the rest are counted as not assessed. If an owner it looked
 up has no recorded action, it fails, marked partly assessed. If it finds none, it passes, marked
@@ -504,19 +504,19 @@ were looked up, and it is marked unknown. Either way, review the owners it did n
   patched version, link).
 - **Coverage**: who the scan ran as, what was refused and how to include it next time, whether
   the organization has its own single sign-on identity provider and IP allow list, and what
-  Shipshape does not look at.
+  ShipShape does not look at.
 
 It follows your light or dark preference, saves as a paginated PDF, and reads the same with
 JavaScript disabled (the script only adds filtering and sorting).
 
 ### Attack paths
 
-A low finding can be the link that holds a serious route together. Shipshape looks for four known
+A low finding can be the link that holds a serious route together. ShipShape looks for four known
 ones: a stranger's pull request reaching private repositories through a shared runner, a stranger's
 comment or pull request changing a default branch, an account that can change code and has no
 second factor, and read access being enough to get a private repository's secrets. Each path names
 the repository, job, runner group or person behind every step and what it assumes. A fix is credited
-only when it closes every way through a step, including ways Shipshape could not settle; a route
+only when it closes every way through a step, including ways ShipShape could not settle; a route
 that rests on something unsettled is listed as not fully assessed rather than dropped.
 
 The rules are fixed and run on the data already read: no AI, no network, and no effect on the
@@ -543,7 +543,7 @@ one organization over time. It is not a certification.
 
 - **Read-only by construction.** The client sends `GET` requests and GraphQL queries. It
   refuses mutations and has no code path that writes.
-- **Your data stays with you.** Shipshape talks to the GitHub API and nothing else. There is
+- **Your data stays with you.** ShipShape talks to the GitHub API and nothing else. There is
   no telemetry.
 - **It does not collect what it does not need.** Secret values are never requested (GitHub
   does not expose them, and alert details are fetched with `hide_secret`). Webhook URLs are
@@ -565,35 +565,35 @@ one organization over time. It is not a certification.
   Third-party Access → OAuth app policy by hand. New organizations have it on by default.
 - Whether SAML single sign-on is required. GitHub's API shows whether the organization has its
   own identity provider and which members have linked to it, not the requirement itself.
-  Shipshape lists members without a linked identity (IAM-011). SAML set on an enterprise account
+  ShipShape lists members without a linked identity (IAM-011). SAML set on an enterprise account
   and Enterprise Managed Users are not visible to an organization's token.
 - Enterprise policies. GitHub shows enterprise settings only to enterprise owners. Where an
   enterprise setting appears in the organization's own data (inherited runner groups, enterprise
-  organization roles, enterprise rulesets), Shipshape reads it there. An enterprise IP allow
+  organization roles, enterprise rulesets), ShipShape reads it there. An enterprise IP allow
   list or an identity provider's allow list is not visible.
 - Personal access tokens and SSH keys, except in organizations that use SAML single sign-on:
-  there GitHub lists the ones members have authorized for the organization, and Shipshape
+  there GitHub lists the ones members have authorized for the organization, and ShipShape
   checks them for no expiry date and no recent recorded access. Outside collaborators' tokens
   are never listed. Elsewhere GitHub offers no such list to an organization-level token:
   fine-grained tokens can be listed only by a GitHub App, and the full inventory is an
   enterprise-owner export. Token policies (restricting classic tokens, approving fine-grained
   ones, maximum lifetimes) and SSH certificate authorities have no API to read.
 - The audit log beyond a fixed list of security-relevant changes and owner activity (GitHub
-  Enterprise Cloud only). Shipshape does not look for unusual activity, and it cannot list
+  Enterprise Cloud only). ShipShape does not look for unusual activity, and it cannot list
   dormant members: GitHub's dormant-user report is an enterprise report with no organization API. Secret
   scanning changes made through code security configurations are not interpreted.
-- The contents of your code. Shipshape reads settings and workflow files; it does not scan source
+- The contents of your code. ShipShape reads settings and workflow files; it does not scan source
   for secrets or vulnerabilities. It reports whether GitHub's scanners are on and what they have
   found.
 - Full workflow analysis. Workflow files are parsed as YAML (aliases expanded, flow style and
-  quoting resolved) and searched for known patterns. Shipshape does not run them or evaluate
+  quoting resolved) and searched for known patterns. ShipShape does not run them or evaluate
   expressions, and does not read reusable workflows or composite actions in other repositories.
   A file its parser rejects is read line by line instead, and a file over its size, depth or
   alias limits, or a JSON-style file it cannot parse, is not assessed; each is listed under
   Coverage. A dedicated workflow linter such as [zizmor](https://github.com/zizmorcore/zizmor)
   goes deeper.
 - Actions policies for events. Since 2 December 2026 GitHub blocks `pull_request_target` in
-  public repositories unless an Actions policy allows it. Shipshape does not read those
+  public repositories unless an Actions policy allows it. ShipShape does not read those
   policies, so ACT-001 still lists such a workflow (and says GitHub blocks it by default), and
   an attack path that rests on it is listed as not fully assessed.
 - Some ruleset bypass lists. GitHub returns a ruleset's bypass list only to people who can edit
@@ -628,7 +628,7 @@ check should fail there. [CONTRIBUTING.md](CONTRIBUTING.md) has the rules a chan
 
 ## Security
 
-To report a vulnerability in Shipshape, see [SECURITY.md](SECURITY.md). Please do not open a
+To report a vulnerability in ShipShape, see [SECURITY.md](SECURITY.md). Please do not open a
 public issue, and never attach a report from a real organization.
 
 ## License

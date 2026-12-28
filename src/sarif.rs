@@ -2,7 +2,7 @@
 //!
 //! One upload goes to one repository, and GitHub resolves every location against it, so the
 //! first location of every result is the same anchor file in the repository that uploads
-//! (by default the workflow that runs Shipshape). Where a finding really is, such as
+//! (by default the workflow that runs ShipShape). Where a finding really is, such as
 //! `web-app/.github/workflows/ci.yml:12`, goes in the message and the result's properties.
 //!
 //! Text from GitHub is hostile input here too. GitHub turns `[text](n)` in `message.text`

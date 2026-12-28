@@ -196,11 +196,11 @@ fn gap_said(gap: &Gap, snap: &Snapshot) -> String {
     format!("GitHub returned an organization ruleset without its bypass list. This scan ran as an organization owner, who can see that list, so the token is what hid it: {token}")
 }
 
-/// " (it would also let the token make changes, which Shipshape never does)" for a scope that
+/// " (it would also let the token make changes, which ShipShape never does)" for a scope that
 /// is not read-only (`admin:org`, `admin:org_hook`), so no advice to add one goes without it.
 fn writes_too(scope: &str) -> &'static str {
     if scope.starts_with("admin:") {
-        " (it would also let the token make changes, which Shipshape never does)"
+        " (it would also let the token make changes, which ShipShape never does)"
     } else {
         ""
     }
@@ -211,12 +211,12 @@ fn gap_hint(gap: &Gap, snap: &Snapshot) -> String {
     let message = gap.message.to_ascii_lowercase();
     let owner = snap.viewer.role.as_deref() == Some("admin");
     if gap.message == crate::checks::NOT_IN_SNAPSHOT {
-        return "Nothing to change on the token; scan again with this version of Shipshape to include it.".into();
+        return "Nothing to change on the token; scan again with this version of ShipShape to include it.".into();
     }
     if crate::checks::is_unconfirmed_list(gap) {
         // No permission is named: which ones would give the count is not documented.
         let again = if gap.message == crate::checks::NO_PRIVATE_COUNT_IN_SNAPSHOT {
-            "Scan again with this version of Shipshape."
+            "Scan again with this version of ShipShape."
         } else {
             "Run the scan as an organization owner with a classic token that has the <code>repo</code> and <code>read:org</code> scopes."
         };
@@ -237,7 +237,7 @@ fn gap_hint(gap: &Gap, snap: &Snapshot) -> String {
         return text.into();
     }
     if gap.area == crate::checks::AREA_ACTION_TAGS && gap.status == 0 && message.contains("more than") {
-        return "The action has more tags than Shipshape reads, so running the scan again will not help. Find the release that the pinned commit or short tag points at on the action's tags page and compare it with the advisory by hand.".into();
+        return "The action has more tags than ShipShape reads, so running the scan again will not help. Find the release that the pinned commit or short tag points at on the action's tags page and compare it with the advisory by hand.".into();
     }
     if gap.area == crate::checks::AREA_ACTION_TAGS && gap.status == 0 && message.contains("were not looked up") {
         return "A scan reads the tags of a limited number of actions, the most used first, so running it again reads the same ones. Narrow the run with <code>--repo</code>, or compare the remaining actions with their advisories by hand.".into();
@@ -246,7 +246,7 @@ fn gap_hint(gap: &Gap, snap: &Snapshot) -> String {
         return rich(text);
     }
     if gap.status == 0 && message.contains("more than") {
-        return "The list is longer than Shipshape reads. Narrow the run with <code>--repo</code>.".into();
+        return "The list is longer than ShipShape reads. Narrow the run with <code>--repo</code>.".into();
     }
     if gap.status == 200 && gap.area == "Ruleset bypass lists" {
         return "Nothing to change on the token; check the bypass lists of the rulesets on these default branches by hand (repository Settings, Rules, Rulesets).".into();
@@ -318,7 +318,7 @@ fn identity_hint(gap: &Gap, snap: &Snapshot) -> Option<&'static str> {
     let saml = area == AREA_SAML || area == AREA_SAML_IDENTITIES;
     if gap.status == 0 {
         if saml && gap.message.contains("more than") {
-            return Some("The organization has more linked identities than Shipshape reads, so running the scan again will not help. Organization → People → a member → SAML identity linked shows each member's identity.");
+            return Some("The organization has more linked identities than ShipShape reads, so running the scan again will not help. Organization → People → a member → SAML identity linked shows each member's identity.");
         }
         if saml && gap.message.contains("did not advance") {
             return Some("GitHub gave a page of identities that had already been read, so the list was not read in full. Run the scan again; if it happens again, Organization → People → a member → SAML identity linked shows each member's identity.");
@@ -332,7 +332,7 @@ fn identity_hint(gap: &Gap, snap: &Snapshot) -> Option<&'static str> {
         return Some(if area == AREA_IP_ALLOW_LIST {
             "GitHub does not document who can read this, so no change to the token is known to help. Check Organization settings → Authentication security by hand."
         } else {
-            "GitHub does not document who can read this, so no change to the token is known to help. Shipshape only uses it to tell whether the organization belongs to an enterprise account."
+            "GitHub does not document who can read this, so no change to the token is known to help. ShipShape only uses it to tell whether the organization belongs to an enterprise account."
         });
     }
     if saml_reader(snap) {
@@ -419,13 +419,13 @@ pub fn render(snap: &Snapshot, audit: &Audit, meta: &Meta) -> String {
 <meta name="referrer" content="no-referrer">
 <meta name="robots" content="noindex, nofollow">
 <meta name="generator" content="shipshape {version}">
-<title>Shipshape: {org}</title>
+<title>ShipShape: {org}</title>
 <style>{CSS}</style>
 </head>
 <body{body_class}>
 <a class="skip" href="#main">Skip to the report</a>
 <header class="top">
-  <span class="brand">{SHIP}Shipshape</span>
+  <span class="brand">{SHIP}ShipShape</span>
   <h1 class="org">{name}</h1>
   <span class="spacer"></span>
   <span class="when">Collected {when}</span>
@@ -469,8 +469,8 @@ pub fn render(snap: &Snapshot, audit: &Audit, meta: &Meta) -> String {
         h,
         r###"<footer>
   <details{score_open}><summary>How the score is calculated</summary>
-  <p>Each check that could be assessed carries a weight by severity: critical 10, high 6, medium 3, low 1, info 0. A check that passes earns its full weight. A failing check earns the share of the things it looked at that passed (11 of 13 repositories failing earns 2/13 of the weight), or nothing for an organization-wide setting. The score is earned weight over possible weight, as a percentage. A score of 100 means no weighted check (critical to low) is failing; any one that fails caps the score at 99. The three open-alert checks (SEC-001 to SEC-003) earn nothing while any alert is open. Checks that could not be assessed or do not apply are left out, and if less than half of the checks by weight could be assessed there is no score. Grades: A from 90, B from 80, C from 70, D from 60, F below. The score is a way to track one organization over time; it is not a certification and says nothing about what Shipshape does not check.</p></details>
-  <p>Generated by <a href="https://github.com/Magellan-Security/shipshape" target="_blank" rel="noopener noreferrer">Shipshape</a> {version}, an open-source GitHub audit tool from <a href="https://www.magellansec.com" target="_blank" rel="noopener noreferrer">Magellan Security</a>. Read-only: nothing in the organization was changed. This file is self-contained and loads nothing from the network; it describes your organization's security posture, so share it accordingly.</p>
+  <p>Each check that could be assessed carries a weight by severity: critical 10, high 6, medium 3, low 1, info 0. A check that passes earns its full weight. A failing check earns the share of the things it looked at that passed (11 of 13 repositories failing earns 2/13 of the weight), or nothing for an organization-wide setting. The score is earned weight over possible weight, as a percentage. A score of 100 means no weighted check (critical to low) is failing; any one that fails caps the score at 99. The three open-alert checks (SEC-001 to SEC-003) earn nothing while any alert is open. Checks that could not be assessed or do not apply are left out, and if less than half of the checks by weight could be assessed there is no score. Grades: A from 90, B from 80, C from 70, D from 60, F below. The score is a way to track one organization over time; it is not a certification and says nothing about what ShipShape does not check.</p></details>
+  <p>Generated by <a href="https://github.com/Magellan-Security/shipshape" target="_blank" rel="noopener noreferrer">ShipShape</a> {version}, an open-source GitHub audit tool from <a href="https://www.magellansec.com" target="_blank" rel="noopener noreferrer">Magellan Security</a>. Read-only: nothing in the organization was changed. This file is self-contained and loads nothing from the network; it describes your organization's security posture, so share it accordingly.</p>
 </footer>
 </main>
 </div>
@@ -921,10 +921,10 @@ fn attack_path(h: &mut String, p: &Path, meta: &Meta) {
     if any_accepted {
         h.push_str(r###"<p class="note accepted">An accepted risk is part of this route. Accepting a risk does not close the route, so the path is still listed.</p>"###);
     }
-    h.push_str(r###"<p class="under">A way through marked “not settled” may be open; Shipshape could not tell. Shipshape does not count it as a path, and does not call a fix enough while it may still be open.</p></div><div class="wide"><h4>How to close it</h4>"###);
+    h.push_str(r###"<p class="under">A way through marked “not settled” may be open; ShipShape could not tell. ShipShape does not count it as a path, and does not call a fix enough while it may still be open.</p></div><div class="wide"><h4>How to close it</h4>"###);
     if p.breaks.is_empty() {
         h.push_str(
-            "<p>No fix that Shipshape checks for, alone or with up to two others, closes every route. Work through the steps above.</p>",
+            "<p>No fix that ShipShape checks for, alone or with up to two others, closes every route. Work through the steps above.</p>",
         );
     } else {
         let lead = if p.breaks.len() == 1 { "This closes every route:" } else { "Any one of these closes every route:" };
@@ -936,7 +936,7 @@ fn attack_path(h: &mut String, p: &Path, meta: &Meta) {
         }
         h.push_str("</ul>");
     }
-    h.push_str(r###"</div><div class="wide"><h4>What this assumes</h4><p>The route above is what Shipshape read. It tested nothing. For the route to work:</p><ul class="bullets">"###);
+    h.push_str(r###"</div><div class="wide"><h4>What this assumes</h4><p>The route above is what ShipShape read. It tested nothing. For the route to work:</p><ul class="bullets">"###);
     for a in &p.assumes {
         let _ = write!(h, "<li>{}</li>", rich(a));
     }
@@ -1237,7 +1237,7 @@ fn finding(
     // The check's section in the catalogue: a stable URL to paste into a ticket. Listed with
     // the references so it is easy to find, and on the ID in the footer.
     let docs = link(&checks::doc_url(f.id), f.id);
-    let _ = write!(h, "<li>{}</li>", link(&checks::doc_url(f.id), &format!("Shipshape documentation for {}", f.id)));
+    let _ = write!(h, "<li>{}</li>", link(&checks::doc_url(f.id), &format!("ShipShape documentation for {}", f.id)));
     let _ = write!(h, r###"</ul><p class="muted">{} · {docs}</p></div></div></details>"###, esc(f.category_label));
     h.push('\n');
 }
@@ -1707,7 +1707,7 @@ fn gap_groups(gaps: &[Gap]) -> Vec<GapGroup<'_>> {
 
 /// A link to GitHub's prefilled page for a read-only fine-grained token that would read the
 /// refused areas, when [`advice::coverage_template`] has one. Every part of the URL comes
-/// from Shipshape's own allowlist or a checked login, and it still goes through `link`.
+/// from ShipShape's own allowlist or a checked login, and it still goes through `link`.
 /// A token can read no more than the account that creates it, so unless this scan ran as an
 /// organization owner the card does not promise that the token fills the gaps.
 fn token_card(h: &mut String, snap: &Snapshot) {
@@ -1736,7 +1736,7 @@ fn token_card(h: &mut String, snap: &Snapshot) {
     let _ = write!(
         h,
         r###"<div class="card"><h3>A read-only token for the next scan</h3><ul class="plain">
-<li>{link} on GitHub. The link asks for every read permission Shipshape uses, including {asks} for the areas above, because a link cannot add permissions to the token this scan used.{fills}{classic}</li>
+<li>{link} on GitHub. The link asks for every read permission ShipShape uses, including {asks} for the areas above, because a link cannot add permissions to the token this scan used.{fills}{classic}</li>
 {creator}<li>On that page, check that the resource owner{owner}, and choose All repositories: the link cannot choose them, and private repositories the token is not given are left out. The token expires in 7 days.</li>
 <li>By default an organization owner must approve each fine-grained token, and until then it reads only public resources; a token created by an owner is approved straight away. GitHub documents no permission for the billing reads, so the paid security features may still show as not read.</li>
 </ul></div>"###,
@@ -1791,18 +1791,18 @@ fn ip_allow_line(snap: &Snapshot) -> String {
     }
 }
 
-/// What Shipshape does not read or judge, one entry per item: the report's "Not covered by
-/// Shipshape" card and the README's "What it does not do" list say the same, and a test
+/// What ShipShape does not read or judge, one entry per item: the report's "Not covered by
+/// ShipShape" card and the README's "What it does not do" list say the same, and a test
 /// compares them (README links are compared by their text). Backticks mark code.
 pub(crate) const NOT_COVERED: &[&str] = &[
     "OAuth app access restrictions. GitHub's API does not show this setting. On GitHub Enterprise Cloud the audit log records when it changes, but only within its retention period; ORG-007 lists the restrictions turned off in the last 30 days. Check Organization settings → Third-party Access → OAuth app policy by hand. New organizations have it on by default.",
-    "Whether SAML single sign-on is required. GitHub's API shows whether the organization has its own identity provider and which members have linked to it, not the requirement itself. Shipshape lists members without a linked identity (IAM-011). SAML set on an enterprise account and Enterprise Managed Users are not visible to an organization's token.",
-    "Enterprise policies. GitHub shows enterprise settings only to enterprise owners. Where an enterprise setting appears in the organization's own data (inherited runner groups, enterprise organization roles, enterprise rulesets), Shipshape reads it there. An enterprise IP allow list or an identity provider's allow list is not visible.",
-    "Personal access tokens and SSH keys, except in organizations that use SAML single sign-on: there GitHub lists the ones members have authorized for the organization, and Shipshape checks them for no expiry date and no recent recorded access. Outside collaborators' tokens are never listed. Elsewhere GitHub offers no such list to an organization-level token: fine-grained tokens can be listed only by a GitHub App, and the full inventory is an enterprise-owner export. Token policies (restricting classic tokens, approving fine-grained ones, maximum lifetimes) and SSH certificate authorities have no API to read.",
-    "The audit log beyond a fixed list of security-relevant changes and owner activity (GitHub Enterprise Cloud only). Shipshape does not look for unusual activity, and it cannot list dormant members: GitHub's dormant-user report is an enterprise report with no organization API. Secret scanning changes made through code security configurations are not interpreted.",
-    "The contents of your code. Shipshape reads settings and workflow files; it does not scan source for secrets or vulnerabilities. It reports whether GitHub's scanners are on and what they have found.",
-    "Full workflow analysis. Workflow files are parsed as YAML (aliases expanded, flow style and quoting resolved) and searched for known patterns. Shipshape does not run them or evaluate expressions, and does not read reusable workflows or composite actions in other repositories. A file its parser rejects is read line by line instead, and a file over its size, depth or alias limits, or a JSON-style file it cannot parse, is not assessed; each is listed under Coverage. A dedicated workflow linter such as zizmor goes deeper.",
-    "Actions policies for events. Since 2 December 2026 GitHub blocks `pull_request_target` in public repositories unless an Actions policy allows it. Shipshape does not read those policies, so ACT-001 still lists such a workflow (and says GitHub blocks it by default), and an attack path that rests on it is listed as not fully assessed.",
+    "Whether SAML single sign-on is required. GitHub's API shows whether the organization has its own identity provider and which members have linked to it, not the requirement itself. ShipShape lists members without a linked identity (IAM-011). SAML set on an enterprise account and Enterprise Managed Users are not visible to an organization's token.",
+    "Enterprise policies. GitHub shows enterprise settings only to enterprise owners. Where an enterprise setting appears in the organization's own data (inherited runner groups, enterprise organization roles, enterprise rulesets), ShipShape reads it there. An enterprise IP allow list or an identity provider's allow list is not visible.",
+    "Personal access tokens and SSH keys, except in organizations that use SAML single sign-on: there GitHub lists the ones members have authorized for the organization, and ShipShape checks them for no expiry date and no recent recorded access. Outside collaborators' tokens are never listed. Elsewhere GitHub offers no such list to an organization-level token: fine-grained tokens can be listed only by a GitHub App, and the full inventory is an enterprise-owner export. Token policies (restricting classic tokens, approving fine-grained ones, maximum lifetimes) and SSH certificate authorities have no API to read.",
+    "The audit log beyond a fixed list of security-relevant changes and owner activity (GitHub Enterprise Cloud only). ShipShape does not look for unusual activity, and it cannot list dormant members: GitHub's dormant-user report is an enterprise report with no organization API. Secret scanning changes made through code security configurations are not interpreted.",
+    "The contents of your code. ShipShape reads settings and workflow files; it does not scan source for secrets or vulnerabilities. It reports whether GitHub's scanners are on and what they have found.",
+    "Full workflow analysis. Workflow files are parsed as YAML (aliases expanded, flow style and quoting resolved) and searched for known patterns. ShipShape does not run them or evaluate expressions, and does not read reusable workflows or composite actions in other repositories. A file its parser rejects is read line by line instead, and a file over its size, depth or alias limits, or a JSON-style file it cannot parse, is not assessed; each is listed under Coverage. A dedicated workflow linter such as zizmor goes deeper.",
+    "Actions policies for events. Since 2 December 2026 GitHub blocks `pull_request_target` in public repositories unless an Actions policy allows it. ShipShape does not read those policies, so ACT-001 still lists such a workflow (and says GitHub blocks it by default), and an attack path that rests on it is listed as not fully assessed.",
     "Some ruleset bypass lists. GitHub returns a ruleset's bypass list only to people who can edit that ruleset (for example repository admins for a repository ruleset, organization owners for an organization ruleset and enterprise owners for an enterprise ruleset), and only when the token allows it: a classic token needs `admin:org` for an organization ruleset. Where a list is hidden, the administrator-bypass check is marked not assessed for that repository, unless another rule on the branch already shows a bypass. GitHub does say whether the account running the scan can bypass each ruleset, and the report repeats that answer where it is plain (an organization owner who cannot, or an account that can at any time). It is never counted as a pass: it describes one account, not the list. Bypasses that already happened (Rule Insights) are not read.",
     "Organizations with thousands of repositories will hit the API rate limit (about 16 requests per repository, plus one for each ruleset that protects a default branch, and up to 50 audit log requests on Enterprise Cloud, an endpoint GitHub also limits to 1,750 an hour). Use `--repo` to scope a run.",
 ];
@@ -1868,7 +1868,7 @@ fn coverage(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, inspect
     h.push_str(r###"<div class="card"><h3>Could not be read</h3>"###);
     let unknown: Vec<&Finding> = audit.findings.iter().filter(|f| f.status == Status::Unknown).collect();
     if groups.is_empty() && unknown.is_empty() {
-        h.push_str(r###"<p class="empty">Nothing was refused. Every area Shipshape reads was available to this token.</p>"###);
+        h.push_str(r###"<p class="empty">Nothing was refused. Every area ShipShape reads was available to this token.</p>"###);
     } else if groups.is_empty() {
         h.push_str(r###"<p class="empty">GitHub refused no request outright, but it left out the parts of its answers that this token is not allowed to see. Run the scan as an organization owner to include them.</p>"###);
     } else {
@@ -1920,7 +1920,7 @@ fn coverage(h: &mut String, snap: &Snapshot, audit: &Audit, meta: &Meta, inspect
         h.push_str("</tbody></table></div></div>");
     }
 
-    h.push_str(r###"<div class="card"><h3>Not covered by Shipshape</h3><ul class="plain">"###);
+    h.push_str(r###"<div class="card"><h3>Not covered by ShipShape</h3><ul class="plain">"###);
     for item in NOT_COVERED {
         let _ = write!(h, "\n<li>{}</li>", rich(item));
     }
@@ -2115,7 +2115,7 @@ mod tests {
         ] {
             assert!(html.contains(&esc(said)), "{said}");
         }
-        assert!(!html.contains("Shipshape does not read them"));
+        assert!(!html.contains("ShipShape does not read them"));
     }
 
     #[test]
@@ -2226,7 +2226,7 @@ mod tests {
         // Every entry is in the card, in order.
         let snap = crate::demo::snapshot();
         let html = render(&snap, &checks::run(&snap), &Meta::default());
-        let card = &html[html.find("<h3>Not covered by Shipshape</h3>").expect("the card")..];
+        let card = &html[html.find("<h3>Not covered by ShipShape</h3>").expect("the card")..];
         let mut at = 0;
         for item in NOT_COVERED {
             let li = format!("<li>{}</li>", rich(item));
@@ -2246,7 +2246,7 @@ mod tests {
         assert!(row.contains("This scan ran as an organization owner, who can see that list, so the token is what hid it: a classic or OAuth token is shown it only with the admin:org scope."), "{row}");
         assert!(!row.contains("only to organization owners"), "{row}");
         // Wherever `admin:org` is suggested for it, so is the warning that it also writes.
-        assert!(row.contains("Add the <code>admin:org</code> scope") && row.contains("make changes, which Shipshape never does"), "{row}");
+        assert!(row.contains("Add the <code>admin:org</code> scope") && row.contains("make changes, which ShipShape never does"), "{row}");
         // An older snapshot's wording is replaced too; a fine-grained token is not told about scopes.
         let old = Gap {
             area: AREA_BYPASS.into(),
@@ -2327,7 +2327,7 @@ mod tests {
         // Neither: the generic advice, not a guess.
         let hint = gap_hint(&refused("Private repositories", 403, ""), &token("fine-grained"));
         assert!(hint.starts_with("The token is not allowed to read this. Give it the matching read permission"), "{hint}");
-        // A name Shipshape does not know is shown as sent, as code.
+        // A name ShipShape does not know is shown as sent, as code.
         let hint = gap_hint(&refused("Organization webhooks", 403, "brand_new=read"), &token("app-user"));
         assert!(hint.contains("The token needs <code>brand_new</code>: read."), "{hint}");
         // A hostile value replayed from a snapshot is no answer, and never reaches the page.
@@ -2352,7 +2352,7 @@ mod tests {
         let hint = gap_hint(&Gap { needed_scopes: "admin:org_hook".into(), ..said }, &ghes);
         assert_eq!(
             hint,
-            "Add the <code>admin:org_hook</code> scope to the token (it would also let the token make changes, which Shipshape never does)"
+            "Add the <code>admin:org_hook</code> scope to the token (it would also let the token make changes, which ShipShape never does)"
         );
     }
 
@@ -2534,7 +2534,7 @@ mod tests {
         );
         assert!(html.contains(&docs), "SEC-001 footer has no documentation link");
         let item = format!(
-            r#"<li><a href="{}#sec-001" target="_blank" rel="noopener noreferrer">Shipshape documentation for SEC-001</a></li></ul>"#,
+            r#"<li><a href="{}#sec-001" target="_blank" rel="noopener noreferrer">ShipShape documentation for SEC-001</a></li></ul>"#,
             crate::checks::CHECK_DOCS
         );
         assert!(html.contains(&item), "SEC-001 references have no documentation item");
@@ -3021,7 +3021,7 @@ mod tests {
         // The row above names a classic scope and points to the card, so the two do not compete.
         let row = &html[html.find("<td class=\"name\">Organization Actions secrets</td>").expect("the row")..];
         let row = &row[..row.find("</tr>").unwrap()];
-        assert!(row.contains("admin:org") && row.ends_with("Shipshape never does). Or create the read-only token below.</td>"), "{row}");
+        assert!(row.contains("admin:org") && row.ends_with("ShipShape never does). Or create the read-only token below.</td>"), "{row}");
         // The Action versions row needs nothing on the token, so it does not point to the card,
         // and the Overview does not blame the token for it.
         let versions = &html[html.find("<td class=\"name\">Action versions</td>").expect("the row")..];

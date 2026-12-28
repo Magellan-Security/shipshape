@@ -48,7 +48,7 @@ jobs:
             | awk '{ split($1, a, "@"); n[a[1]]++; seen[a[1]] = seen[a[1]] " [" $0 "]" }
                    END { bad = 0; for (k in n) if (n[k] > 1) { print "::error::" k " is pinned differently in README.md, docs/, examples/, .github/workflows/ or action.yml:" seen[k]; bad = 1 }; exit bad }'
 
-  # The oldest Rust that Cargo.toml says builds Shipshape, with the locked dependencies, so a
+  # The oldest Rust that Cargo.toml says builds ShipShape, with the locked dependencies, so a
   # dependency update that needs a newer Rust fails here instead of for users.
   msrv:
     runs-on: ubuntu-latest
@@ -132,7 +132,7 @@ jobs:
           artifact-name: shipshape-action-second
           # Without allow-public, a SARIF file only in a private repository (checked below).
           sarif: true
-      - name: Make a baseline for another organization, and one Shipshape cannot read
+      - name: Make a baseline for another organization, and one ShipShape cannot read
         env:
           DIR: ${{ steps.first.outputs.report-dir }}
         run: |
@@ -201,7 +201,7 @@ jobs:
           check "fail-on critical" "$GATE" "failure"
           # Composite outputs are expected to survive a failing step; check them when present.
           [[ "$GATE_CODE" == / ]] || check "fail-on critical" "$GATE_CODE" "2/fail-on"
-      # The "Build Shipshape" step run from a workspace whose rust-toolchain.toml names a
+      # The "Build ShipShape" step run from a workspace whose rust-toolchain.toml names a
       # toolchain directory with its own `cargo`. The step must build with the runner's Rust.
       - name: The build ignores a rust-toolchain file in the workspace
         run: |
@@ -215,7 +215,7 @@ jobs:
           # First, that the rustup proxy does pick the planted cargo in that directory.
           (cd "$t/ws" && ! cargo --version)
           test -e "$t/planted-ran" && rm "$t/planted-ran"
-          awk '/^    - name: Build Shipshape$/{f=1} f && /^    - name: / && !/Build Shipshape/{f=0} f && /^      run: \|$/{r=1; next} f && r' action.yml \
+          awk '/^    - name: Build ShipShape$/{f=1} f && /^    - name: / && !/Build ShipShape/{f=0} f && /^      run: \|$/{r=1; next} f && r' action.yml \
             | sed 's/^        //' >"$t/build.sh"
           (cd "$t/ws" && GITHUB_ACTION_PATH="$GITHUB_WORKSPACE" RUNNER_TEMP="$t/temp" bash "$t/build.sh")
           test ! -e "$t/planted-ran"
