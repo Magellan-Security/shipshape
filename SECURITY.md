@@ -1,6 +1,6 @@
 # Security policy
 
-Shipshape reads a GitHub organization with a token that can see a lot, and writes a report that
+ShipShape reads a GitHub organization with a token that can see a lot, and writes a report that
 describes the organization's weak points. We take problems in it seriously and would rather hear
 about them privately first.
 
@@ -14,7 +14,7 @@ see the report, and we can discuss and fix it there before anything is public.
 
 Please include:
 
-- the whole line `shipshape --version` prints (it names the commit when Shipshape was built
+- the whole line `shipshape --version` prints (it names the commit when ShipShape was built
   from a Git checkout; otherwise add the commit or ref you built from), and your operating
   system;
 - what you did, what happened and what you expected;
@@ -30,7 +30,7 @@ on it. We will credit you in the advisory unless you would rather not be named.
 
 ## Supported versions
 
-Shipshape has not had a release yet. Fixes go to `main` and to the next `0.1.x`.
+ShipShape has not had a release yet. Fixes go to `main` and to the next `0.1.x`.
 
 | Version | Supported |
 |---|---|
@@ -39,7 +39,7 @@ Shipshape has not had a release yet. Fixes go to `main` and to the next `0.1.x`.
 
 ## What is in scope
 
-These are the promises Shipshape makes. A way to break any of them is a vulnerability:
+These are the promises ShipShape makes. A way to break any of them is a vulnerability:
 
 - **The report is safe to open.** Everything that comes from GitHub (repository names,
   descriptions, alert titles, workflow contents, URLs) is escaped before it goes into the HTML,
@@ -52,7 +52,7 @@ These are the promises Shipshape makes. A way to break any of them is a vulnerab
   CLI, never from the command line, and are only sent to the API host being scanned. For a host
   other than github.com, `GH_TOKEN` and `GITHUB_TOKEN` are not used. A token that reaches another
   host, a file, the report or the terminal is in scope.
-- **Shipshape is read-only.** The client sends `GET` requests and GraphQL queries and refuses
+- **ShipShape is read-only.** The client sends `GET` requests and GraphQL queries and refuses
   mutations. Any way to make it change something in an organization is in scope.
 - **Its files are private.** A new output directory is created owner-only (`0700`) and the files
   in it are written `0600`. A report, findings or snapshot file that other users on the machine
@@ -63,9 +63,9 @@ These are the promises Shipshape makes. A way to break any of them is a vulnerab
 
 ## What is not in scope
 
-- Findings Shipshape reports about your organization: those are the tool working. A check that
+- Findings ShipShape reports about your organization: those are the tool working. A check that
   is wrong (a false positive or a missed problem) is a bug; please open an issue with the
   "False positive or missed finding" form.
-- Problems in GitHub itself, or in the browser Shipshape uses to make `report.pdf`. Please
+- Problems in GitHub itself, or in the browser ShipShape uses to make `report.pdf`. Please
   report those to GitHub or the browser's maintainers.
-- Someone with access to your machine or your token reading the files Shipshape wrote.
+- Someone with access to your machine or your token reading the files ShipShape wrote.

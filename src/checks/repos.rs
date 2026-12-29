@@ -506,7 +506,7 @@ pub fn checks() -> Vec<Check> {
                     None => V::Unknown,
                 });
                 // Not in the snapshot and no gap recorded, for the classic rule's list or a blocking
-                // ruleset's bypass list: an older Shipshape wrote it.
+                // ruleset's bypass list: an older ShipShape wrote it.
                 let (mut old, mut incomplete) = (0, 0);
                 for r in c.snap.repos.iter().filter(|r| r.active() && !r.empty && effective(r).is_some_and(|e| e.force_push_exempt_unread)) {
                     let missing = super::not_in_snapshot(c.snap, r);
@@ -618,7 +618,7 @@ pub fn checks() -> Vec<Check> {
                 }
                 if !old.is_empty() {
                     notes.push(format!(
-                        "{} protected by rulesets whose bypass lists are not in this snapshot, which was most likely written by an older version of Shipshape. Scan again to assess them (see Coverage).",
+                        "{} protected by rulesets whose bypass lists are not in this snapshot, which was most likely written by an older version of ShipShape. Scan again to assess them (see Coverage).",
                         super::plural(old.len(), "default branch is", "default branches are")
                     ));
                 }

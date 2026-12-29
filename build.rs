@@ -1,6 +1,6 @@
-//! Records the Git commit Shipshape is built from, for `shipshape --version` and findings.json.
+//! Records the Git commit ShipShape is built from, for `shipshape --version` and findings.json.
 //!
-//! Only a build inside Shipshape's own Git checkout has a commit: a `.git` directory, or a `.git`
+//! Only a build inside ShipShape's own Git checkout has a commit: a `.git` directory, or a `.git`
 //! file in a worktree or submodule, next to this file. `cargo install --git` and the Homebrew
 //! formula build in such a checkout. A source tree without `.git` (the Docker build context, a
 //! crate tarball, the GitHub Action, which the runner downloads as a tarball) or a machine

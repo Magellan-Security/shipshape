@@ -139,8 +139,8 @@ pub fn key(id: &str, repo: &str, name: &str) -> Key {
 
 /// Read and validate an earlier findings.json. `source` is the path, for messages.
 pub fn parse(text: &str, source: &str) -> Result<Prior, String> {
-    let not_ours = |e: serde_json::Error| format!("{source} is not a Shipshape findings.json ({})", without_value(&e.to_string()));
-    let other_tool = || format!("{source} was not written by Shipshape");
+    let not_ours = |e: serde_json::Error| format!("{source} is not a ShipShape findings.json ({})", without_value(&e.to_string()));
+    let other_tool = || format!("{source} was not written by ShipShape");
     let newer = |n: u64| format!("{source} uses findings format {n}; this version reads format {FINDINGS_FORMAT} or older");
     let value: serde_json::Value = serde_json::from_str(text).map_err(not_ours)?;
     let mut prior: Prior = match serde_json::from_value(value.clone()) {
@@ -173,7 +173,7 @@ pub fn parse(text: &str, source: &str) -> Result<Prior, String> {
 /// run's baseline, an item that stays unreadable is unconfirmed once and then forgotten:
 /// gone from the comparison, and its code scanning alert closed as fixed.
 ///
-/// An item of a check that is no longer in Shipshape is not carried: the run that wrote this
+/// An item of a check that is no longer in ShipShape is not carried: the run that wrote this
 /// file already said so once, and no later run can ever confirm it.
 fn carry_unconfirmed(prior: &mut Prior) {
     let Some(carried) = prior.baseline.take() else { return };
@@ -336,7 +336,7 @@ pub fn compare(prior: &Prior, audit: &Audit, snap: &Snapshot) -> Delta {
             }
             let repo = snap.repos.iter().find(|r| !k.1.is_empty() && r.name.to_lowercase() == k.1);
             let (fixed, reason) = match now {
-                None => (false, "this check is no longer in Shipshape"),
+                None => (false, "this check is no longer in ShipShape"),
                 // The more specific reason first: a check can be Unknown as a whole
                 // because the token sees none of the repositories it applies to.
                 _ if !k.1.is_empty() && repo.is_none() && hidden => (false, HIDDEN),
@@ -482,7 +482,7 @@ mod tests {
         let delta = compare(&prior, &unread, &snap);
         assert_eq!(keys(&delta.unconfirmed).len(), 3, "{delta:?}");
 
-        // A check that is no longer in Shipshape was reported once; it is not carried for ever.
+        // A check that is no longer in ShipShape was reported once; it is not carried for ever.
         file["baseline"]["unconfirmed"]
             .as_array_mut()
             .unwrap()
@@ -657,7 +657,7 @@ mod tests {
         assert_eq!(keys(&delta.unconfirmed), [key("BP-001", "old-marketing-site", "old-marketing-site")]);
         assert_eq!(delta.unconfirmed[0].reason, "the repository was not inspected this time");
 
-        // A check that is gone from Shipshape cannot confirm anything.
+        // A check that is gone from ShipShape cannot confirm anything.
         let mut prior = prior_of(&snap);
         prior.findings[0].id = "OLD-001".into();
         prior.findings[0].status = "fail".into();
@@ -665,7 +665,7 @@ mod tests {
         let delta = compare(&prior, &checks::run(&snap), &snap);
         let gone: Vec<&Change> = delta.unconfirmed.iter().filter(|c| c.id == "OLD-001").collect();
         assert!(!gone.is_empty());
-        assert!(gone.iter().all(|c| c.reason == "this check is no longer in Shipshape" && c.severity == Severity::Info));
+        assert!(gone.iter().all(|c| c.reason == "this check is no longer in ShipShape" && c.severity == Severity::Info));
     }
 
     /// Items in the repositories the token could not see are unconfirmed, with the hidden
@@ -736,7 +736,7 @@ mod tests {
 
         let mut other = good.clone();
         other["tool"] = json!("scoutsuite");
-        assert_eq!(parse(&other.to_string(), "a.json").unwrap_err(), "a.json was not written by Shipshape");
+        assert_eq!(parse(&other.to_string(), "a.json").unwrap_err(), "a.json was not written by ShipShape");
 
         let mut newer = good.clone();
         newer["format"] = json!(2);
@@ -746,19 +746,19 @@ mod tests {
         let reshaped = json!({"tool": "shipshape", "format": 3, "organization": "acme_fictional", "results": []});
         assert!(parse(&reshaped.to_string(), "a.json").unwrap_err().contains("uses findings format 3"));
         let foreign = json!({"tool": "scoutsuite", "provider": "aws"});
-        assert_eq!(parse(&foreign.to_string(), "a.json").unwrap_err(), "a.json was not written by Shipshape");
+        assert_eq!(parse(&foreign.to_string(), "a.json").unwrap_err(), "a.json was not written by ShipShape");
 
         let err = parse("not json", "a.json").unwrap_err();
-        assert!(err.starts_with("a.json is not a Shipshape findings.json ("), "{err}");
+        assert!(err.starts_with("a.json is not a ShipShape findings.json ("), "{err}");
         let err = parse(r#"{"tool": "shipshape", "organization": "x"}"#, "a.json").unwrap_err();
-        assert!(err.starts_with("a.json is not a Shipshape findings.json (") && err.contains("findings"), "{err}");
+        assert!(err.starts_with("a.json is not a ShipShape findings.json (") && err.contains("findings"), "{err}");
         // The file's content is not echoed back.
         let err = parse(r#"{"tool": "shipshape", "organization": "x", "findings": "SOME, expected CONTENT"}"#, "a.json").unwrap_err();
-        assert_eq!(err, "a.json is not a Shipshape findings.json (invalid type: string, expected a sequence)");
+        assert_eq!(err, "a.json is not a ShipShape findings.json (invalid type: string, expected a sequence)");
         let err = parse(r#"{"tool": "shipshape", "organization": "x", "findings": [{"id": 12345}]}"#, "a.json").unwrap_err();
-        assert_eq!(err, "a.json is not a Shipshape findings.json (invalid type: integer, expected a string)");
+        assert_eq!(err, "a.json is not a ShipShape findings.json (invalid type: integer, expected a string)");
         let err = parse(r#"{"tool": "shipshape", "organization": "x", "findings": {"a": 1}}"#, "a.json").unwrap_err();
-        assert_eq!(err, "a.json is not a Shipshape findings.json (invalid type: map, expected a sequence)");
+        assert_eq!(err, "a.json is not a ShipShape findings.json (invalid type: map, expected a sequence)");
 
         let missing = std::env::temp_dir().join("shipshape-no-such-dir").join("findings.json");
         let err = crate::parse_baseline(missing.to_str().unwrap()).unwrap_err();

@@ -34,7 +34,7 @@ pub fn accepted_risks(a: &Acceptance) -> String {
 pub fn summary_markdown(snap: &Snapshot, audit: &Audit, delta: Option<&Delta>, acceptance: Option<&Acceptance>) -> String {
     let org = snap.org.get("login").and_then(|v| v.as_str()).unwrap_or("organization");
     let mut m = String::new();
-    let _ = writeln!(m, "## Shipshape: {}\n", md_escape(org));
+    let _ = writeln!(m, "## ShipShape: {}\n", md_escape(org));
 
     let collected = match minute(&snap.collected_at) {
         Some(t) => format!(" · collected {t} UTC"),
@@ -143,7 +143,7 @@ pub fn summary_markdown(snap: &Snapshot, audit: &Audit, delta: Option<&Delta>, a
 
     let _ = writeln!(
         m,
-        "<sub>Shipshape {} · read-only · names of repositories and people are in the report, not here</sub>",
+        "<sub>ShipShape {} · read-only · names of repositories and people are in the report, not here</sub>",
         env!("CARGO_PKG_VERSION")
     );
     m
@@ -240,7 +240,7 @@ fn minute(ts: &str) -> Option<String> {
     time_ok.then(|| format!("{} {}", &ts[..10], &ts[11..16]))
 }
 
-/// Escape text that Shipshape did not write for Markdown: a backslash before each
+/// Escape text that ShipShape did not write for Markdown: a backslash before each
 /// character Markdown or HTML gives a meaning to, and a space for each control
 /// character (line breaks included) or bidirectional override.
 pub fn md_escape(s: &str) -> String {
@@ -338,7 +338,7 @@ mod tests {
         for s in Severity::ALL {
             assert!(md.contains(&format!("\n| {} | {} |\n", s.label(), audit.failed_at(s))), "{}", s.label());
         }
-        assert!(md.starts_with("## Shipshape: acme\\_fictional\n\n**Score "));
+        assert!(md.starts_with("## ShipShape: acme\\_fictional\n\n**Score "));
         assert!(md.contains("collected 2026-11-01 12:00 UTC"));
         assert!(md.trim_end().ends_with("</sub>"));
     }
@@ -361,7 +361,7 @@ mod tests {
         let (mut snap, audit) = demo_audit();
         snap.org = serde_json::json!({"login": "acme_*demo*<b>\n# x"});
         let md = summary_markdown(&snap, &audit, None, None);
-        assert!(md.starts_with("## Shipshape: acme\\_\\*demo\\*\\<b\\> \\# x\n"), "{md}");
+        assert!(md.starts_with("## ShipShape: acme\\_\\*demo\\*\\<b\\> \\# x\n"), "{md}");
         assert!(!md.contains("<b>"));
         assert_eq!(md_escape("a|b`c\r\td"), "a\\|b\\`c  d");
         assert_eq!(md_escape("x\u{202E}y"), "x y");
@@ -445,7 +445,7 @@ mod tests {
         unverified.viewer.scopes = None;
         let audit = checks::run(&unverified);
         let md = summary_markdown(&unverified, &audit, None, None);
-        assert!(md.contains("\n**Not confirmed:** The organization's private repository count was not available, so Shipshape cannot confirm that it saw every repository. See Coverage in the report.\n"), "{md}");
+        assert!(md.contains("\n**Not confirmed:** The organization's private repository count was not available, so ShipShape cannot confirm that it saw every repository. See Coverage in the report.\n"), "{md}");
         assert!(md.contains("% of checks assessed, on the repositories listed ·") && !md.contains("visible to this token"), "{md}");
         // Everything visible: no such line, and the plain figure.
         let (snap, audit) = demo_audit();
@@ -460,7 +460,7 @@ mod tests {
         let md = summary_markdown(&snap, &audit, None, None);
         // The command stays a code span, unescaped, so it can be copied.
         assert!(
-            md.contains("\nTo read what was missed, with the GitHub CLI: `gh auth refresh -s admin:org` \\(`admin:org` would also let the token make changes, which Shipshape never does\\)\n"),
+            md.contains("\nTo read what was missed, with the GitHub CLI: `gh auth refresh -s admin:org` \\(`admin:org` would also let the token make changes, which ShipShape never does\\)\n"),
             "{md}"
         );
         let mut fine = snap.clone();
@@ -477,7 +477,7 @@ mod tests {
         let api = snap.repos.iter_mut().find(|r| r.name == "api").unwrap();
         api.workflows = Some(vec![crate::model::WorkflowFile {
             path: ".github/workflows/ci.yml".into(),
-            // JSON with a key defined twice: GitHub and Shipshape's parser refuse it, and the line
+            // JSON with a key defined twice: GitHub and ShipShape's parser refuse it, and the line
             // reader would misread it, so the repository's workflows are not assessed.
             text: r#"{"on":"pull_request_target","on":"push","jobs":{}}"#.into(),
         }]);

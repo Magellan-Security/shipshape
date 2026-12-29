@@ -27,7 +27,7 @@ use crate::model::{ActionsLock, Repo};
 const MAX_SIZE: usize = 1 << 20;
 
 const UNREAD_FORMAT: &str = "it is not laid out the way `gh actions-lock` writes it";
-const UNREAD_VERSION: &str = "its format version is not v0.0.2 or v0.0.3, the ones Shipshape reads";
+const UNREAD_VERSION: &str = "its format version is not v0.0.2 or v0.0.3, the ones ShipShape reads";
 const UNREAD_ENTRY: &str = "an entry is incomplete, malformed or does not match its key";
 
 /// What a repository's lockfile means for its workflows.

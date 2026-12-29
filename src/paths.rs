@@ -50,7 +50,7 @@ pub struct Paths {
 }
 
 /// Said wherever paths are shown: no paths found is not "safe".
-pub const NOTE: &str = "Shipshape looks for a few known patterns in the data it read, and nothing else. A path it does not list can still exist, and finding none does not mean there is none.";
+pub const NOTE: &str = "ShipShape looks for a few known patterns in the data it read, and nothing else. A path it does not list can still exist, and finding none does not mean there is none.";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Path {
@@ -65,7 +65,7 @@ pub struct Path {
     pub steps: Vec<Step>,
     /// Every place the whole path holds, as the things it runs through.
     pub routes: Vec<Vec<String>>,
-    /// What has to be true beyond what Shipshape read.
+    /// What has to be true beyond what ShipShape read.
     pub assumes: Vec<String>,
     /// Sets of fixes that close every route, including the ones that may hold. Any one set is
     /// enough and every fix in it is needed; a set of one is a fix credited on its own.
@@ -516,7 +516,7 @@ impl<'a> Cx<'a> {
                 }
                 let (path, a) = &analyses[n];
                 let file = files.get(n).and_then(Option::as_ref);
-                // An expression Shipshape does not place on an event, on a workflow it may start.
+                // An expression ShipShape does not place on an event, on a workflow it may start.
                 let mut unplaced = false;
                 let events: Vec<&str> = if check == "ACT-001" {
                     a.privileged_triggers.clone()
@@ -557,9 +557,9 @@ impl<'a> Cx<'a> {
                 let target = events.contains(&"pull_request_target");
                 let blocked = target && self.dotcom && r.is_public();
                 let why_not = if unplaced {
-                    Some("Shipshape does not know which events fill this expression, or who can start them")
+                    Some("ShipShape does not know which events fill this expression, or who can start them")
                 } else if !direct && blocked {
-                    Some("GitHub blocks `pull_request_target` in public repositories unless an Actions policy allows it, and Shipshape does not read those policies")
+                    Some("GitHub blocks `pull_request_target` in public repositories unless an Actions policy allows it, and ShipShape does not read those policies")
                 } else if !direct && !target {
                     Some("whether an outsider can start it depends on the workflow run it follows")
                 } else if j.is_none() {
@@ -651,7 +651,7 @@ const DOC_ROLES: &str =
 const DOC_FORK: &str =
     "https://docs.github.com/en/organizations/managing-organization-settings/managing-the-forking-policy-for-your-organization";
 
-const POLICIES: &str = "The workflows involved are switched on and no Actions policy stops them. Shipshape does not read either.";
+const POLICIES: &str = "The workflows involved are switched on and no Actions policy stops them. ShipShape does not read either.";
 const FIX_CHECKOUT: &str =
     "Stop checking out pull request code in the privileged workflows listed, or limit those jobs to branches of this repository.";
 const FIX_INJECTION: &str = "Pass outsiders' text to the scripts listed through environment variables instead of `${{ }}`.";
@@ -674,7 +674,7 @@ pub fn rules() -> Vec<Rule> {
                 "Private repositories send their jobs to the same group",
             ],
             assumes: &[
-                "The jobs involved are sent to the same machine. Shipshape does not compare runner labels.",
+                "The jobs involved are sent to the same machine. ShipShape does not compare runner labels.",
                 "Nothing outside GitHub wipes the machine between jobs.",
                 POLICIES,
             ],
@@ -714,7 +714,7 @@ pub fn rules() -> Vec<Rule> {
             gains: "What the account can reach: the whole organization for an owner, otherwise the code of the repositories it can write to, and the Actions secrets their workflows can read",
             steps: &["The account has no second factor", "The account can change code or settings"],
             assumes: &[
-                "The account's password leaks, is reused elsewhere or is phished. Nothing Shipshape read says that has happened.",
+                "The account's password leaks, is reused elsewhere or is phished. Nothing ShipShape read says that has happened.",
                 "They also get past GitHub's device verification, which can ask an account without a second factor for a code sent by email when it signs in from a new device.",
                 "The organization does not also require single sign-on through an identity provider. GitHub's API does not show whether it does; IAM-011 lists members without a linked identity.",
             ],
@@ -736,7 +736,7 @@ pub fn rules() -> Vec<Rule> {
                 "A pull request from a fork gets the repository's secrets without anyone approving it",
                 "There are secrets to take",
             ],
-            assumes: &["Forking is not turned off in the repository itself. Shipshape reads only the organization's setting.", POLICIES],
+            assumes: &["Forking is not turned off in the repository itself. ShipShape reads only the organization's setting.", POLICIES],
             how: &[
                 ("ACT-014", "Untick Send write tokens to workflows from pull requests and Send secrets and variables to workflows from pull requests, and keep Require approval for fork pull request workflows ticked, in the repositories listed and in the organization's settings."),
                 ("ACT-001", FIX_CHECKOUT),
@@ -779,7 +779,7 @@ fn shared_runner(cx: &Cx, out: &mut Out) {
     // The first step depends only on the public repository: work it out once, when a group needs it.
     let mut firsts: Vec<Option<Rc<Vec<Link>>>> = vec![None; public.len()];
     let mut first = |i: usize, out: &mut Out| firsts[i].get_or_insert_with(|| Rc::new(stranger_runs(cx, public[i], out))).clone();
-    // A runner in no group Shipshape read may be in one open to public repositories and every
+    // A runner in no group ShipShape read may be in one open to public repositories and every
     // private one. No fix it checks for closes that.
     let unmatched: Vec<String> = runners
         .iter()
@@ -806,7 +806,7 @@ fn shared_runner(cx: &Cx, out: &mut Out) {
         let name = plain_name(&g.name);
         let subject = format!("Runner group {name}");
         let second = if g.inherited {
-            // Its runners are registered at the enterprise level, which Shipshape does not read.
+            // Its runners are registered at the enterprise level, which ShipShape does not read.
             vec![cx.note(&subject, "is shared by the enterprise and may take jobs from public repositories; its runners are not in the organization's list").unsure()]
         } else {
             let members: Vec<&Runner> = runners.iter().filter(|r| r.runner_group_id == Some(g.id)).collect();
@@ -829,7 +829,7 @@ fn shared_runner(cx: &Cx, out: &mut Out) {
                 sure = false;
             }
             if g.restricted_to_workflows {
-                detail.push_str("; it is limited to selected workflows, which Shipshape does not compare");
+                detail.push_str("; it is limited to selected workflows, which ShipShape does not compare");
                 sure = false;
             }
             let l = cx.link("ACT-016", "", &name, &subject, detail, &["ACT-016"]);
@@ -870,7 +870,7 @@ fn group_open(g: &RunnerGroup, selected: Option<&HashSet<String>>, p: &Repo) -> 
 }
 
 /// Whether a public repository may get a job onto a self-hosted runner that private
-/// repositories can share: a runner in no group Shipshape read, or a group that is not
+/// repositories can share: a runner in no group ShipShape read, or a group that is not
 /// private-only, may take public repositories, may take this one, and has a runner that may be
 /// kept between jobs (or is the enterprise's, whose runners are not listed).
 fn reaches_shared_runner(public: &[&Repo], runners: &[Runner], groups: &[RunnerGroup]) -> bool {
@@ -1045,7 +1045,7 @@ fn branch_takes(cx: &Cx, r: &Repo) -> Vec<Link> {
     let p = r.protection.as_ref().unwrap_or(&Value::Null);
     let kinds: Vec<&str> = rules.iter().map(|x| x["type"].as_str().unwrap_or("")).collect();
     let has = |k: &str| kinds.contains(&k);
-    // Code owners must review only the files CODEOWNERS gives an owner, and Shipshape reads only
+    // Code owners must review only the files CODEOWNERS gives an owner, and ShipShape reads only
     // whether the file exists. Without the file the requirement asks for nothing.
     let owners = e.code_owner_review && r.files.as_ref().is_none_or(|f| f.codeowners);
     // A workflow's token gets past none of these; a bypass list is judged below.
@@ -1063,7 +1063,7 @@ fn branch_takes(cx: &Cx, r: &Repo) -> Vec<Link> {
         if sure {
             cx.repo_link(check, r, detail, &[])
         } else {
-            let why = format!("; required checks or other rules on `{branch}` may stop it, and Shipshape does not judge them");
+            let why = format!("; required checks or other rules on `{branch}` may stop it, and ShipShape does not judge them");
             cx.repo_link(check, r, format!("{detail}{why}"), &[]).unsure()
         }
     };
@@ -1081,7 +1081,7 @@ fn branch_takes(cx: &Cx, r: &Repo) -> Vec<Link> {
         ));
     } else {
         if e.approvals == 0 {
-            let detail = format!("`{branch}` asks only for code owners' review; CODEOWNERS may not cover every file, and Shipshape does not read its contents");
+            let detail = format!("`{branch}` asks only for code owners' review; CODEOWNERS may not cover every file, and ShipShape does not read its contents");
             out.push(cx.repo_link("BP-003", r, detail, &[]).unsure());
         } else {
             let can_approve = r.actions_workflow.as_ref().and_then(|w| b(w, "can_approve_pull_request_reviews"));
@@ -1222,7 +1222,7 @@ fn member_access(cx: &Cx, login: &str) -> (Vec<Link>, &'static str) {
         _ => out.push(cx.note(login, "the base permission could not be read").unsure()),
     }
     if !out.iter().any(|l| l.sure) {
-        out.push(cx.note(login, "may have write access through a team or a repository role, which Shipshape does not collect").unsure());
+        out.push(cx.note(login, "may have write access through a team or a repository role, which ShipShape does not collect").unsure());
     }
     (out, what)
 }
@@ -1242,7 +1242,7 @@ fn collaborator_access(cx: &Cx, login: &str) -> (Vec<Link>, Vec<String>) {
             "write" | "maintain" => out.push(cx.note(login, format!("can push to `{repo}`"))),
             "read" | "triage" => continue,
             other => out
-                .push(cx.note(login, format!("has the role `{}` on `{repo}`, which Shipshape does not judge", plain_name(other))).unsure()),
+                .push(cx.note(login, format!("has the role `{}` on `{repo}`, which ShipShape does not judge", plain_name(other))).unsure()),
         }
         repos.push(repo);
     }
@@ -1276,7 +1276,7 @@ fn fork_of_private(cx: &Cx, out: &mut Out) {
         let first = match (r.visibility.as_str(), base) {
             ("internal", _) => cx.note(&r.name, "is internal, so every member of the enterprise can read it"),
             (_, Some("read")) => cx.note(&r.name, "every member can read it through the base permission `read`"),
-            (_, Some("none")) => cx.note(&r.name, "members may read it through a team, which Shipshape does not collect").unsure(),
+            (_, Some("none")) => cx.note(&r.name, "members may read it through a team, which ShipShape does not collect").unsure(),
             _ => cx.note(&r.name, "the base permission could not be read").unsure(),
         };
         let second = match forking {
@@ -1348,7 +1348,7 @@ fn fork_gets_secrets(cx: &Cx, r: &Repo) -> Vec<Link> {
     match (b(v, WRITE), org(WRITE)) {
         (Some(false), _) | (_, Some(false)) => {}
         (Some(true), _) => {
-            let detail = "a pull request from a fork gets a token that can write, and no approval is required; it may push a branch that starts a workflow with secrets, which Shipshape does not follow";
+            let detail = "a pull request from a fork gets a token that can write, and no approval is required; it may push a branch that starts a workflow with secrets, which ShipShape does not follow";
             out.push(cx.repo_link("ACT-014", r, detail, &["ACT-014"]).unsure());
         }
         _ if out.is_empty() => return unread(),
@@ -1402,7 +1402,7 @@ fn secrets(cx: &Cx, r: &Repo) -> Vec<Link> {
         }
     }
     if !out.iter().any(|l| l.sure) && r.environments.as_ref().is_none_or(|e| !e.is_empty()) {
-        out.push(cx.note(&r.name, "its environments may hold secrets, which Shipshape does not read").unsure());
+        out.push(cx.note(&r.name, "its environments may hold secrets, which ShipShape does not read").unsure());
     }
     out
 }

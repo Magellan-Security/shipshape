@@ -125,7 +125,7 @@ pub fn checks() -> Vec<Check> {
             run: |c| match c.snap.org.get("default_repository_permission").and_then(|v| v.as_str()) {
                 Some(p @ ("write" | "admin")) => Outcome::fail(format!("The base permission is `{p}`.")),
                 Some("read" | "none") => Outcome::pass(),
-                Some(other) => Outcome::unknown(format!("The base permission is `{}`, a value Shipshape does not know.", super::repos::plain_name(other))),
+                Some(other) => Outcome::unknown(format!("The base permission is `{}`, a value ShipShape does not know.", super::repos::plain_name(other))),
                 None => Outcome::unknown("Only organization owners can read this setting."),
             },
         },
@@ -227,7 +227,7 @@ pub fn checks() -> Vec<Check> {
             title: "Owners with no recorded action in the audit log for 90 days",
             severity: Severity::Info,
             category: Category::Access,
-            why: "An owner can change every setting and delete any repository. An owner account that nobody uses still gives that power to whoever gets into it, and its holder is less likely to notice when someone else does. Shipshape looks for any action by each owner in the audit log, which GitHub offers through its API on GitHub Enterprise Cloud only. Owners who only browse, or work through tokens, SSH keys or Git, can show no action, so this is a list to confirm, not a list of unused accounts.",
+            why: "An owner can change every setting and delete any repository. An owner account that nobody uses still gives that power to whoever gets into it, and its holder is less likely to notice when someone else does. ShipShape looks for any action by each owner in the audit log, which GitHub offers through its API on GitHub Enterprise Cloud only. Owners who only browse, or work through tokens, SSH keys or Git, can show no action, so this is a list to confirm, not a list of unused accounts.",
             fix: "Confirm each listed person still needs the owner role, and change them to member if not (Organization → People → Change role). An account used only by automation through a token or SSH key should not be an owner either: give the GitHub App or token it uses only the permissions it needs.",
             refs: &[DOC_ROLES, super::audit::DOC_AUDIT_LOG],
             run: super::audit::quiet_owners,
@@ -238,7 +238,7 @@ pub fn checks() -> Vec<Check> {
             severity: Severity::Medium,
             category: Category::Access,
             why: "A token with no expiry date keeps working until someone revokes it, or until it goes a year without use and GitHub revokes it. If it leaks from the script, laptop or CI job it was made for, it stays useful to whoever has it. A token acts with its owner's rights, so a classic token with `admin:org` or `delete_repo` held by an owner or a repository admin can change organization settings or delete repositories. GitHub lists authorized tokens and SSH keys only for organizations that use SAML single sign-on, which needs GitHub Enterprise Cloud.",
-            fix: "Ask each listed member to replace the token with one that expires, then revoke its authorization: People → the member → SAML identity linked → Authorized credentials (with enterprise-level SAML, the enterprise's People page). Revoking removes the authorization; it does not delete the token. To block such tokens from the organization, set a maximum lifetime: Organization settings → Personal access tokens → Tokens (classic) tab → Set maximum lifetimes for personal access tokens. If your organization or enterprise already has such a policy, these tokens are already blocked from the organization even though they are still listed; Shipshape cannot read that policy. Fine-grained tokens have a default maximum of 366 days unless that policy was changed.",
+            fix: "Ask each listed member to replace the token with one that expires, then revoke its authorization: People → the member → SAML identity linked → Authorized credentials (with enterprise-level SAML, the enterprise's People page). Revoking removes the authorization; it does not delete the token. To block such tokens from the organization, set a maximum lifetime: Organization settings → Personal access tokens → Tokens (classic) tab → Set maximum lifetimes for personal access tokens. If your organization or enterprise already has such a policy, these tokens are already blocked from the organization even though they are still listed; ShipShape cannot read that policy. Fine-grained tokens have a default maximum of 366 days unless that policy was changed.",
             refs: &[DOC_PAT_LIFETIME, DOC_SAML_ACCESS, DOC_TOKEN_EXPIRY],
             run: sso_no_expiry,
         },
@@ -247,7 +247,7 @@ pub fn checks() -> Vec<Check> {
             title: "Authorized tokens and SSH keys not accessed recently",
             severity: Severity::Low,
             category: Category::Access,
-            why: "Each authorized token or SSH key is a way into the organization's repositories. One that GitHub has not recorded as accessed for months is often forgotten, and if it leaks, nobody is watching for it to be used. Shipshape goes by the date GitHub gives as the credential's last access; GitHub does not say whether that date counts only access to this organization, so the owner may still be using a listed token or key. GitHub lists authorized tokens and SSH keys only for organizations that use SAML single sign-on, which needs GitHub Enterprise Cloud.",
+            why: "Each authorized token or SSH key is a way into the organization's repositories. One that GitHub has not recorded as accessed for months is often forgotten, and if it leaks, nobody is watching for it to be used. ShipShape goes by the date GitHub gives as the credential's last access; GitHub does not say whether that date counts only access to this organization, so the owner may still be using a listed token or key. GitHub lists authorized tokens and SSH keys only for organizations that use SAML single sign-on, which needs GitHub Enterprise Cloud.",
             fix: "People → the member → SAML identity linked → Authorized credentials: for each listed one, ask the member whether they still need it, and revoke it if not. Revoking does not delete the token or key; the member can authorize it again or create a new one if they need it later.",
             refs: &[DOC_SAML_ACCESS, DOC_TOKEN_EXPIRY],
             run: sso_unused,
@@ -318,7 +318,7 @@ pub fn checks() -> Vec<Check> {
             title: "Security-relevant changes in the last 30 days to confirm",
             severity: Severity::Info,
             category: Category::Organization,
-            why: "These changes turn off a protection or add a way in: the two-factor requirement or single sign-on turned off, the IP allow list loosened, a repository made public or transferred out, branch protection or a ruleset deleted, secret scanning or push protection turned off, a new owner, deploy key, webhook, GitHub App or OAuth app, or a changed Actions policy. Most are deliberate, but someone who has taken over an account makes the same kinds of change, so each is worth a quick confirmation. This is a list to confirm, not a sign that anything is wrong. Shipshape reads these actions from the audit log, which GitHub offers through its API on GitHub Enterprise Cloud only; changes made through code security configurations are not interpreted.",
+            why: "These changes turn off a protection or add a way in: the two-factor requirement or single sign-on turned off, the IP allow list loosened, a repository made public or transferred out, branch protection or a ruleset deleted, secret scanning or push protection turned off, a new owner, deploy key, webhook, GitHub App or OAuth app, or a changed Actions policy. Most are deliberate, but someone who has taken over an account makes the same kinds of change, so each is worth a quick confirmation. This is a list to confirm, not a sign that anything is wrong. ShipShape reads these actions from the audit log, which GitHub offers through its API on GitHub Enterprise Cloud only; changes made through code security configurations are not interpreted.",
             fix: "Ask the person named whether they meant to make each change, and undo it if not. Organization settings → Archive → Logs → Audit log shows the full entry: search for the action, for example `action:protected_branch.destroy`. A reviewed change can be accepted with `--accept`; a later change of the same kind shows again, because its date is part of its name.",
             refs: &[super::audit::DOC_AUDIT_LOG, super::audit::DOC_AUDIT_EVENTS],
             run: super::audit::recent_changes,
@@ -618,7 +618,7 @@ fn sso_not_applicable(skip: SsoSkip) -> Outcome {
         // `run` gives Free and Team their outcome first; this is a snapshot whose plan changed
         // after the collector skipped the list.
         SsoSkip::Plan => "The collector did not ask for the tokens and SSH keys members have authorized: GitHub lists them only on GitHub Enterprise Cloud, and the organization was not on it. Scan again to assess them.",
-        SsoSkip::Server => "GitHub Enterprise Server offers no list of the tokens and SSH keys members have authorized; see Not covered by Shipshape under Coverage.",
+        SsoSkip::Server => "GitHub Enterprise Server offers no list of the tokens and SSH keys members have authorized; see Not covered by ShipShape under Coverage.",
     };
     Outcome::from_items(Vec::new(), 0, 0, note)
 }
@@ -659,7 +659,7 @@ fn sso_list<'a>(c: &'a Ctx) -> Result<(&'a SsoAccess, &'a [SsoCredential]), Outc
         return Err(Outcome::unknown(note));
     };
     if list.is_empty() && sso.unrecognised == 0 && sso_org_idp(c.snap) != Some(true) {
-        return Err(Outcome::unknown("GitHub listed no authorized tokens or SSH keys, and Shipshape could not confirm that the organization has a SAML identity provider of its own. The organization may not use SAML single sign-on, or it may be set up for the enterprise; either way an empty list does not show that no tokens are in use."));
+        return Err(Outcome::unknown("GitHub listed no authorized tokens or SSH keys, and ShipShape could not confirm that the organization has a SAML identity provider of its own. The organization may not use SAML single sign-on, or it may be set up for the enterprise; either way an empty list does not show that no tokens are in use."));
     }
     Ok((sso, list))
 }
@@ -698,7 +698,7 @@ fn sso_coverage(c: &Ctx, out: &mut Outcome) {
             let kind = c.snap.viewer.token_kind.as_deref();
             let none_shown = c.snap.saml.as_ref().is_some_and(|s| !s.provider);
             notes.push(if sso_org_idp(c.snap) == Some(false) {
-                "The organization has no SAML identity provider of its own, so any single sign-on is set for its enterprise, and Shipshape cannot read which members it covers.".into()
+                "The organization has no SAML identity provider of its own, so any single sign-on is set for its enterprise, and ShipShape cannot read which members it covers.".into()
             } else if none_shown {
                 "GitHub showed this scan no SAML identity provider of the organization's own, so which members have a linked SAML identity is not known.".into()
             } else if matches!(kind, Some("fine-grained" | "app-user" | "actions")) {
@@ -713,7 +713,7 @@ fn sso_coverage(c: &Ctx, out: &mut Outcome) {
         notes.push("What this list covers on GHE.com has not been confirmed.".into());
     }
     if partial {
-        notes.push("Members without a linked SAML identity can use tokens GitHub does not list here unless single sign-on is enforced, and Shipshape cannot read whether it is. Outside collaborators' tokens are never listed.".into());
+        notes.push("Members without a linked SAML identity can use tokens GitHub does not list here unless single sign-on is enforced, and ShipShape cannot read whether it is. Outside collaborators' tokens are never listed.".into());
         if out.status == super::Status::Pass {
             match members_seen {
                 Some((linked, unlinked)) if unlinked > 0 && !crate::github::is_ghe_com(&c.snap.api_url) => {
@@ -800,7 +800,7 @@ fn sso_no_expiry(c: &Ctx) -> Outcome {
     // The list was read: with no token in it, none can lack an expiry date.
     let assessed = if read == 0 && unread == 0 { 1 } else { read };
     let mut out = Outcome::from_items(items, assessed, unread, "");
-    out.note = unread_note(unread, "GitHub did not say whether the token expires, or listed a kind of credential Shipshape does not know");
+    out.note = unread_note(unread, "GitHub did not say whether the token expires, or listed a kind of credential ShipShape does not know");
     sso_coverage(c, &mut out);
     out
 }
@@ -836,7 +836,7 @@ fn sso_unused(c: &Ctx) -> Outcome {
     let mut out = Outcome::from_items(items, assessed, unread, "");
     out.note = unread_note(
         unread,
-        "GitHub did not give a date of last access that Shipshape could read, or listed a kind of credential Shipshape does not know",
+        "GitHub did not give a date of last access that ShipShape could read, or listed a kind of credential ShipShape does not know",
     );
     sso_coverage(c, &mut out);
     out
@@ -848,7 +848,7 @@ fn not_applicable(note: &str) -> Outcome {
 }
 
 /// What the enterprise note adds to IAM-011 when the organization is known to be in one.
-const SAML_ENTERPRISE_NOTE: &str = "This organization belongs to an enterprise account. If the enterprise requires SAML, that overrides this organization's own configuration (GitHub keeps an old organization configuration until it is removed), and the people listed may be covered by it. Shipshape cannot read enterprise settings.";
+const SAML_ENTERPRISE_NOTE: &str = "This organization belongs to an enterprise account. If the enterprise requires SAML, that overrides this organization's own configuration (GitHub keeps an old organization configuration until it is removed), and the people listed may be covered by it. ShipShape cannot read enterprise settings.";
 
 /// IAM-011: owners and members with no linked identity on the organization's own SAML identity
 /// provider. Outside collaborators are left out: single sign-on does not apply to them.
@@ -860,7 +860,7 @@ fn saml_unlinked(c: &Ctx) -> Outcome {
             )
         }
         super::Host::Server => {
-            return not_applicable("Single sign-on is set for the whole instance on GitHub Enterprise Server; Shipshape does not read it.")
+            return not_applicable("Single sign-on is set for the whole instance on GitHub Enterprise Server; ShipShape does not read it.")
         }
         super::Host::DotCom => {}
     }
@@ -1465,7 +1465,7 @@ mod org_role_tests {
         assert_eq!((row.repo.as_str(), row.message.as_str()), ("", NOT_IN_SNAPSHOT));
         let f = iam010(&snap);
         assert_eq!(f.status, Status::Unknown);
-        assert!(f.note.contains("older version of Shipshape"), "{}", f.note);
+        assert!(f.note.contains("older version of ShipShape"), "{}", f.note);
         assert!(!f.note.contains("admin:org"), "{}", f.note);
 
         // A snapshot file without the field loads, and reads as not collected.
@@ -1633,7 +1633,7 @@ mod org_role_tests {
             for skip in [SsoSkip::Plan, SsoSkip::Server] {
                 let mut snap = enterprise();
                 snap.sso = Some(SsoAccess { skipped: Some(skip), ..Default::default() });
-                let says = if skip == SsoSkip::Plan { "Scan again" } else { "Not covered by Shipshape" };
+                let says = if skip == SsoSkip::Plan { "Scan again" } else { "Not covered by ShipShape" };
                 for f in both(&snap) {
                     assert_eq!(f.status, Status::NotApplicable, "{} {skip:?}", f.id);
                     assert!(f.note.contains(says), "{}", f.note);
@@ -1653,7 +1653,7 @@ mod org_role_tests {
                 snap.api_url = api.into();
                 for f in both(&snap) {
                     assert_eq!(f.status, Status::Unknown, "{} {plan}", f.id);
-                    assert!(f.note.contains("older version of Shipshape"), "{}", f.note);
+                    assert!(f.note.contains("older version of ShipShape"), "{}", f.note);
                 }
                 let gaps = derived_gaps(&snap);
                 let row = gaps.iter().find(|g| g.area == AREA_SSO_CREDENTIALS).expect("a Coverage row");
@@ -1872,7 +1872,7 @@ mod saml_tests {
         snap.saml = None;
         let f = iam011(&snap);
         assert_eq!(f.status, Status::Unknown);
-        assert!(f.note.contains("older version of Shipshape"), "{}", f.note);
+        assert!(f.note.contains("older version of ShipShape"), "{}", f.note);
         let rows = derived_gaps(&snap);
         assert!(rows.iter().any(|g| g.area == AREA_SAML && g.message == NOT_IN_SNAPSHOT), "{rows:?}");
         // A file written before these fields existed loads with them unread.

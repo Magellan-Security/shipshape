@@ -1,16 +1,16 @@
 name: Bug report
-description: Shipshape crashed, printed an error, or the report or output files are wrong.
+description: ShipShape crashed, printed an error, or the report or output files are wrong.
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        **Do not paste or attach real scan output.** A Shipshape report, `findings.json`,
+        **Do not paste or attach real scan output.** A ShipShape report, `findings.json`,
         `findings.csv` or `snapshot.json` describes an organization's weak points, and issues
         can be read by others. Show the problem with `shipshape demo` if you can, or with
         redacted snippets: replace organization, repository and people names with placeholders.
 
-        A security problem in Shipshape itself (for example script running in the report, or a
+        A security problem in ShipShape itself (for example script running in the report, or a
         token sent somewhere it should not be) goes through the
         [security policy](https://github.com/Magellan-Security/shipshape/security/policy), not an issue.
 
@@ -25,7 +25,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: Shipshape version
+      label: ShipShape version
       description: >-
         The whole line `shipshape --version` prints. A build from a Git checkout adds the commit
         in brackets; for the Docker image or the GitHub Action, which print no commit, add the

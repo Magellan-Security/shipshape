@@ -1,12 +1,12 @@
 # Changelog
 
-All notable changes to Shipshape are recorded here. The format follows
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Shipshape uses
+All notable changes to ShipShape are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and ShipShape uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-Shipshape has not had a release yet. This section describes what is on `main` today
+ShipShape has not had a release yet. This section describes what is on `main` today
 (`Cargo.toml` version `0.1.0`).
 
 ### Added
@@ -107,7 +107,7 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   suppression, and with `--baseline` items that could not be confirmed keep their results. In
   `findings.json`, an item of a workflow check lists every place it was found as `hits`, and
   what a run could not confirm counts as failing when its file is the next `--baseline`.
-- A composite GitHub Action (`action.yml`): builds Shipshape at the pinned commit, scans with a
+- A composite GitHub Action (`action.yml`): builds ShipShape at the pinned commit, scans with a
   token only the scan step sees, and with `baseline: last-passing` fails only on what is new or
   worse than in the last passing run. Uploads nothing in a public repository unless
   `allow-public` is set. Example in `examples/workflows/shipshape-weekly.yml`.
@@ -115,10 +115,10 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   for a `github/codeql-action/upload-sarif` step in the workflow. The action uploads nothing
   itself, and in a public repository writes no SARIF file unless `allow-public` is set.
 - Prefilled read-only token links: `shipshape token <org>` (offline) prints GitHub's link for a
-  new fine-grained token with every read permission Shipshape uses and a 7-day expiry, the
+  new fine-grained token with every read permission ShipShape uses and a 7-day expiry, the
   README links the same template, and the report's Coverage section links one when something
   could not be read for lack of a read permission. Only read permissions from a fixed list
-  reach a link. Shipshape never sees or stores the token.
+  reach a link. ShipShape never sees or stores the token.
 - Report layout on phones and in the PDF: on a narrow screen each Actions inventory row stacks
   with its column names instead of scrolling sideways, and in `report.pdf` the "Seen in the
   wild" panel breaks between incidents instead of moving whole to the next page.
@@ -128,17 +128,17 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   bypass stays with BP-005. A list that could not be read leaves the repository unknown, with
   a Coverage row.
 - Workflow dependency lockfiles (`.github/workflows/actions.lock`, written by `gh actions-lock`)
-  are read from the files query Shipshape already makes, keeping only each onboarded workflow's
+  are read from the files query ShipShape already makes, keeping only each onboarded workflow's
   action references and the commits they are locked to. ACT-004 no longer lists a third-party
   action that the lockfile locks for its workflow (container images and reusable workflow calls
   are not locked and stay listed), and ACT-001 judges a locked `actions/checkout` by its locked
   commit instead of assuming the worst (but not in a workflow left out of the lockfile that an
   onboarded workflow calls). A lockfile that cannot be read, or that a snapshot from
-  an older Shipshape does not hold, counts as unknown, not as a pin, and is listed under
+  an older ShipShape does not hold, counts as unknown, not as a pin, and is listed under
   Coverage. The demo's `api` repository has one.
 - ACT-017 resolves a moving short tag such as `@v1` or `@v1.2` when an advisory covers only
   later releases in its series (`>= 1.1.0`, `= 1.4.0`); before, such a use was cleared. Only for
-  such uses, Shipshape reads the action's tags (`GET /repos/{owner}/{repo}/tags`, the read it
+  such uses, ShipShape reads the action's tags (`GET /repos/{owner}/{repo}/tags`, the read it
   already makes for commit pins) and judges the highest full release in the series (`v1.4.2`)
   that points at the same commit as the short tag. The item names that release and the day the
   tags were read, and the snapshot records both; Dependabot reads `@v1` as 1.0.0, so these items
@@ -146,9 +146,9 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   name (it may be a branch), or no full release shares the tag's commit, the use stays "could
   not be assessed" with a Coverage row that says which. Tags are read for at most 100 actions in
   a scan (pins and short tags together), and Coverage says when the limit was reached.
-- `shipshape --version` names the Git commit Shipshape was built from, as in
+- `shipshape --version` names the Git commit ShipShape was built from, as in
   `shipshape 0.1.0 (abc123def456)`, with `-dirty` when the source had uncommitted changes, and
-  `findings.json` has it as `commit`. Only a build inside Shipshape's own Git checkout has one
+  `findings.json` has it as `commit`. Only a build inside ShipShape's own Git checkout has one
   (`cargo install --git`, the Homebrew formula, a clone); the Docker image, the GitHub Action and
   a build without `git` print plain `shipshape 0.1.0` and write `"commit": null`. The bug report
   form and `SECURITY.md` ask for the whole `--version` line.
@@ -160,7 +160,7 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   SAML would override it. It is not applicable on Free and Team (tagged "Needs GitHub Enterprise
   Cloud"), on GHE.com and on GitHub Enterprise Server, and could not be assessed when no organization-level provider is shown on
   Enterprise Cloud. Coverage gains single sign-on, IP allow list and enterprise account lines.
-  "Not covered by Shipshape" now says why the OAuth app policy, the single sign-on requirement
+  "Not covered by ShipShape" now says why the OAuth app policy, the single sign-on requirement
   and enterprise policies are not read. A 403 from the IP allow list no longer suggests adding
   permissions, and only GitHub's SAML enforcement message gets the single sign-on advice, ahead of
   any other advice for the area.
@@ -177,7 +177,7 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   worded as a list to confirm: it is not GitHub's dormant-user report, which has no organization
   API.
 - IAM-013 and IAM-014: in organizations that use SAML single sign-on (GitHub Enterprise Cloud),
-  Shipshape reads the personal access tokens and SSH keys members have authorized for the
+  ShipShape reads the personal access tokens and SSH keys members have authorized for the
   organization (`GET /orgs/{org}/credential-authorizations`, organization owners, `read:org` or
   Administration (organization): read), and uses the linked SAML identities IAM-011 reads to
   say which members the list cannot cover. IAM-013 lists tokens with no expiry date; IAM-014
@@ -206,13 +206,17 @@ Shipshape has not had a release yet. This section describes what is on `main` to
 
 ### Changed
 
+- The name is now written "ShipShape" (it was "Shipshape") in the report, the terminal
+  output, messages and the documentation. The command (`shipshape`), the repository, the
+  `SHIPSHAPE_*` variables, the `tool` field of `findings.json` and the SARIF tool name are
+  unchanged, so scripts, baselines and code scanning alerts keep working.
 - BP-005 counts enterprise owners: a ruleset whose bypass list lets enterprise owners through at
   any time (Always or Exempt) now fails it, as organization owners and repository admins already
   did. Before, such a ruleset passed BP-005 and BP-004 named enterprise owners as an exemption;
   BP-004 now leaves them to BP-005, and names enterprise roles and users on a bypass list by ID.
   A `--baseline` comparison can show these as new BP-005 items.
 - Where GitHub hides a ruleset's bypass list, BP-005's note repeats what GitHub said about the
-  account that ran the scan (`current_user_can_bypass`, which arrives with the ruleset Shipshape
+  account that ran the scan (`current_user_can_bypass`, which arrives with the ruleset ShipShape
   already reads): that an organization owner cannot bypass it, or that the account can bypass it
   at any time. With `admin:org` and an enterprise ruleset, the note adds that organization
   owners are not on its list. None of this makes a repository pass; it stays not assessed. The
@@ -221,7 +225,7 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   ruleset list names the token's part (a classic or OAuth token needs `admin:org`), and when the
   scan ran as an organization owner it says the token, not the account, hid the list.
 - Advice that suggests an `admin:` scope (in Coverage, the terminal summary, the job summary
-  and `--help`) now says it would also let the token make changes, which Shipshape never does.
+  and `--help`) now says it would also let the token make changes, which ShipShape never does.
 
 ### Fixed
 
@@ -311,7 +315,7 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   path.
 - `report.pdf` shows at most 50 affected rows per finding ("And N more: see findings.csv") and
   leaves out the search text, so a large organization prints within the time limit; when the
-  browser times out, Shipshape says so and suggests `--no-pdf`.
+  browser times out, ShipShape says so and suggests `--no-pdf`.
 - First run: `scan` and `report` check that the report directory and the `--sarif` and
   `--summary-md` files can be written before anything runs, so a scan no longer reads an
   organization for minutes and then fails to write (`--baseline` and `--accept` were already
@@ -361,7 +365,7 @@ Shipshape has not had a release yet. This section describes what is on `main` to
   github.com.
 - Secret values are never requested, and webhook URLs are reduced to scheme and host.
 - The API client follows no redirects: a redirect, which would have been fetched without the
-  token or from another host, is recorded under Coverage. The action builds Shipshape from its
+  token or from another host, is recorded under Coverage. The action builds ShipShape from its
   own directory, so a `rust-toolchain.toml` in the scanned checkout cannot choose the `cargo`
   that builds the binary given the token. A `cache` input (on by default) can turn off the
   build cache, and the README says to run the action in a dedicated private repository whose

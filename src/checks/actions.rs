@@ -138,7 +138,7 @@ fn judge(sel: &SelectedActions) -> AllowList {
 /// GitHub's REST reference says the pattern list "only applies to public repositories";
 /// its guide to the Actions settings makes no such distinction. Said wherever a `*`
 /// is reported somewhere other than on a public repository.
-const PATTERNS_PUBLIC_ONLY: &str = "GitHub's REST API reference says the list of allowed patterns applies only to public repositories, while its guide to the Actions settings makes no such distinction; Shipshape reports a `*` whatever the visibility.";
+const PATTERNS_PUBLIC_ONLY: &str = "GitHub's REST API reference says the list of allowed patterns applies only to public repositories, while its guide to the Actions settings makes no such distinction; ShipShape reports a `*` whatever the visibility.";
 
 /// Whether the organization has turned GitHub Actions off for every repository.
 pub(crate) fn org_actions_off(snap: &crate::model::Snapshot) -> bool {
@@ -147,13 +147,13 @@ pub(crate) fn org_actions_off(snap: &crate::model::Snapshot) -> bool {
 
 /// Why an organization-level setting is missing, to finish "The setting ...". The
 /// `admin:org` scope is named only when the collector's gap for it asks for that scope.
-/// `note` is the text so far, so the older-Shipshape cause is not given twice.
+/// `note` is the text so far, so the older-ShipShape cause is not given twice.
 fn org_unread(c: &Ctx, area: &str, note: &str) -> &'static str {
     match super::recorded_gap(c.snap, area, "") {
         Some(g) if g.needed_scopes.split(',').any(|s| s.trim() == "admin:org") => "could not be read (it needs the `admin:org` scope)",
         Some(_) => "could not be read (see Coverage)",
         None if note.contains(super::OLDER_SHIPSHAPE) => "is not in this snapshot either",
-        None => "is not in this snapshot, which was most likely written by an older version of Shipshape",
+        None => "is not in this snapshot, which was most likely written by an older version of ShipShape",
     }
 }
 
@@ -220,7 +220,7 @@ fn org_defaults(c: &Ctx) -> Outcome {
     }
     gaps.push_str(&list_gap);
     if !odd.is_empty() {
-        gaps.push_str(&format!(" Set to a value Shipshape does not know: {}.", odd.join("; ")));
+        gaps.push_str(&format!(" Set to a value ShipShape does not know: {}.", odd.join("; ")));
     }
     let mut out = if !loose.is_empty() {
         let mut out = Outcome::fail(format!("Organization defaults: {}.{gaps}", loose.join("; ")));
@@ -281,7 +281,7 @@ fn allowed_actions(c: &Ctx) -> Outcome {
                     V::Unknown
                 }
             },
-            // A value Shipshape does not know is not a pass.
+            // A value ShipShape does not know is not a pass.
             Some(_) | None => V::Unknown,
         }
     });
@@ -311,7 +311,7 @@ fn fork_pr_private(c: &Ctx) -> Outcome {
     let capped = org.and_then(|v| b(v, RUN)) == Some(false);
     // Read but not judged: GitHub answered, so there is no Coverage gap to point at.
     let odd = Cell::new(0usize);
-    // Not in the snapshot and no gap recorded: an older Shipshape wrote it.
+    // Not in the snapshot and no gap recorded: an older ShipShape wrote it.
     let old = Cell::new(0usize);
     let mut out = c.each_repo("No private or internal repositories with Actions enabled.", |r| {
         if r.is_public() || !actions_enabled(r) {
@@ -365,7 +365,7 @@ fn fork_pr_private(c: &Ctx) -> Outcome {
             ));
         } else if !capped && org.and_then(|v| b(v, RUN)).is_none() {
             notes.push(
-                "The organization-level setting was read but holds a value Shipshape does not know, so each repository's own setting was used."
+                "The organization-level setting was read but holds a value ShipShape does not know, so each repository's own setting was used."
                     .into(),
             );
         }
@@ -448,7 +448,7 @@ fn runner_groups(c: &Ctx) -> Outcome {
     };
     let public = c.snap.repos.iter().filter(|r| r.is_public() && !r.archived && !r.disabled).count();
     // Groups shared by the enterprise that a public repository here may use. Their runners are
-    // registered at the enterprise level, out of Shipshape's sight, so such a group is not
+    // registered at the enterprise level, out of ShipShape's sight, so such a group is not
     // assessed: not a pass, and not "no runners" either.
     let enterprise_open = |g: &RunnerGroup| {
         g.inherited
@@ -523,7 +523,7 @@ fn runner_groups(c: &Ctx) -> Outcome {
                 }
             },
             (_, Some(true)) => {
-                unread.push(format!("Runner group `{name}` has a repository access value Shipshape does not know."));
+                unread.push(format!("Runner group `{name}` has a repository access value ShipShape does not know."));
                 unknown += 1;
                 continue;
             }
@@ -556,11 +556,11 @@ fn runner_groups(c: &Ctx) -> Outcome {
     with_note(out, &inherited)
 }
 
-/// Says how many repositories answered with a value Shipshape does not know.
+/// Says how many repositories answered with a value ShipShape does not know.
 fn unjudged_text(n: usize) -> String {
     let (it, is) = if n == 1 { ("it was", "it is") } else { ("they were", "they are") };
     format!(
-        "{} returned a value Shipshape does not know for this setting, so {it} not judged; GitHub did answer, so {is} not listed under Coverage.",
+        "{} returned a value ShipShape does not know for this setting, so {it} not judged; GitHub did answer, so {is} not listed under Coverage.",
         plural(n, "repository", "repositories")
     )
 }
@@ -602,7 +602,7 @@ fn fork_pr_approval(c: &Ctx) -> Outcome {
                 }
                 V::Unknown
             }
-            // Read, but a value Shipshape does not know: not a pass.
+            // Read, but a value ShipShape does not know: not a pass.
             Some(_) | None => {
                 odd.set(odd.get() + 1);
                 V::Unknown
@@ -631,7 +631,7 @@ fn fork_pr_approval(c: &Ctx) -> Outcome {
                 org_part = Some(if c.snap.org_fork_pr_approval.is_none() {
                     format!("the organization's default {}", org_unread(c, super::AREA_ORG_FORK_APPROVAL, ""))
                 } else {
-                    "the organization's default is set to a value Shipshape does not know".to_string()
+                    "the organization's default is set to a value ShipShape does not know".to_string()
                 });
             }
         }
@@ -686,7 +686,7 @@ fn untrusted_checkouts(c: &Ctx) -> Outcome {
     if blocked.get() > 0 {
         let these = plural(blocked.get(), "workflow listed here has", "workflows listed here have");
         out.note = format!(
-            "{} {these} `pull_request_target` as the only privileged trigger, in a public repository. Since 2 December 2026 GitHub blocks that trigger there by default, unless an Actions policy allows it. Shipshape does not read those policies.",
+            "{} {these} `pull_request_target` as the only privileged trigger, in a public repository. Since 2 December 2026 GitHub blocks that trigger there by default, unless an Actions policy allows it. ShipShape does not read those policies.",
             out.note
         );
     }
@@ -708,7 +708,7 @@ pub fn checks() -> Vec<Check> {
             title: "Privileged workflow checks out untrusted pull request code",
             severity: Severity::High,
             category: Category::Actions,
-            why: "Workflows started by `pull_request_target`, `workflow_run` or `issue_comment` run with the base repository's secrets and, unless restricted, a write token, even when a fork's pull request set them off. One that then checks out and builds the pull request's code hands those secrets to whoever opened it. This is the \"pwn request\" pattern behind several real supply-chain compromises. Since June 2026 (v7, backported to v2 to v6 in July 2026) `actions/checkout` refuses the most common forms of it, and a checkout that is certain to be refused is not listed. It does not refuse code for `issue_comment`, code fetched with git or gh, or code from a fork that has been deleted, and neither `v1`, an older pinned release nor a step with `allow-unsafe-pr-checkout: true` refuses anything. A checkout pinned to a commit that this version of Shipshape does not know is listed too. In a workflow onboarded to a workflow dependency lockfile, the commit locked there for `actions/checkout` is what is judged, and where a lockfile could not be read, or in a workflow not onboarded to it that an onboarded workflow calls, no checkout is taken as refused.",
+            why: "Workflows started by `pull_request_target`, `workflow_run` or `issue_comment` run with the base repository's secrets and, unless restricted, a write token, even when a fork's pull request set them off. One that then checks out and builds the pull request's code hands those secrets to whoever opened it. This is the \"pwn request\" pattern behind several real supply-chain compromises. Since June 2026 (v7, backported to v2 to v6 in July 2026) `actions/checkout` refuses the most common forms of it, and a checkout that is certain to be refused is not listed. It does not refuse code for `issue_comment`, code fetched with git or gh, or code from a fork that has been deleted, and neither `v1`, an older pinned release nor a step with `allow-unsafe-pr-checkout: true` refuses anything. A checkout pinned to a commit that this version of ShipShape does not know is listed too. In a workflow onboarded to a workflow dependency lockfile, the commit locked there for `actions/checkout` is what is judged, and where a lockfile could not be read, or in a workflow not onboarded to it that an onboarded workflow calls, no checkout is taken as refused.",
             fix: "Build and test contributor code under `pull_request`, which gets no secrets from forks. Keep the privileged workflow for labelling, commenting or publishing results, and have it treat anything produced from the pull request (artifacts included) as untrusted instead of checking the code out. If it must check out, limit the job to branches of this repository: on `pull_request_target`, `if: github.event.pull_request.head.repo.full_name == github.repository`. A test of `head.repo.fork` is not enough, because it can let a pull request through once its fork has been deleted. Do not rely on `actions/checkout` refusing the code: a current release is worth having as a safety net, but the job fails for forks instead of doing its work, and code that gets in another way still runs with the secrets. Never set `allow-unsafe-pr-checkout`. On public repositories, keep GitHub's default block on `pull_request_target` rather than allowing it in an Actions policy.",
             refs: &[DOC_PWN, DOC_HARDEN, DOC_LOCKFILE],
             run: untrusted_checkouts,
@@ -858,7 +858,7 @@ pub fn checks() -> Vec<Check> {
                     match setting(r, |r| &r.actions_workflow, "default_workflow_permissions").as_ref().and_then(|v| v.as_str()) {
                         Some("write") => V::Fail("default `GITHUB_TOKEN` permission is read and write".into()),
                         Some("read") => V::Pass,
-                        // A value Shipshape does not know is not a pass.
+                        // A value ShipShape does not know is not a pass.
                         Some(_) | None => V::Unknown,
                     }
                 })
@@ -1008,7 +1008,7 @@ pub fn checks() -> Vec<Check> {
                             out.status = super::Status::Fail;
                             out.note.clear();
                         } else if unread {
-                            let gap = "Organization secrets have dates Shipshape could not read.";
+                            let gap = "Organization secrets have dates ShipShape could not read.";
                             if out.status == super::Status::NotApplicable {
                                 out.status = super::Status::Unknown;
                                 out.note = gap.into();
@@ -1106,7 +1106,7 @@ pub fn checks() -> Vec<Check> {
             title: "Workflows use an action version that a published advisory lists as affected",
             severity: Severity::High,
             category: Category::Actions,
-            why: "GitHub's Advisory Database lists action versions with known problems, from leaking secrets into logs to tags that were briefly pointed at malicious code. Many of those incidents were short and the tags are clean again today, but the advisory still lists the version as affected and names the release that fixes it. An action runs with the job's token and secrets, so this check is High whatever the advisory's own rating; each item shows that rating. Dependabot alerts already cover actions referenced by a version tag in repositories that have them on, and those items are marked; this check also covers actions pinned to a commit (matched through the release tag that points at it), repositories with Dependabot alerts off, and every severity. Like GitHub, Shipshape reads a short tag with zeros added: `@v4` is matched as 4.0.0, so it is listed when an advisory covers 4.0.0 even though `v4` usually points at a later, fixed release today. The tag also moves the other way: when an advisory covers only later releases in its series (such as `>= 4.1.0`), `@v4` may point at one of them now. For those uses Shipshape reads the action's tags and judges the full release that points at the same commit as `v4` at scan time (the item says which release and when, and is not marked as raised by Dependabot, which reads `@v4` as 4.0.0); if the tags could not be read, the action has no tag of that name, or no full release shares that commit, the use is listed under Coverage as not matched rather than passed. A version that cannot be matched is listed under Coverage, not passed. Only the `uses:` lines of your own workflows are read, not the actions those actions use.",
+            why: "GitHub's Advisory Database lists action versions with known problems, from leaking secrets into logs to tags that were briefly pointed at malicious code. Many of those incidents were short and the tags are clean again today, but the advisory still lists the version as affected and names the release that fixes it. An action runs with the job's token and secrets, so this check is High whatever the advisory's own rating; each item shows that rating. Dependabot alerts already cover actions referenced by a version tag in repositories that have them on, and those items are marked; this check also covers actions pinned to a commit (matched through the release tag that points at it), repositories with Dependabot alerts off, and every severity. Like GitHub, ShipShape reads a short tag with zeros added: `@v4` is matched as 4.0.0, so it is listed when an advisory covers 4.0.0 even though `v4` usually points at a later, fixed release today. The tag also moves the other way: when an advisory covers only later releases in its series (such as `>= 4.1.0`), `@v4` may point at one of them now. For those uses ShipShape reads the action's tags and judges the full release that points at the same commit as `v4` at scan time (the item says which release and when, and is not marked as raised by Dependabot, which reads `@v4` as 4.0.0); if the tags could not be read, the action has no tag of that name, or no full release shares that commit, the use is listed under Coverage as not matched rather than passed. A version that cannot be matched is listed under Coverage, not passed. Only the `uses:` lines of your own workflows are read, not the actions those actions use.",
             fix: "Move each listed action to the first patched version its advisory names, or later, and pin that release by its full commit SHA with the version in a comment. For an item read from a short tag such as `@v4`, or a short tag listed under Coverage, pin the full release (the first patched version or later, for example `v4.1.3`) or its commit SHA. Where the advisory names no patched version (a range such as `= 1` for a tag that was briefly replaced), move to a specific later release tag or to a commit SHA you have reviewed, not the moving tag. Read the advisory: some ask you to rotate secrets that a job could read during the affected window. The Actions inventory section links every advisory.",
             refs: &[DOC_ADVISORIES, DOC_HARDEN],
             run: advisory_hits,
@@ -1126,7 +1126,7 @@ pub fn checks() -> Vec<Check> {
             title: "Privileged workflow unpacks another run's artifacts where later steps run",
             severity: Severity::High,
             category: Category::Actions,
-            why: "Handing work over through an artifact is the usual fix for a pwn request (ACT-001): an unprivileged run builds the pull request, and a workflow started by `workflow_run`, `pull_request_target` or `issue_comment` picks up the result with the repository's secrets. But the artifact was still made by the pull request's code. Unpacked into the workspace, it can overwrite files that a later step, or a later command of the same step, runs (a script, a `Makefile`, `package.json`, `.npmrc` or a local action) or, in the workspace root, the configuration an action reads. That step then runs the contributor's code with the secrets. A `branches:` filter on `workflow_run` does not keep forks out: it matches the head branch, whose name a fork picks. An item also says when the release of the download action in use has a known flaw: some releases can write files outside the folder they unpack into, and some take artifacts from runs in forks. A release that takes artifacts from forks is listed whatever starts the workflow, and so is an `allow_forks` set from an expression, whose value Shipshape does not work out. Shipshape reads the workflow text only: it does not see a download made from code such as `actions/github-script`, and it lists a download even when the later step only reads the files as data.",
+            why: "Handing work over through an artifact is the usual fix for a pwn request (ACT-001): an unprivileged run builds the pull request, and a workflow started by `workflow_run`, `pull_request_target` or `issue_comment` picks up the result with the repository's secrets. But the artifact was still made by the pull request's code. Unpacked into the workspace, it can overwrite files that a later step, or a later command of the same step, runs (a script, a `Makefile`, `package.json`, `.npmrc` or a local action) or, in the workspace root, the configuration an action reads. That step then runs the contributor's code with the secrets. A `branches:` filter on `workflow_run` does not keep forks out: it matches the head branch, whose name a fork picks. An item also says when the release of the download action in use has a known flaw: some releases can write files outside the folder they unpack into, and some take artifacts from runs in forks. A release that takes artifacts from forks is listed whatever starts the workflow, and so is an `allow_forks` set from an expression, whose value ShipShape does not work out. ShipShape reads the workflow text only: it does not see a download made from code such as `actions/github-script`, and it lists a download even when the later step only reads the files as data.",
             fix: "Download to `${{ runner.temp }}/artifacts`, as GitHub's `workflow_run` example does, not into the workspace. Treat what is in it as data: read the values you need and check them (a pull request number is a number) instead of running, sourcing or building files from it. Use `actions/download-artifact` 4.1.3 or later, pinned to a full release such as `v4.1.8` or to its commit SHA, not 4.0.0 to 4.1.2. A bare `@v4` runs a fixed release today, but GitHub's advisory matching reads it as 4.0.0, so ACT-017 and Dependabot list it. Upgrade `dawidd6/action-download-artifact` to v6 or later and do not set `allow_forks: true`. Where only artifacts from this repository's own branches are needed, limit the job: on `workflow_run`, `if: github.event.workflow_run.head_repository.full_name == github.repository`.",
             refs: &[DOC_WORKFLOW_RUN, DOC_PWN, DOC_ARTIFACT_POISONING, GHSA_DOWNLOAD_ARTIFACT, GHSA_DAWIDD6],
             run: artifact_poisoning,
@@ -1292,7 +1292,7 @@ fn artifact_poisoning(c: &Ctx) -> Outcome {
                 "`dawidd6/action-download-artifact` before v2.28.0 takes artifacts from runs in forks and has no `allow_forks` input to stop it"
             }
             ForkArtifacts::Unread => {
-                "`allow_forks` is not a plain `true` or `false` (an expression, say), and Shipshape does not work out its value, so `dawidd6/action-download-artifact` may take the artifact from a run in a fork"
+                "`allow_forks` is not a plain `true` or `false` (an expression, say), and ShipShape does not work out its value, so `dawidd6/action-download-artifact` may take the artifact from a run in a fork"
             }
         }
         };
@@ -1544,7 +1544,7 @@ mod untrusted_checkout_tests {
             }
         }
         let preview = ".github/workflows/preview.yml";
-        // v7.0.1, a release that refuses fork code, and a commit Shipshape does not know.
+        // v7.0.1, a release that refuses fork code, and a commit ShipShape does not know.
         let refusing = "3d3c42e5aac5ba805825da76410c181273ba90b1";
         let unknown = "dddddddddddddddddddddddddddddddddddddddd";
         let f = refused("pull_request_target", lock(Some(refusing), preview));
@@ -1912,7 +1912,7 @@ mod fork_pr_tests {
         );
         assert_eq!(f.status, Status::Unknown);
         assert!(!f.note.contains("could not be read with this token"), "{}", f.note);
-        assert!(f.note.contains("1 repository returned a value Shipshape does not know"), "{}", f.note);
+        assert!(f.note.contains("1 repository returned a value ShipShape does not know"), "{}", f.note);
 
         // Not read at all keeps the token note.
         let mut snap = private_with(None);
@@ -1935,7 +1935,7 @@ mod fork_pr_tests {
         snap.org_fork_pr_approval = Some(json!({"approval_policy": "all_external_contributors"}));
         let f = finding(&snap, "ACT-015");
         assert_eq!(f.status, Status::Unknown);
-        assert!(f.note.contains("1 repository returned a value Shipshape does not know"), "{}", f.note);
+        assert!(f.note.contains("1 repository returned a value ShipShape does not know"), "{}", f.note);
 
         // A repository that was not read at all gets no such sentence.
         let f = finding(&public_with(None), "ACT-015");
@@ -2128,7 +2128,7 @@ mod runner_group_tests {
         assert_eq!(f.status, Status::Unknown);
         assert!(f.note.contains("did not say whether public repositories may use runner group `build-farm`"), "{}", f.note);
 
-        // A visibility Shipshape does not know is not a pass.
+        // A visibility ShipShape does not know is not a pass.
         let mut snap = snapshot();
         farm(&mut snap).visibility = "everyone".into();
         assert_eq!(finding(&snap, "ACT-016").status, Status::Unknown);
@@ -2254,7 +2254,7 @@ mod runner_group_tests {
         assert_eq!(row.message, NOT_IN_SNAPSHOT);
         let f = finding(&s, "ACT-016");
         assert_eq!(f.status, Status::Unknown);
-        assert!(f.note.contains("older version of Shipshape"), "{}", f.note);
+        assert!(f.note.contains("older version of ShipShape"), "{}", f.note);
         assert!(!f.note.contains("admin:org"), "{}", f.note);
     }
 }
@@ -2372,12 +2372,12 @@ mod allow_list_tests {
         // Answered, but without a list of patterns: not judged, and not blamed on the token.
         let f = finding(&repo_with("infra", Some(SelectedActions::default())), "ACT-007");
         assert_eq!(f.status, Status::Unknown);
-        assert!(f.note.contains("returned a value Shipshape does not know"), "{}", f.note);
+        assert!(f.note.contains("returned a value ShipShape does not know"), "{}", f.note);
     }
 
     #[test]
     fn act007_old_snapshot_without_the_list() {
-        // An older Shipshape read the policy but not the list, and recorded no gap.
+        // An older ShipShape read the policy but not the list, and recorded no gap.
         let r: Repo = serde_json::from_value(json!({"name": "infra", "deep": true, "visibility": "private",
             "actions_permissions": {"enabled": true, "allowed_actions": "selected"}}))
         .unwrap();
@@ -2466,7 +2466,7 @@ mod allow_list_tests {
         let mut snap = org_with(None);
         let f = finding(&snap, "ACT-013");
         assert_eq!(f.status, Status::Unknown);
-        assert!(f.note.contains("is not in this snapshot, which was most likely written by an older version of Shipshape"), "{}", f.note);
+        assert!(f.note.contains("is not in this snapshot, which was most likely written by an older version of ShipShape"), "{}", f.note);
         add_derived_gaps(&mut snap);
         assert!(snap.gaps.iter().any(|g| g.area == AREA_ORG_SELECTED_ACTIONS && g.repo.is_empty()), "{:?}", snap.gaps);
 

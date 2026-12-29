@@ -1,4 +1,4 @@
-//! The snapshot: everything Shipshape learned about an organization.
+//! The snapshot: everything ShipShape learned about an organization.
 //!
 //! Collection and checking are separate steps. The collector writes a
 //! snapshot, the checks read one, so checks can be re-run offline and tested
@@ -111,7 +111,7 @@ pub struct SsoAccess {
     pub skipped: Option<SsoSkip>,
     /// Authorized personal access tokens and SSH keys. None when not read (see `gaps`).
     pub credentials: Option<Vec<SsoCredential>>,
-    /// Entries GitHub listed that could not be read: a credential type Shipshape does not
+    /// Entries GitHub listed that could not be read: a credential type ShipShape does not
     /// know, or an entry without its login or id. They count as not assessed.
     pub unrecognised: usize,
 }
@@ -422,7 +422,7 @@ pub enum ShortTagRelease {
     NoTag,
 }
 
-/// What Shipshape read from the audit log for ORG-007: a fixed list of actions, one query each.
+/// What ShipShape read from the audit log for ORG-007: a fixed list of actions, one query each.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AuditLog {
@@ -440,7 +440,7 @@ pub struct AuditLog {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AuditEvent {
-    /// Shipshape's own name for the action it asked for (`protected_branch.destroy`), never
+    /// ShipShape's own name for the action it asked for (`protected_branch.destroy`), never
     /// the string GitHub sent.
     pub action: String,
     /// The login of who did it, or `(not a login)` when GitHub's value does not look like one.
@@ -689,7 +689,7 @@ impl Repo {
     }
 }
 
-/// Something Shipshape tried to read and could not.
+/// Something ShipShape tried to read and could not.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Gap {

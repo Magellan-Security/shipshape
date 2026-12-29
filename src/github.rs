@@ -1,6 +1,6 @@
 //! A small read-only GitHub API client.
 //!
-//! Shipshape only sends GET requests to the REST API and queries (never
+//! ShipShape only sends GET requests to the REST API and queries (never
 //! mutations) to the GraphQL API. Failures are returned as values, not errors,
 //! so the collector can record what it could not see and carry on.
 
@@ -277,7 +277,7 @@ impl NoToken {
         }
         if !self.elsewhere.is_empty() {
             lines.push(format!(
-                "{} {} set, but Shipshape only sends GH_TOKEN and GITHUB_TOKEN to github.com.",
+                "{} {} set, but ShipShape only sends GH_TOKEN and GITHUB_TOKEN to github.com.",
                 and_list(&self.elsewhere),
                 plural(&self.elsewhere, "is", "are")
             ));
@@ -518,7 +518,7 @@ impl GitHub {
                 Err(_) => (Value::Null, Some(NOT_JSON)),
             },
             // ureq reads at most 10 MB into a string.
-            Err(ureq::Error::BodyExceedsLimit(_)) => (Value::Null, Some("the answer was larger than 10 MB, more than Shipshape reads")),
+            Err(ureq::Error::BodyExceedsLimit(_)) => (Value::Null, Some("the answer was larger than 10 MB, more than ShipShape reads")),
             Err(_) => (Value::Null, Some("the response body could not be read")),
         };
         if let Some(why) = unreadable.filter(|_| (200..300).contains(&status)) {
@@ -528,7 +528,7 @@ impl GitHub {
         let message = if ok {
             String::new()
         } else if (300..400).contains(&status) {
-            format!("GitHub answered with a redirect (HTTP {status}), which Shipshape does not follow")
+            format!("GitHub answered with a redirect (HTTP {status}), which ShipShape does not follow")
         } else {
             match (data.get("message").and_then(Value::as_str), unreadable) {
                 (Some(m), _) => m.to_string(),
@@ -776,7 +776,7 @@ pub fn parse_permissions(header: &str) -> Vec<Vec<Permission>> {
     sets
 }
 
-/// The header as Shipshape keeps it: only what [`parse_permissions`] accepted, written back
+/// The header as ShipShape keeps it: only what [`parse_permissions`] accepted, written back
 /// as `a=read,b=read; c=read`. Empty when nothing was usable.
 pub fn normalise_permissions(header: &str) -> String {
     parse_permissions(header)
@@ -919,7 +919,7 @@ mod token_tests {
             ),
             "{msg}"
         );
-        assert!(msg.contains("GH_TOKEN is set, but Shipshape only sends GH_TOKEN and GITHUB_TOKEN to github.com."), "{msg}");
+        assert!(msg.contains("GH_TOKEN is set, but ShipShape only sends GH_TOKEN and GITHUB_TOKEN to github.com."), "{msg}");
         assert!(msg.contains("run `gh auth login --hostname ghe.example.com`"), "{msg}");
         assert!(!msg.contains("shipshape token"), "the prefilled link is for github.com: {msg}");
     }

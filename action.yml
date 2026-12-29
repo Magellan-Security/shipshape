@@ -1,10 +1,10 @@
-# Shipshape as a composite action: build Shipshape at this commit, scan an organization
+# ShipShape as a composite action: build ShipShape at this commit, scan an organization
 # (read-only), compare with the last passing run, write the job summary and upload the report.
 # With `sarif: true` it also writes a SARIF file for the workflow to upload; the action itself
 # never uploads to code scanning.
 #
 # Run it in a dedicated private repository whose default branch runs no untrusted code. The
-# build is cached under a key anyone can work out from Shipshape's public source, and a cached
+# build is cached under a key anyone can work out from ShipShape's public source, and a cached
 # binary is run with the scan token without being checked, so any workflow on that branch that
 # can write to the Actions cache could replace it. `cache: false` builds every time instead.
 #
@@ -15,7 +15,7 @@
 # - Build commands run from $GITHUB_ACTION_PATH, never the workspace: rustup reads a
 #   rust-toolchain(.toml) in the directory it runs in and its parents, and one in the scanned
 #   repository's checkout could name a toolchain directory with its own `cargo`.
-name: Shipshape
+name: ShipShape
 description: Read-only security audit of a GitHub organization, with a self-contained HTML report.
 author: Magellan Security
 branding:
@@ -29,7 +29,7 @@ inputs:
     default: ""
   token:
     description: >-
-      Token Shipshape reads the organization with, e.g. `secrets.SHIPSHAPE_TOKEN` (see
+      Token ShipShape reads the organization with, e.g. `secrets.SHIPSHAPE_TOKEN` (see
       Authentication in the README). Required unless `demo` is true. It is never defaulted to
       the workflow's own token, which cannot read an organization.
     required: false
@@ -99,9 +99,9 @@ inputs:
     default: "false"
   cache:
     description: >-
-      Restore Shipshape's build from the Actions cache, and save it there after a build. The
+      Restore ShipShape's build from the Actions cache, and save it there after a build. The
       restored binary is run with the token unchecked, so use this only in a repository whose
-      default branch runs no untrusted code. `false` builds Shipshape on every run (a few
+      default branch runs no untrusted code. `false` builds ShipShape on every run (a few
       minutes). `true` or `false`.
     required: false
     default: "true"
@@ -132,7 +132,7 @@ outputs:
     description: Items fixed since the baseline. Empty when there was no baseline.
     value: ${{ steps.scan.outputs.fixed }}
   exit-code:
-    description: Shipshape's exit status.
+    description: ShipShape's exit status.
     value: ${{ steps.scan.outputs.exit-code }}
   exit-reason:
     description: ok, error, fail-on (a --fail-on or --fail-on-new threshold), fail-on-unknown or usage.
@@ -175,7 +175,7 @@ runs:
       run: |
         set -euo pipefail
         set -f # no filename expansion of the repo list
-        fail() { echo "::error title=Shipshape::$1"; exit 1; }
+        fail() { echo "::error title=ShipShape::$1"; exit 1; }
         is_bool() { [[ "$1" == true || "$1" == false ]]; }
         is_severity() { [[ -z "$1" || "$1" =~ ^(critical|high|medium|low|info)$ ]]; }
 
@@ -215,10 +215,10 @@ runs:
         else
           share=false
           [[ "$private" == false ]] && why="This repository is public" || why="Could not tell whether this repository is private, so it is treated as public"
-          echo "$why: Shipshape uploads no artifacts, writes no job summary and prints no terminal summary (set allow-public: true to change that)."
+          echo "$why: ShipShape uploads no artifacts, writes no job summary and prints no terminal summary (set allow-public: true to change that)."
           if [[ "$INPUT_SARIF" == true ]]; then
             [[ "$private" == false ]] && where="in a public repository" || where="when the repository's visibility cannot be read"
-            echo "::warning title=Shipshape::sarif is true, but without allow-public: true no SARIF file is written $where; the sarif-file output stays empty."
+            echo "::warning title=ShipShape::sarif is true, but without allow-public: true no SARIF file is written $where; the sarif-file output stays empty."
           fi
         fi
         if [[ "$INPUT_BASELINE" == last-passing && "$share" == true ]]; then
@@ -247,7 +247,7 @@ runs:
           echo "report-dir=$report_dir"
         } >>"$GITHUB_OUTPUT"
 
-    - name: Restore the Shipshape build
+    - name: Restore the ShipShape build
       id: cache
       if: inputs.cache == 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -255,7 +255,7 @@ runs:
         path: ${{ runner.temp }}/shipshape
         key: ${{ steps.setup.outputs.cache-key }}
 
-    - name: Build Shipshape
+    - name: Build ShipShape
       if: steps.cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
@@ -264,12 +264,12 @@ runs:
         # from a rust-toolchain(.toml) in the current directory or a parent, and one in the
         # scanned checkout could point it at a directory holding its own `cargo`.
         cd "$GITHUB_ACTION_PATH"
-        command -v cargo >/dev/null || { echo "::error title=Shipshape::cargo was not found. GitHub's hosted runners include Rust; on a self-hosted runner, install it first."; exit 1; }
+        command -v cargo >/dev/null || { echo "::error title=ShipShape::cargo was not found. GitHub's hosted runners include Rust; on a self-hosted runner, install it first."; exit 1; }
         cargo install --locked --path . --root "$RUNNER_TEMP/shipshape"
 
     # Saved straight away: a cache saved at the end of the job would be lost whenever the
     # gate fails the job.
-    - name: Save the Shipshape build
+    - name: Save the ShipShape build
       if: inputs.cache == 'true' && steps.cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -290,7 +290,7 @@ runs:
       run: |
         # Every failure below means "no baseline", never a failed step.
         set +e -uo pipefail
-        # The newest findings.json format this commit's Shipshape reads (FINDINGS_FORMAT in
+        # The newest findings.json format this commit's ShipShape reads (FINDINGS_FORMAT in
         # src/main.rs; CI checks that they match).
         SUPPORTED_FORMAT=1
         # The demo always renders the fictional organization in src/demo.rs.
@@ -307,20 +307,20 @@ runs:
         }
         skip() { finish "skipped:$1" "" "no baseline: $2"; }
 
-        # Checked here because Shipshape stops on a bad baseline (exit 1 or 64), and a missing
+        # Checked here because ShipShape stops on a bad baseline (exit 1 or 64), and a missing
         # baseline should only mean that this run is not compared with an earlier one.
         check() { # path, description
           local file="$1" what="$2" format org
           [[ -f "$file" ]] || skip missing-file "$what does not exist"
           jq -e 'type == "object" and .tool == "shipshape" and (.findings | type) == "array"' "$file" >/dev/null 2>&1 \
-            || skip not-shipshape "$what is not a Shipshape findings.json"
+            || skip not-shipshape "$what is not a ShipShape findings.json"
           format=$(jq -r '.format // 0 | if type == "number" then floor else -1 end' "$file")
           if (( format < 0 || format > SUPPORTED_FORMAT )); then
-            skip newer-format "$what uses findings format $format; this Shipshape reads format $SUPPORTED_FORMAT or older"
+            skip newer-format "$what uses findings format $format; this ShipShape reads format $SUPPORTED_FORMAT or older"
           fi
           org=$(jq -r '.organization // "" | ascii_downcase' "$file")
           [[ "$org" == "$expect" ]] || skip wrong-organization "$what is for another organization"
-          # Last, let Shipshape itself read it, so this check cannot drift from its parser:
+          # Last, let ShipShape itself read it, so this check cannot drift from its parser:
           # --baseline is read while the arguments are parsed, before anything else runs, and a
           # file it cannot read is a usage error (64). The demo makes no API calls.
           local probe
@@ -329,10 +329,10 @@ runs:
           local code=$?
           rm -rf "$probe"
           if (( code == 64 )); then
-            # Shipshape's message leaves out values from the file; keep the part after the path.
+            # ShipShape's message leaves out values from the file; keep the part after the path.
             local why
             why=$(grep -m1 -o '(.*)$' "$dir/probe.txt" | head -c 200)
-            skip unreadable "Shipshape could not read $what${why:+ $why}"
+            skip unreadable "ShipShape could not read $what${why:+ $why}"
           fi
           finish used "$file" "Baseline: $what."
         }
@@ -393,7 +393,7 @@ runs:
         (( tried > 0 )) || skip no-passing-run "no earlier successful run of $workflow on a commit of $DEFAULT_BRANCH"
         skip not-found "no $want artifact in the last $tried successful runs of $workflow"
 
-    - name: Shipshape
+    - name: ShipShape
       id: scan
       shell: bash
       env:
@@ -412,10 +412,10 @@ runs:
         BASELINE_FILE: ${{ steps.baseline.outputs.file }}
         BASELINE_STATUS: ${{ steps.baseline.outputs.status }}
       run: |
-        # Record Shipshape's exit status instead of stopping, so the summary and uploads still run.
+        # Record ShipShape's exit status instead of stopping, so the summary and uploads still run.
         set +e -uo pipefail
         set -f # no filename expansion of the repo list
-        # Shipshape would fall back to these; the scan uses the token input only.
+        # ShipShape would fall back to these; the scan uses the token input only.
         unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
         bin="$RUNNER_TEMP/shipshape/bin/shipshape"
         args=(--out "$REPORT_DIR" --no-open --no-pdf)
@@ -427,7 +427,7 @@ runs:
           args+=("--baseline=$BASELINE_FILE")
           [[ -n "$INPUT_FAIL_ON_NEW" ]] && args+=(--fail-on-new "$INPUT_FAIL_ON_NEW")
         elif [[ -n "$INPUT_FAIL_ON_NEW" ]]; then
-          echo "::warning title=Shipshape::No baseline ($BASELINE_STATUS), so fail-on-new is not applied this run. If this run passes, it becomes the baseline for the next one."
+          echo "::warning title=ShipShape::No baseline ($BASELINE_STATUS), so fail-on-new is not applied this run. If this run passes, it becomes the baseline for the next one."
         fi
         sarif=""
         if [[ "$SHARE" == true ]]; then
@@ -445,7 +445,7 @@ runs:
           code=$?
         else
           if [[ -z "$SHIPSHAPE_TOKEN" ]]; then
-            echo "::error title=Shipshape::token is empty"
+            echo "::error title=ShipShape::token is empty"
             exit 1
           fi
           for name in ${INPUT_REPO//,/ }; do args+=("--repo=$name"); done
@@ -457,11 +457,11 @@ runs:
         findings="$REPORT_DIR/findings.json"
         # Unknown is not a pass: a run that wrote no findings.json assessed nothing.
         if [[ "$code" == 0 && ! -f "$findings" ]]; then
-          echo "::error title=Shipshape::Shipshape exited 0 but wrote no findings.json"
+          echo "::error title=ShipShape::ShipShape exited 0 but wrote no findings.json"
           code=1
         fi
         if [[ "$code" == 0 && -n "$sarif" && ! -f "$sarif" ]]; then
-          echo "::error title=Shipshape::Shipshape exited 0 but wrote no SARIF file"
+          echo "::error title=ShipShape::ShipShape exited 0 but wrote no SARIF file"
           code=1
         fi
         case "$code" in
@@ -511,7 +511,7 @@ runs:
         retention-days: ${{ inputs.retention-days }}
         if-no-files-found: ignore
 
-    - name: Shipshape's exit status
+    - name: ShipShape's exit status
       if: always() && steps.scan.outputs.exit-code != ''
       shell: bash
       env:
@@ -519,6 +519,6 @@ runs:
         REASON: ${{ steps.scan.outputs.exit-reason }}
       run: |
         if [[ "$CODE" != 0 ]]; then
-          echo "::error title=Shipshape::exit status $CODE ($REASON); see the Shipshape step's log"
+          echo "::error title=ShipShape::exit status $CODE ($REASON); see the ShipShape step's log"
         fi
         exit "$CODE"

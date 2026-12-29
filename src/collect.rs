@@ -108,7 +108,7 @@ impl Collector<'_> {
         // A 2xx that is recorded as a gap failed a check on its content; say so rather than
         // leave an empty reason beside a status that reads as success.
         let message = if resp.message.is_empty() && resp.ok() {
-            "GitHub's answer did not have what Shipshape needed".to_string()
+            "GitHub's answer did not have what ShipShape needed".to_string()
         } else {
             resp.message.clone()
         };
@@ -251,13 +251,13 @@ fn sso_access(c: &Collector, snap: &Snapshot, list: &mut dyn FnMut(&str) -> Resp
     out
 }
 
-/// What one entry of GitHub's list of SAML single sign-on authorizations is to Shipshape.
+/// What one entry of GitHub's list of SAML single sign-on authorizations is to ShipShape.
 #[derive(Debug, PartialEq)]
 enum Listed {
     Kept(SsoCredential),
     /// An OAuth app or GitHub App token: no check reads them.
     Dropped,
-    /// A credential type Shipshape does not know, or an entry without its login or id.
+    /// A credential type ShipShape does not know, or an entry without its login or id.
     Unrecognised,
 }
 
@@ -585,7 +585,7 @@ pub fn collect(gh: &GitHub, org: &str, opts: &Options) -> Result<Snapshot> {
         }
     }
     if org_resp.data.get("type").and_then(Value::as_str) == Some("User") {
-        bail!("`{org}` is a user account. Shipshape audits organizations.");
+        bail!("`{org}` is a user account. ShipShape audits organizations.");
     }
     // The first answer carries the token's scopes. Say now, not only at the end, that
     // private repositories will be missing; also with --quiet, since it changes what the
@@ -1165,7 +1165,7 @@ impl Collector<'_> {
 
 /// The message for a first answer that did not come from GitHub's API: a web page (the API URL
 /// is a site, such as `https://github.com` or an Enterprise Server without `/api/v3`) or a
-/// redirect, which Shipshape does not follow. None for an answer that looks like the API's.
+/// redirect, which ShipShape does not follow. None for an answer that looks like the API's.
 fn not_the_api(api_url: &str, resp: &Resp) -> Option<String> {
     let web_page = resp.message == crate::github::NOT_JSON;
     let redirected = (300..400).contains(&resp.status);
@@ -1179,7 +1179,7 @@ fn not_the_api(api_url: &str, resp: &Resp) -> Option<String> {
 /// answer to `GET /users/{login}`: a personal account gets its own message.
 fn org_not_found(org: &str, user: &Resp) -> String {
     if user.ok() && user.data.get("type").and_then(Value::as_str) == Some("User") {
-        format!("`{org}` is a user account. Shipshape audits organizations.")
+        format!("`{org}` is a user account. ShipShape audits organizations.")
     } else {
         format!("organization `{org}` was not found, or the token cannot see it")
     }
@@ -1241,7 +1241,7 @@ fn repo_name_ok(owner: &str, name: &str) -> bool {
     ok(owner) && ok(name)
 }
 
-/// One advisory as Shipshape keeps it: one entry per affected package, summary cut to 200
+/// One advisory as ShipShape keeps it: one entry per affected package, summary cut to 200
 /// characters. Withdrawn advisories and ids without GitHub's shape are left out.
 fn action_advisories(v: &Value) -> Vec<ActionAdvisory> {
     let id = s(v, "ghsa_id");
@@ -1335,7 +1335,7 @@ fn actions_supply(c: &Collector, snap: &mut Snapshot, say: &dyn Fn(&str)) {
         .filter(|i| {
             let ok = out[*i].name.split_once('/').is_some_and(|(o, n)| repo_name_ok(o, n));
             if !ok {
-                out[*i].note = "not a repository name Shipshape can look up".into();
+                out[*i].note = "not a repository name ShipShape can look up".into();
                 note(AREA_ACTION_REPOS, 200, format!("`{}`: {}, so whether it is archived is unknown.", out[*i].name, out[*i].note));
             }
             ok
@@ -1346,7 +1346,7 @@ fn actions_supply(c: &Collector, snap: &mut Snapshot, say: &dyn Fn(&str)) {
     if valid.len() > ACTION_REPO_LIMIT {
         let skipped = valid.split_off(ACTION_REPO_LIMIT);
         for i in &skipped {
-            out[*i].note = format!("not looked up: Shipshape looks up at most {ACTION_REPO_LIMIT} action repositories in a scan");
+            out[*i].note = format!("not looked up: ShipShape looks up at most {ACTION_REPO_LIMIT} action repositories in a scan");
         }
         note(AREA_ACTION_REPOS, 0, format!("{} of the {} action repositories in use were not looked up (at most {ACTION_REPO_LIMIT} in a scan, the most used first), so whether they are archived is unknown.", skipped.len(), out.len()));
     }
@@ -1403,7 +1403,7 @@ fn day(days: i64) -> String {
 }
 
 /// The latest time an audit log date may have: 9999-12-31T23:59:59Z, the last one `day` writes
-/// in four digits. Anything outside 0 to this is not a date Shipshape keeps.
+/// in four digits. Anything outside 0 to this is not a date ShipShape keeps.
 const LAST_AUDIT_SECS: f64 = 253_402_300_799.0;
 
 /// Whether a refused audit log query would be refused for every other one too: GitHub turned
@@ -1558,12 +1558,12 @@ fn owner_activity(c: &Collector, snap: &Snapshot, today: i64, fetch: &dyn Fn(&st
     if over_limit > 0 {
         note(
             0,
-            format!("{over_limit} of the {} owners were not looked up: Shipshape looks up at most {OWNER_LIMIT} in a scan.", owners.len()),
+            format!("{over_limit} of the {} owners were not looked up: ShipShape looks up at most {OWNER_LIMIT} in a scan.", owners.len()),
         );
     }
     if not_login > 0 {
         let were = if not_login == 1 { "was" } else { "were" };
-        let why = "their login does not have a shape Shipshape puts in an audit log search";
+        let why = "their login does not have a shape ShipShape puts in an audit log search";
         note(0, format!("{not_login} of the {} owners {were} not looked up: {why}.", owners.len()));
     }
     Some(act)
@@ -1758,7 +1758,7 @@ fn trim_org(org: &Value) -> Value {
     ];
     let mut out = serde_json::Map::new();
     // Null when GitHub leaves the count out, so it can be told from a snapshot by an older
-    // Shipshape, which did not keep it.
+    // ShipShape, which did not keep it.
     out.insert("total_private_repos".to_string(), Value::Null);
     for key in KEEP {
         if let Some(v) = org.get(*key) {
@@ -2004,7 +2004,7 @@ mod tests {
         // A 404 web page too, not "organization not found".
         let html_404 = Resp::answer(404, Value::Null, crate::github::NOT_JSON);
         assert!(not_the_api("https://ghe.example.com", &html_404).is_some());
-        let moved = Resp::answer(302, Value::Null, "GitHub answered with a redirect (HTTP 302), which Shipshape does not follow");
+        let moved = Resp::answer(302, Value::Null, "GitHub answered with a redirect (HTTP 302), which ShipShape does not follow");
         assert!(not_the_api("https://ghe.example.com", &moved).unwrap().contains("HTTP 302"));
         // The API's own refusals are left to the usual messages.
         assert!(not_the_api("https://api.github.com", &Resp::answer(404, json!({"message": "Not Found"}), "Not Found")).is_none());
@@ -2014,7 +2014,7 @@ mod tests {
     #[test]
     fn a_personal_account_is_named_as_one() {
         let user = Resp::answer(200, json!({"login": "kai_fictional", "type": "User"}), "");
-        assert_eq!(org_not_found("kai_fictional", &user), "`kai_fictional` is a user account. Shipshape audits organizations.");
+        assert_eq!(org_not_found("kai_fictional", &user), "`kai_fictional` is a user account. ShipShape audits organizations.");
         for other in [Resp::answer(404, Value::Null, "Not Found"), Resp::answer(200, json!({"type": "Organization"}), "")] {
             assert_eq!(org_not_found("acme_fictional", &other), "organization `acme_fictional` was not found, or the token cannot see it");
         }
@@ -2376,7 +2376,7 @@ mod tests {
     }
 
     /// A page of identities as GitHub answers the single sign-on query. Constructed from the
-    /// public GraphQL schema; the logins are fictional. Each node also carries fields Shipshape
+    /// public GraphQL schema; the logins are fictional. Each node also carries fields ShipShape
     /// does not ask for (a name ID, emails, the provider's issuer), to show they are not kept.
     fn identities(nodes: Value, next: Option<&str>) -> Resp {
         let provider = json!({
@@ -3276,8 +3276,8 @@ mod audit_log_tests {
             owner_gaps,
             [
                 "`own3_fict`: Bad Gateway",
-                "2 of the 28 owners were not looked up: Shipshape looks up at most 25 in a scan.",
-                "1 of the 28 owners was not looked up: their login does not have a shape Shipshape puts in an audit log search.",
+                "2 of the 28 owners were not looked up: ShipShape looks up at most 25 in a scan.",
+                "1 of the 28 owners was not looked up: their login does not have a shape ShipShape puts in an audit log search.",
             ]
         );
 

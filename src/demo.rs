@@ -37,7 +37,7 @@ jobs:
       - run: |
           echo "Building ${{ github.event.pull_request.title }}"
           npm ci && npm run build
-      # A script in quotes: Shipshape parses the YAML, so the checkout in it is read too.
+      # A script in quotes: ShipShape parses the YAML, so the checkout in it is read too.
       - run: "gh pr checkout ${{ github.event.pull_request.number }} && npm run lint"
         env:
           GH_TOKEN: ${{ github.token }}
@@ -687,7 +687,7 @@ mod tests {
         assert!(in_search_text, "a data-text value holds the escaped hostile name");
     }
 
-    /// The demo as an older Shipshape wrote it: without the fork pull request
+    /// The demo as an older ShipShape wrote it: without the fork pull request
     /// settings, Renovate, ruleset bypass lists, ruleset ids, lists of allowed actions, runner groups and
     /// the runners' groups, read by an owner whose token has `admin:org`, with no gaps recorded.
     fn older_snapshot() -> Snapshot {
@@ -745,7 +745,7 @@ mod tests {
         ] {
             assert!(rows.contains(&want), "{want:?} missing from Coverage: {rows:?}");
         }
-        assert!(snap.gaps.iter().all(|g| g.message.contains("older version of Shipshape")), "{:?}", snap.gaps);
+        assert!(snap.gaps.iter().all(|g| g.message.contains("older version of ShipShape")), "{:?}", snap.gaps);
         assert!(checks::derived_gaps(&snap).is_empty(), "a second pass adds nothing");
 
         let audit = checks::run(&snap);
@@ -759,7 +759,7 @@ mod tests {
             assert_eq!(f.status, Status::Unknown, "{id}");
             assert!(!f.note.contains("admin:org"), "{id} blames a scope the token has: {}", f.note);
             assert!(!f.note.contains("could not be read with this token"), "{id}: {}", f.note);
-            assert_eq!(f.note.matches("older version of Shipshape").count(), 1, "{id} gives the cause once: {}", f.note);
+            assert_eq!(f.note.matches("older version of ShipShape").count(), 1, "{id} gives the cause once: {}", f.note);
             assert!(!f.note.contains("own setting was used"), "{id}: {}", f.note);
         }
         let sec11 = get("SEC-011");
@@ -781,7 +781,7 @@ mod tests {
 
         let html = report::render(&snap, &audit, &report::Meta::default());
         assert!(!html.contains("GitHub refused no request outright"));
-        assert!(html.contains("scan again with this version of Shipshape"));
+        assert!(html.contains("scan again with this version of ShipShape"));
         // Unread advisories are not "none" in the inventory, and the header names both gaps.
         let inventory = html.split(r#"<section id="actions-inventory""#).nth(1).unwrap().split("</section>").next().unwrap();
         assert!(!inventory.contains(">none<"), "{inventory}");

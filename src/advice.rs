@@ -7,7 +7,7 @@
 //! keeps them as code spans. Nothing here is HTML.
 //!
 //! It also builds links to GitHub's prefilled token pages (`shipshape token`, the README and
-//! the report's Coverage section). Those only open a form on github.com; Shipshape never sees
+//! the report's Coverage section). Those only open a form on github.com; ShipShape never sees
 //! the token that comes out of it.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -145,14 +145,14 @@ pub fn no_token_fix(area: &str) -> Option<&'static str> {
 /// token looks the same; see `github::token_kind`), so `for_an_app`, when given, completes
 /// "give the App" for the other case. Starts with "If".
 pub fn workflow_token_advice(for_an_app: Option<&str>) -> String {
-    let mut text = "If this is the workflow's `GITHUB_TOKEN`, run the scan with a dedicated token in `SHIPSHAPE_TOKEN` instead: the workflow's token only reaches the repository the workflow runs in and cannot be given organization permissions (see Authentication in the Shipshape README).".to_string();
+    let mut text = "If this is the workflow's `GITHUB_TOKEN`, run the scan with a dedicated token in `SHIPSHAPE_TOKEN` instead: the workflow's token only reaches the repository the workflow runs in and cannot be given organization permissions (see Authentication in the ShipShape README).".to_string();
     if let Some(what) = for_an_app {
         text.push_str(&format!(" If it is a GitHub App's token, give the App {what}."));
     }
     text
 }
 
-/// A permission's name as GitHub's settings show it. A name Shipshape does not know is
+/// A permission's name as GitHub's settings show it. A name ShipShape does not know is
 /// shown as GitHub sent it.
 pub fn label(key: &str) -> String {
     match LABELS.iter().find(|(k, _)| *k == key) {
@@ -246,7 +246,7 @@ pub fn lacks_repo_scope(scopes: Option<&str>) -> bool {
     scopes.is_some_and(|s| !s.trim().is_empty() && !s.split(',').any(|x| x.trim() == "repo"))
 }
 
-/// Whether a scope name is one Shipshape will print in a command. The header it comes from
+/// Whether a scope name is one ShipShape will print in a command. The header it comes from
 /// can be replayed from a snapshot file, and a command is something people paste.
 fn scope_ok(s: &str) -> bool {
     !s.is_empty() && s.len() <= 40 && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, ':' | '_' | '-'))
@@ -362,7 +362,7 @@ pub fn summary_line(snap: &Snapshot) -> Option<String> {
             let names = if rest.is_empty() { last.clone() } else { format!("{} and {last}", rest.join(", ")) };
             let ended = line.ends_with('.');
             line.truncate(line.trim_end_matches('.').len());
-            line.push_str(&format!(" ({names} would also let the token make changes, which Shipshape never does)"));
+            line.push_str(&format!(" ({names} would also let the token make changes, which ShipShape never does)"));
             if ended {
                 line.push('.');
             }
@@ -435,7 +435,7 @@ const TEMPLATE_READ_PERMISSIONS: &[&str] = &[
 const TEMPLATE_NAME: &str = "shipshape-read-only";
 /// At most 1024 characters, GitHub's limit for `description`. The link cannot choose the
 /// repositories, so the token page itself carries the reminder.
-const TEMPLATE_DESCRIPTION: &str = "Read-only audit by Shipshape. Choose All repositories below.";
+const TEMPLATE_DESCRIPTION: &str = "Read-only audit by ShipShape. Choose All repositories below.";
 /// Days until the token expires. Never `none`.
 const TEMPLATE_EXPIRES_IN: u32 = 7;
 
@@ -471,7 +471,7 @@ pub(crate) fn percent_encode(s: &str) -> String {
     out
 }
 
-/// Every read permission Shipshape uses: the keys of [`AREA_PERMISSIONS`] that are on the
+/// Every read permission ShipShape uses: the keys of [`AREA_PERMISSIONS`] that are on the
 /// allowlist (all of them; a test keeps it so).
 pub fn full_read_set() -> BTreeSet<&'static str> {
     AREA_PERMISSIONS.iter().map(|(_, key)| *key).filter(|k| TEMPLATE_READ_PERMISSIONS.contains(k)).collect()
@@ -500,7 +500,7 @@ pub fn token_template_url(perms: &BTreeSet<&str>, org: Option<&str>) -> TokenTem
 
 /// The allowlisted read permissions that would let a new token read the refused areas. A
 /// gap counts only when one of the permission sets that would allow it is all reads off the
-/// allowlist; a gap that needs write or admin, or a permission Shipshape does not use, adds
+/// allowlist; a gap that needs write or admin, or a permission ShipShape does not use, adds
 /// nothing.
 pub fn gap_read_permissions(gaps: &[Gap]) -> BTreeSet<&'static str> {
     let mut keys = BTreeSet::new();
@@ -521,7 +521,7 @@ pub fn gap_read_permissions(gaps: &[Gap]) -> BTreeSet<&'static str> {
 /// gaps; None for the workflow's own token (see [`workflow_token_advice`]), for a GitHub App's
 /// token (its permissions are set on the App, and the gap table already says so), for a host
 /// other than github.com, or when no refused area maps to a read permission. The link asks for
-/// every read permission Shipshape uses, not only the missing ones, because it makes a new
+/// every read permission ShipShape uses, not only the missing ones, because it makes a new
 /// token rather than changing the one this scan used.
 pub fn coverage_template(snap: &Snapshot) -> Option<(TokenTemplate, BTreeSet<&'static str>)> {
     // A snapshot without an API root was written against github.com.
@@ -558,7 +558,7 @@ pub fn token_guide(org: &str) -> (String, Option<String>) {
 
   {url}
 
-The link only opens GitHub's token page with the details filled in. Shipshape never sees the token.
+The link only opens GitHub's token page with the details filled in. ShipShape never sees the token.
 
   1. Open the link while signed in to GitHub. It fills in the name, a {days}-day expiry and
      these read-only permissions:
@@ -567,7 +567,7 @@ The link only opens GitHub's token page with the details filled in. Shipshape ne
      link cannot choose them, and private repositories the token is not given are left
      out of the scan.
   4. Generate the token and copy it.
-  5. Give it to Shipshape without putting it in your shell history, then scan:
+  5. Give it to ShipShape without putting it in your shell history, then scan:
        read -rs SHIPSHAPE_TOKEN && export SHIPSHAPE_TOKEN
        {scan}
 
@@ -729,7 +729,7 @@ mod tests {
             let row = format!("| {}: read |", label(key));
             assert!(readme.contains(&row), "README Authentication has no row for {row}");
         }
-        // The README's token link asks for exactly the permissions Shipshape uses, read only,
+        // The README's token link asks for exactly the permissions ShipShape uses, read only,
         // and leaves the resource owner to the reader.
         let link = token_template_url(&full_read_set(), None).url;
         assert!(readme.contains(&format!("]({link})")), "README Authentication has no link {link}");
@@ -771,7 +771,7 @@ mod tests {
         assert_eq!(percent_encode("Read-only_audit.~"), "Read-only_audit.~");
         assert_eq!(percent_encode("\u{e9}"), "%C3%A9");
         let url = token_template_url(&BTreeSet::new(), None).url;
-        assert!(url.contains("&description=Read-only%20audit%20by%20Shipshape.%20Choose%20All%20repositories%20below.&"), "{url}");
+        assert!(url.contains("&description=Read-only%20audit%20by%20ShipShape.%20Choose%20All%20repositories%20below.&"), "{url}");
         assert!(!url.contains(' '));
     }
 
@@ -804,7 +804,7 @@ mod tests {
         for key in full_read_set() {
             assert!(t.url.contains(&format!("&{key}=read")), "{key}");
         }
-        // Write or admin only, or a permission Shipshape does not use: no link.
+        // Write or admin only, or a permission ShipShape does not use: no link.
         for header in ["organization_hooks=write", "organization_hooks=admin", "issues=read"] {
             let s = fine(vec![gap("Branch protection", 403, "", header)]);
             assert_eq!(coverage_template(&s), None, "{header}");
@@ -875,14 +875,14 @@ mod tests {
         );
         assert_eq!(
             summary_line(&s).unwrap(),
-            "To read what was missed, with the GitHub CLI: `gh auth refresh -s admin:org,admin:org_hook` (`admin:org` and `admin:org_hook` would also let the token make changes, which Shipshape never does)"
+            "To read what was missed, with the GitHub CLI: `gh auth refresh -s admin:org,admin:org_hook` (`admin:org` and `admin:org_hook` would also let the token make changes, which ShipShape never does)"
         );
         // GitHub Enterprise Server: the CLI needs the host.
         let mut ghes = s.clone();
         ghes.api_url = "https://ghe.example.com/api/v3".into();
         assert_eq!(
             summary_line(&ghes).unwrap(),
-            "To read what was missed, with the GitHub CLI: `gh auth refresh --hostname ghe.example.com -s admin:org,admin:org_hook` (`admin:org` and `admin:org_hook` would also let the token make changes, which Shipshape never does)"
+            "To read what was missed, with the GitHub CLI: `gh auth refresh --hostname ghe.example.com -s admin:org,admin:org_hook` (`admin:org` and `admin:org_hook` would also let the token make changes, which ShipShape never does)"
         );
         // GHE.com data residency: the CLI knows the host without `api.`.
         ghes.api_url = "https://api.octocorp.ghe.com".into();
@@ -891,7 +891,7 @@ mod tests {
         ghes.api_url = "https://ghe.example.com;rm -rf ~/api/v3".into();
         assert_eq!(
             summary_line(&ghes).unwrap(),
-            "To read what was missed, add the scopes `admin:org`, `admin:org_hook` to the token (`admin:org` and `admin:org_hook` would also let the token make changes, which Shipshape never does)."
+            "To read what was missed, add the scopes `admin:org`, `admin:org_hook` to the token (`admin:org` and `admin:org_hook` would also let the token make changes, which ShipShape never does)."
         );
         // A classic personal access token is edited on GitHub, not with the CLI.
         let mut pat = s.clone();
@@ -899,7 +899,7 @@ mod tests {
         pat.viewer.role = Some("member".into());
         assert_eq!(
             summary_line(&pat).unwrap(),
-            "To read what was missed, add the scopes `admin:org`, `admin:org_hook` to the token (`admin:org` and `admin:org_hook` would also let the token make changes, which Shipshape never does). Run it as an organization owner too."
+            "To read what was missed, add the scopes `admin:org`, `admin:org_hook` to the token (`admin:org` and `admin:org_hook` would also let the token make changes, which ShipShape never does). Run it as an organization owner too."
         );
         // A read-only scope needs no such warning.
         let audit_log = snap(Some("repo"), Some("oauth"), vec![gap("Audit log", 403, "read:audit_log", "")]);

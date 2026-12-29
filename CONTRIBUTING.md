@@ -1,8 +1,8 @@
-# Contributing to Shipshape
+# Contributing to ShipShape
 
 Thank you for helping. Bug reports, false positives, new checks and fixes are all welcome.
 
-For a security problem in Shipshape itself, do not open an issue: see [SECURITY.md](SECURITY.md).
+For a security problem in ShipShape itself, do not open an issue: see [SECURITY.md](SECURITY.md).
 
 Everyone taking part in the project is expected to follow the
 [Code of Conduct](CODE_OF_CONDUCT.md) (Contributor Covenant 2.1). Report unacceptable behaviour to
@@ -10,7 +10,7 @@ Magellan Security at info@magellansec.com.
 
 ## Never share real organization data
 
-A Shipshape report, `findings.json`, `findings.csv` or `snapshot.json` describes an
+A ShipShape report, `findings.json`, `findings.csv` or `snapshot.json` describes an
 organization's weak points. Do not attach one to an issue or pull request, and do not commit
 one, a screenshot of one, or a fixture made from one. Show a problem with `shipshape demo`, a
 redacted snippet (a few lines of a workflow file, the value of one setting) or a hand-made
@@ -18,7 +18,7 @@ snapshot. Fixtures, examples and screenshots use the fictional organization in `
 
 ## Build and test
 
-Shipshape needs Rust 1.88 or newer (the `rust-version` in `Cargo.toml`; CI builds with that
+ShipShape needs Rust 1.88 or newer (the `rust-version` in `Cargo.toml`; CI builds with that
 version too). Before you open a pull request, run the same gate as CI:
 
 ```
@@ -35,7 +35,7 @@ The last command refuses an output directory that already exists, so remove
 `/tmp/shipshape-site` (or pick a new one) before you run it again.
 
 `cargo run -- demo` renders the report for the fictional organization without calling GitHub,
-which is the quickest way to see a change to the report. When you work on Shipshape, test
+which is the quickest way to see a change to the report. When you work on ShipShape, test
 against the demo and unit tests, or against an organization you own.
 
 The same demo report is published at <https://magellan-security.github.io/shipshape/demo/>.
@@ -85,8 +85,8 @@ calls the network. A new check needs:
 
 - a failing case in the fictional organization in `src/demo.rs`, so the demo report shows it;
 - tests for when it fails, when it passes and when the data could not be read;
-- if it needs data Shipshape does not collect yet, the collection in `src/collect.rs`, with a
-  default so that snapshots written by an older Shipshape still load (they report the new data
+- if it needs data ShipShape does not collect yet, the collection in `src/collect.rs`, with a
+  default so that snapshots written by an older ShipShape still load (they report the new data
   as missing under Coverage rather than as a pass);
 - text that says what is wrong, why it matters and how to fix it, and an `https://` reference,
   preferably GitHub's documentation;
@@ -105,7 +105,7 @@ there needs:
   an advisory in GitHub's database (`https://github.com/advisories/GHSA-...`); a test checks it;
 - a summary and caveats that say only what the sources say, checked against them;
 - a mapping only to checks whose pattern played a part, worded as "the entry point used", "the
-  same pattern as" or "a setting that played a part", never as something Shipshape would have
+  same pattern as" or "a setting that played a part", never as something ShipShape would have
   stopped;
 - no personal names of researchers, attackers or maintainers.
 
@@ -119,7 +119,7 @@ cargo run -- checks --incidents --markdown > docs/incidents.md
 
 These hold for every change. A pull request that breaks one will not be merged as it is.
 
-- **Read-only.** Shipshape sends `GET` requests and GraphQL queries, nothing else. Do not add a
+- **Read-only.** ShipShape sends `GET` requests and GraphQL queries, nothing else. Do not add a
   code path that writes to GitHub, even an optional one.
 - **Unknown is not a pass.** If data could not be read, the check is "could not be assessed" and
   the gap is listed under Coverage. Never let missing data count as a passing value.
@@ -145,5 +145,5 @@ incident changed, nothing from a real organization, and a reason for any new cra
 
 ## Licence
 
-Shipshape is licensed under [Apache-2.0](LICENSE). Unless you say otherwise, anything you
+ShipShape is licensed under [Apache-2.0](LICENSE). Unless you say otherwise, anything you
 contribute is licensed under the same terms (section 5 of the licence).

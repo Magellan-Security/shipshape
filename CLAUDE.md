@@ -1,4 +1,4 @@
-# Shipshape
+# ShipShape
 
 A read-only GitHub organization audit tool in Rust. `shipshape scan <org>` collects through the
 GitHub API, runs the checks and writes a self-contained HTML report that opens in the browser.
